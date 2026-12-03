@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+# gh needs the repository name when a job has no checkout (create-release, publish-release).
+env:
+  GH_REPO: ${{ github.repository }}
+
 jobs:
   check:
     name: Check the tag matches package.json
