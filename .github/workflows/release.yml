@@ -110,7 +110,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$GITHUB_REF_NAME" dist-desktop/*.exe dist-desktop/*.AppImage dist-desktop/*.deb dist-desktop/*.dmg dist-desktop/*.zip dist-desktop/*.blockmap dist-desktop/latest*.yml --clobber
+          # Each system makes different files (Windows: exe, Linux: AppImage/deb, macOS: dmg/zip),
+          # so a pattern with no match is skipped instead of stopping the upload.
+          shopt -s nullglob
+          files=(dist-desktop/*.exe dist-desktop/*.AppImage dist-desktop/*.deb dist-desktop/*.dmg dist-desktop/*.zip dist-desktop/*.blockmap dist-desktop/latest*.yml)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No installers found in dist-desktop:" >&2
+            ls -la dist-desktop >&2 || true
+            exit 1
+          fi
+          printf '%s\n' "${files[@]}"
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
 
   vsix:
     name: VS Code extension
