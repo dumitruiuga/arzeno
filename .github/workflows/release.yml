@@ -1,5 +1,7 @@
 # Release: runs on a version tag (v0.9.0) and publishes the installers, the VS Code
-# extension and the server image. The latest*.yml and block map files let the desktop app update itself. Needs no secrets except VSCE_PAT (optional, Marketplace).
+# extension and the server image. Each job uploads its own files straight to the release,
+# which stays a draft until every essential job has finished. Needs no secrets except
+# VSCE_PAT (optional, Marketplace publishing, which never blocks the release).
 name: Release
 
 on:
@@ -44,9 +46,31 @@ jobs:
       - run: npx tsc --noEmit -p tsconfig.webview.json
       - run: npx vitest run
 
+  create-release:
+    name: Create the draft release
+    needs: [check, test]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Create the draft (once; a re-run keeps the existing one)
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists."
+            exit 0
+          fi
+          # Versions before 1.0 and pre-release tags are marked as pre-releases.
+          PRERELEASE=""
+          case "$VERSION" in 0.*|*-*) PRERELEASE="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft --title "Arzeno $VERSION" --generate-notes $PRERELEASE
+
   desktop:
     name: Desktop app (${{ matrix.name }})
-    needs: test
+    needs: [check, create-release]
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +85,8 @@ jobs:
             name: macOS
             build: npx electron-builder --mac --x64 --arm64 --publish never
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -74,24 +100,22 @@ jobs:
         env:
           # Not code-signed yet: no certificate is looked for on the runner.
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-${{ matrix.name }}
-          if-no-files-found: error
-          path: |
-            dist-desktop/*.exe
-            dist-desktop/*.AppImage
-            dist-desktop/*.deb
-            dist-desktop/*.dmg
-            dist-desktop/*.zip
-            dist-desktop/*.blockmap
-            dist-desktop/latest*.yml
+      - name: Upload to the draft release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" dist-desktop/*.exe dist-desktop/*.AppImage dist-desktop/*.deb dist-desktop/*.dmg dist-desktop/*.zip dist-desktop/*.blockmap dist-desktop/latest*.yml --clobber
 
   vsix:
     name: VS Code extension
-    needs: test
+    needs: [check, test, create-release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
+      GH_TOKEN: ${{ github.token }}
       VSCE_PAT: ${{ secrets.VSCE_PAT }}
     steps:
       - uses: actions/checkout@v4
@@ -104,13 +128,13 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - run: npx webpack --mode production --config-name extension --config-name webview
       - run: npx vsce package --no-dependencies
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vsix
-          if-no-files-found: error
-          path: '*.vsix'
+      - name: Upload to the draft release
+        if: github.ref_type == 'tag'
+        run: gh release upload "$GITHUB_REF_NAME" *.vsix --clobber
       - name: Publish to the Visual Studio Marketplace (only when VSCE_PAT is set)
         if: env.VSCE_PAT != ''
+        # A failure here (token, publisher) must not stop the GitHub release.
+        continue-on-error: true
         run: npx vsce publish --no-dependencies --packagePath *.vsix -p "$VSCE_PAT"
 
   docker:
@@ -137,25 +161,15 @@ jobs:
           push: true
           tags: ghcr.io/${{ github.repository_owner }}/arzeno-server:${{ needs.check.outputs.version }}
 
-  release:
-    name: GitHub release
-    # Only for a tag: a manual run builds and pushes the image but creates no release.
-    if: github.ref_type == 'tag'
-    needs: [check, desktop, vsix, docker]
+  publish-release:
+    name: Publish the release
+    # Only when the desktop, extension and image jobs all succeeded; otherwise it stays a draft.
+    if: ${{ always() && github.ref_type == 'tag' && needs.desktop.result == 'success' && needs.vsix.result == 'success' && needs.docker.result == 'success' }}
+    needs: [check, create-release, desktop, vsix, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Create the release with every file
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          # Versions before 1.0 and pre-release tags are marked as pre-releases.
-          PRERELEASE=""
-          case "$VERSION" in 0.*|*-*) PRERELEASE="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/* --title "Arzeno $VERSION" --generate-notes $PRERELEASE
+      - run: gh release edit "$GITHUB_REF_NAME" --draft=false
