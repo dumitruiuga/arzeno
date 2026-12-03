@@ -54,6 +54,38 @@ docker logs arzeno        # shows the one-time password for the first sign-in
 
 Open `http://<server>:8765` (by default the port is bound to `127.0.0.1`; see `docker-compose.yml`), enter the one-time password and choose your user name and password. For HTTPS, a reverse proxy, the projects volume, private Git repositories and the agent's browser, see [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md).
 
+A minimal `docker-compose.yml` for a server behind a reverse proxy (HTTPS on your own domain):
+
+```yaml
+services:
+  arzeno:
+    image: ghcr.io/dumitruiuga/arzeno-server:0.9.0
+    container_name: arzeno
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"          # only the reverse proxy on this machine reaches it
+    environment:
+      PUID: "1000"                     # owner of the project files on the host (id -u)
+      PGID: "1000"                     # their group (id -g)
+      TZ: Europe/Bucharest
+      ARZENO_PUBLIC_URL: https://arzeno.example.com
+      ARZENO_TRUST_PROXY: "1"
+    volumes:
+      - ./projects:/projects           # one folder per project
+      - arzeno-data:/data              # account, settings, conversations, encrypted API keys
+      - arzeno-agent-home:/agent-home
+    shm_size: 1gb                      # the agent's browser needs shared memory
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  arzeno-data:
+  arzeno-agent-home:
+```
+
+Start it with `docker compose up -d`. Use the image line above, or `build: .` to build from this repository. A model server on the same host is reached at `http://host.docker.internal:11434/v1` once you add `extra_hosts: ["host.docker.internal:host-gateway"]`.
+
 
 ## Building
 
