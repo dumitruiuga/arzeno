@@ -1,0 +1,108 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ToolDefinition, ToolCall, McpServerConfig } from '../types';
+import { ToolResult } from '../agent/arzeno/types';
+import { log, logError } from '../utils/Logger';
+import { agentCommand, agentEnv } from '../agent/AgentRuntime';
+
+export interface McpTool {
+  name: string;
+  description: string;
+  parameters: Record<string, any>;
+  serverId: string;
+}
+
+export class McpBridge {
+  private clients = new Map<string, Client>();
+  private tools = new Map<string, McpTool>();
+
+  constructor(private servers: McpServerConfig[]) {}
+
+  async start(): Promise<void> {
+    for (const server of this.servers) {
+      if (!server.enabled) continue;
+      try {
+        // On the server, MCP servers run as the agent's user like its shell commands (VS Code, desktop: unchanged).
+        const launch = agentCommand(server.command, server.args || []);
+        const transport = new StdioClientTransport({
+          command: launch.command,
+          args: launch.args,
+          env: Object.fromEntries(Object.entries(agentEnv({ ...process.env, ...server.env })).filter(([_, v]) => v !== undefined)) as Record<string, string>
+        });
+        const client = new Client({ name: server.name, version: '1.0.0' });
+        await client.connect(transport);
+
+        const response = await client.listTools();
+        for (const tool of response.tools) {
+          const mcpTool: McpTool = {
+            name: tool.name,
+            description: tool.description || `MCP tool from ${server.name}`,
+            parameters: (tool.inputSchema as Record<string, any>) || { type: 'object', properties: {} },
+            serverId: server.id
+          };
+          this.tools.set(mcpTool.name, mcpTool);
+        }
+        this.clients.set(server.id, client);
+        log(`[MCP] Connected to server "${server.name}" (${server.id})`);
+      } catch (error: any) {
+        logError(`[MCP] Failed to connect to server "${server.name}"`, error);
+      }
+    }
+  }
+
+  getTools(): ToolDefinition[] {
+    return Array.from(this.tools.values()).map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters
+    }));
+  }
+
+  async executeTool(toolCall: ToolCall): Promise<ToolResult | undefined> {
+    const mcpTool = this.tools.get(toolCall.name);
+    if (!mcpTool) {
+      return undefined; // Fall through to built-in ToolExecutor
+    }
+
+    const client = this.clients.get(mcpTool.serverId);
+    if (!client) {
+      return {
+        success: false,
+        output: `MCP server "${mcpTool.serverId}" is not connected. Check server configuration.`
+      };
+    }
+
+    try {
+      const result = await client.callTool({ name: toolCall.name, arguments: toolCall.parameters });
+      const contentItems: any[] = Array.isArray(result.content)
+        ? result.content
+        : [result.content];
+      const content = contentItems
+        ?.map((item) => item.type === 'text' ? item.text : JSON.stringify(item))
+        .join('\n') || 'No content returned';
+      return {
+        success: !result.isError,
+        output: content,
+        change: undefined
+      };
+    } catch (error: any) {
+      return {
+        success: false,
+        output: `MCP tool call failed: ${error?.message || 'unknown error'}`
+      };
+    }
+  }
+
+  async dispose(): Promise<void> {
+    for (const [serverId, client] of this.clients) {
+      try {
+        await client.close();
+        this.clients.delete(serverId);
+      } catch (error: any) {
+        logError(`[MCP] Failed to close server "${serverId}"`, error);
+      }
+    }
+    this.tools.clear();
+  }
+}
+

@@ -1,0 +1,53 @@
+# Arzeno on a server or NAS. Start: docker compose up -d   First password: docker logs arzeno
+# Details: docs/SELF_HOSTING.md
+services:
+  arzeno:
+    build: .
+    image: arzeno-server:local
+    container_name: arzeno
+    restart: unless-stopped
+    ports:
+      # Only for a reverse proxy on this machine. For direct LAN access use "8765:8765" (and HTTPS, see the docs).
+      - "127.0.0.1:8765:8765"
+    environment:
+      PUID: "1000"                  # owner of your project files on the host (id -u)
+      PGID: "1000"                  # their group (id -g)
+      TZ: Europe/Bucharest
+      ARZENO_PUBLIC_URL: https://arzeno.example.com
+      ARZENO_TRUST_PROXY: "1"
+      # ARZENO_ALLOW_INSECURE_HTTP: "1"           # plain HTTP on a trusted LAN only
+      # ARZENO_SECRET_KEY_FILE: /run/secrets/arzeno_key
+    volumes:
+      - ./projects:/projects        # the projects root: one folder per project
+      - arzeno-data:/data           # account, sessions, settings, conversations, encrypted API keys, logs
+      - arzeno-agent-home:/agent-home
+    # secrets: [arzeno_key]
+    shm_size: 1gb                   # Chromium
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 2048
+    mem_limit: 4g
+    extra_hosts:
+      # A model server on the host (llama.cpp, Ollama, LM Studio): http://host.docker.internal:11434/v1
+      - "host.docker.internal:host-gateway"
+
+  # Optional VS Code in the browser on the same projects: docker compose --profile vscode up -d
+  code-server:
+    image: codercom/code-server:4.96.4
+    profiles: [vscode]
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: ./code-server.env     # HASHED_PASSWORD=... (see the code-server docs)
+    volumes:
+      - ./projects:/home/coder/projects
+    ports:
+      - "127.0.0.1:8766:8080"
+
+# secrets:
+#   arzeno_key:
+#     file: ./secrets/arzeno_key    # openssl rand -base64 32 > secrets/arzeno_key
+
+volumes:
+  arzeno-data:
+  arzeno-agent-home:

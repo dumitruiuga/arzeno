@@ -1,0 +1,250 @@
+{
+  "name": "arzeno",
+  "displayName": "Arzeno",
+  "description": "Arzeno: an autonomous coding agent that reads, edits, runs and verifies your code, with you approving every change.",
+  "version": "0.9.0",
+  "publisher": "arzeno",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dumitruiuga/arzeno.git"
+  },
+  "scripts": {
+    "clean": "node -e \"fs.rmSync('out', { recursive: true, force: true })\"",
+    "vscode:prepublish": "npm run compile",
+    "webpack": "webpack --mode development",
+    "webpack:production": "webpack --mode production",
+    "webpack:watch": "webpack --mode development --watch",
+    "compile": "npm run build:extension",
+    "watch": "webpack --mode development --watch",
+    "type-check": "tsc --noEmit",
+    "test": "vitest run",
+    "prepackage": "npm run clean && npm run compile",
+    "package": "vsce package",
+    "build:extension": "webpack --mode production --config-name extension --config-name webview",
+    "build:desktop": "webpack --mode production --config-name webview --config-name desktop-main --config-name desktop-preload",
+    "desktop": "npm run build:desktop && electron out/desktop/main.js",
+    "build:server": "webpack --mode production --config-name server --config-name web-ui",
+    "server": "npm run build:server && node out/server/main.js",
+    "docker:build": "docker build -t arzeno-server:dev .",
+    "docker:test": "node scripts/docker-test.js",
+    "docker:down": "node scripts/docker-test.js down",
+    "dist:win": "node scripts/publish.js win",
+    "dist:mac": "npm run clean && npm run build:desktop && electron-builder --mac",
+    "dist:linux": "node scripts/publish.js linux",
+    "publish:vsix": "node scripts/publish.js vsix",
+    "publish:win": "node scripts/publish.js win",
+    "publish:mac": "node scripts/publish.js mac",
+    "publish:linux": "node scripts/publish.js linux",
+    "publish:all": "node scripts/publish.js all",
+    "publish:all:prod": "node scripts/publish.js all --prod"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Chat"
+  ],
+  "main": "./out/extension/extension.js",
+  "activationEvents": [
+    "onView:arzeno-chat",
+    "onChatParticipant:arzeno.chat",
+    "onCommand:arzeno.openChat",
+    "onCommand:arzeno.addFileToChat",
+    "onCommand:arzeno.addFolderToChat",
+    "onCommand:arzeno.installSkillOrAgent"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "arzeno-sidebar",
+          "title": "Arzeno",
+          "icon": "media/logo-mono.svg"
+        }
+      ]
+    },
+    "views": {
+      "arzeno-sidebar": [
+        {
+          "id": "arzeno-chat",
+          "name": "Arzeno",
+          "type": "webview",
+          "icon": "media/logo-mono.svg"
+        }
+      ]
+    },
+    "chatParticipants": [
+      {
+        "id": "arzeno.chat",
+        "name": "arzeno",
+        "fullName": "Arzeno",
+        "description": "Ask Arzeno to inspect, explain, or change your workspace.",
+        "isSticky": true
+      }
+    ],
+    "commands": [
+      {
+        "command": "arzeno.openChat",
+        "title": "Arzeno: Open Chat"
+      },
+      {
+        "command": "arzeno.addFileToChat",
+        "title": "Add File to Arzeno"
+      },
+      {
+        "command": "arzeno.addFolderToChat",
+        "title": "Add Folder to Arzeno"
+      },
+      {
+        "command": "arzeno.installSkillOrAgent",
+        "title": "Arzeno: Install Skill or Agent from Disk"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "arzeno.addFileToChat",
+          "when": "resourceScheme == file && resourceFilename != ''",
+          "group": "navigation@90"
+        },
+        {
+          "command": "arzeno.addFolderToChat",
+          "when": "resourceScheme == file && resourceFilename != ''",
+          "group": "navigation@91"
+        },
+        {
+          "command": "arzeno.installSkillOrAgent",
+          "when": "resourceScheme == file && (explorerResourceIsFolder || resourceFilename =~ /^SKILL\\.md$|\\.agent\\.md$/i)",
+          "group": "navigation@92"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Arzeno",
+      "properties": {
+        "arzeno.activeProviderType": {
+          "type": "string",
+          "default": "OpenAICompatible",
+          "enum": [
+            "OpenAICompatible",
+            "OpenAI",
+            "Anthropic"
+          ],
+          "description": "Active AI provider type."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/react": "^18.3.31",
+    "@types/react-dom": "^18.3.7",
+    "@types/vscode": "^1.85.0",
+    "@types/ws": "^8.18.2",
+    "@vscode/vsce": "^3.9.2",
+    "css-loader": "^7.1.5",
+    "electron": "^33.4.11",
+    "electron-builder": "^25.1.8",
+    "material-icon-theme": "^5.40.0",
+    "style-loader": "^4.0.0",
+    "ts-loader": "^9.6.2",
+    "typescript": "^5.9.3",
+    "vitest": "^2.1.9",
+    "webpack": "^5.110.3",
+    "webpack-cli": "^5.1.4"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/language-data": "^6.5.2",
+    "@codemirror/merge": "^6.13.0",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/theme-one-dark": "^6.1.3",
+    "@codemirror/view": "^6.44.2",
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "axios": "^1.6.0",
+    "chokidar": "^6.0.0",
+    "codemirror": "^6.0.2",
+    "electron-updater": "^6.8.11",
+    "fflate": "^0.8.3",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-markdown": "^9.1.0",
+    "remark-gfm": "^4.0.1",
+    "tailwindcss": "^3.3.0",
+    "unpdf": "^1.9.1",
+    "ws": "^8.23.1"
+  },
+  "author": "Arzeno",
+  "build": {
+    "appId": "ro.arzeno.desktop",
+    "productName": "Arzeno",
+    "copyright": "Arzeno",
+    "directories": {
+      "output": "dist-desktop",
+      "buildResources": "media"
+    },
+    "files": [
+      "out/desktop/**/*",
+      "out/webview/**/*",
+      "!**/*.map",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "extraMetadata": {
+      "main": "out/desktop/main.js"
+    },
+    "asar": false,
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "media/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Arzeno-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Arzeno-${version}-portable.${ext}"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.developer-tools",
+      "icon": "media/icon.png",
+      "artifactName": "Arzeno-${version}-${arch}.${ext}"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development",
+      "icon": "media/icon.png",
+      "maintainer": "Arzeno",
+      "executableName": "arzeno"
+    },
+    "appImage": {
+      "artifactName": "Arzeno-${version}-${arch}.${ext}"
+    },
+    "deb": {
+      "artifactName": "arzeno_${version}_${arch}.${ext}",
+      "afterInstall": "packaging/linux/after-install.sh",
+      "afterRemove": "packaging/linux/after-remove.sh"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "dumitruiuga",
+      "repo": "arzeno"
+    }
+  },
+  "license": "SEE LICENSE IN LICENSE"
+}

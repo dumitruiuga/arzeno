@@ -1,0 +1,213 @@
+<p align="center"><img src="media/icon.png" width="112" alt="Arzeno"></p>
+
+# Arzeno
+
+**Arzeno** is an autonomous coding agent for **VS Code** and, as a desktop app, for **Windows, macOS and Linux**, built from one codebase. Arzeno reads and searches your code, edits files, runs your builds and tests, and asks before it changes anything. It works with any OpenAI-compatible provider, including local models (Ollama, LM Studio, llama.cpp, vLLM) that never leave your machine.
+
+## What Arzeno does
+
+- **Works like a senior engineer in your repo.** Plans multi-step work with a visible task list, reads files before editing them, searches with ripgrep (fast, `.gitignore`-aware), runs real shell commands, and verifies its work with your own test and build commands.
+- **You stay in control.** Every edit shows its diff before you approve it. Choose **Yes**, **Yes for this session** (for example all file edits, or every `npm test`), or **No** — and tell it what to do instead. Read-only actions run without interrupting you.
+- **Plan mode.** Arzeno investigates read-only and hands you a plan; approve it and it implements in the same turn.
+- **Asks when it should.** Questions appear as cards with options in the chat, not as guesses.
+- **Parallel sub-agents.** Independent investigations run at the same time, each in its own card with live progress.
+- **Long sessions.** When the context fills up, the conversation is compacted into a structured summary; everything you wrote is kept verbatim.
+- **Project instructions.** Put your conventions in `AGENTS.md` (or `.arzeno/AGENTS.md`); Arzeno follows them.
+- **Skills and agents.** Install reusable workflows from the catalog, from skills.sh, or from your own folders.
+- **MCP servers.** Tools from configured MCP servers are available to the agent.
+- **A real browser.** The `browser` tool drives your Chrome (or Edge, Brave, Chromium) in its own window with tabs and its own profile (`~/.arzeno/browser-profile`): open pages and local dev servers, read them (outline with numbered elements, page text, element search), click, type, key combinations, hover, drag, read console errors and network requests, emulate a phone or tablet, take screenshots. Models that see images get screenshots with the element numbers drawn on them, act by coordinates and zoom into a region; several steps can run in one call (`batch`). Alerts and confirms are accepted and logged. Pages Arzeno controls have a glowing frame and an "Arzeno controls this tab" badge, and each action is animated (cursor, click pulse, caption); the model's screenshots leave these out. The globe button in the chat opens the browser on any address. Opening pages and interacting with a site ask for approval per site. The **Web tester** mode tests an app like a QA engineer (flows, edge inputs, console and network errors, mobile layout) and ends with a bug report. With the cursor button next to the paperclip you click any element in that window and it lands in the chat with its selector, HTML, styles and a screenshot. `ARZENO_BROWSER` points to a different browser executable.
+- **Images and documents.** Paste, drop or attach images; PDF, Word, Excel, PowerPoint and OpenDocument files are attached as their text (long ones are saved in full for the agent to page through). Whether the model accepts images is detected from the server (llama.cpp, Ollama, LM Studio, OpenRouter), guessed from the name otherwise, and can be set in Settings; models without image input get a note instead of the image.
+- **Several projects (desktop app).** Keep several project folders in the sidebar and switch between them; an agent keeps working in one project while you look at another. The agent can read files of the other open projects only after you allow it for that project (never write there). In VS Code the other folders of a multi-root workspace work the same way.
+- **Search every conversation.** `Ctrl+Shift+F` (or **⋯ → Search all conversations**, or the search field in the desktop sidebar) searches the saved conversations of every project by title and text, ignoring case and diacritics, and opens the one you pick in its project. The **Projects** tab lists every project with saved history; deleting one removes its conversations and takes it off the list, without touching the files in its folder.
+
+## Installation
+
+### VS Code extension
+
+```bash
+code --install-extension arzeno-<version>.vsix --force
+```
+
+Then run **Developer: Reload Window**. Arzeno appears in the activity bar.
+
+### Desktop app
+
+| Platform | File | Notes |
+|---|---|---|
+| Windows | `Arzeno-Setup-<version>.exe` | Installer; lets you choose the install folder. |
+| Windows | `Arzeno-<version>-portable.exe` | Runs without installing. |
+| macOS | `Arzeno-<version>-arm64.dmg` / `-x64.dmg` (also `.zip`) | Drag Arzeno to Applications. |
+| Linux | `Arzeno-<version>-x86_64.AppImage`, `arzeno_<version>_amd64.deb` | `chmod +x` the AppImage, or install the `.deb`. |
+
+On first start the app asks for a **project folder** (later: **File → Open Folder…**, `Ctrl/Cmd+O`). You can also pass the folder on the command line: `Arzeno.exe D:\my-project`. The app reuses your providers and conversations from the extension (`~/.arzeno`); API keys are entered once per app.
+
+The builds are not code-signed yet: Windows SmartScreen shows *"Windows protected your PC"* (**More info → Run anyway**), and macOS asks you to open the app with **right-click → Open** the first time.
+
+### Self-hosted server (Docker)
+
+Arzeno also runs on a server or a NAS and is used from any browser (PC or phone), with the same chat, agent and tools. Projects are folders inside one projects volume, and the agent cannot reach anything outside it.
+
+```bash
+docker compose up -d --build
+docker logs arzeno        # shows the one-time password for the first sign-in
+```
+
+Open `http://<server>:8765` (by default the port is bound to `127.0.0.1`; see `docker-compose.yml`), enter the one-time password and choose your user name and password. For HTTPS, a reverse proxy, the projects volume, private Git repositories and the agent's browser, see [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md).
+
+
+## Building
+
+Requirements: **Node.js 20+** and **npm**. Install the dependencies once:
+
+```bash
+npm install
+```
+
+### VS Code extension (any platform)
+
+```bash
+npm run package
+```
+
+Creates `arzeno-<version>.vsix` in the project folder (it cleans `out/` and builds the extension and the UI first).
+
+For development, open the folder in VS Code and press **F5**, or run `npm run watch`.
+
+### Desktop app, for development (any platform)
+
+```bash
+npm run desktop
+```
+
+Builds the desktop bundles and starts the app with Electron. Pass a folder to skip the folder dialog: `npm run desktop -- D:\my-project`.
+
+### Windows installer — build on Windows
+
+```bash
+npm run dist:win
+```
+
+Output in `dist-desktop/`: `Arzeno-Setup-<version>.exe`, `Arzeno-<version>-portable.exe`, and the unpacked app in `win-unpacked/`.
+
+`npm run publish:win` (and `dist:win`) prepare electron-builder's `winCodeSign` cache themselves, so the build works without
+Developer Mode or an administrator terminal. Calling `electron-builder --win` directly may still fail with *"Cannot create
+symbolic link: A required privilege is not held by the client"*: run the script once, or turn on **Windows Developer Mode**.
+
+### macOS app — build on a Mac
+
+```bash
+npm run dist:mac
+```
+
+Output in `dist-desktop/`: `Arzeno-<version>-<arch>.dmg` and `.zip`, for the Mac's architecture (`arm64` on Apple silicon, `x64` on Intel). For both at once: `npx electron-builder --mac --x64 --arm64`. A `.dmg` can only be built on macOS. Signing and notarization need an Apple Developer ID (set `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` before building).
+
+### Linux app — on Linux, or on Windows/macOS with Docker
+
+```bash
+npm run publish:linux
+```
+
+Output in `dist-desktop/`: `Arzeno-<version>-x86_64.AppImage` and `arzeno_<version>_amd64.deb`.
+
+On Linux it builds directly. On Windows and macOS the same command builds inside a Linux container
+(`electronuserland/builder`), so **Docker Desktop must be running**; the first run downloads the image and Electron
+for Linux (cached in Docker volumes afterwards). To install on a Linux machine, copy either file (on a USB stick, for example):
+
+```bash
+chmod +x Arzeno-<version>-x86_64.AppImage && ./Arzeno-<version>-x86_64.AppImage   # runs without installing
+sudo apt install ./arzeno_<version>_amd64.deb                                    # installs it (Debian, Ubuntu, Mint)
+```
+
+The AppImage needs FUSE (`sudo apt install libfuse2` on Ubuntu 22.04+, `libfuse2t64` on 24.04).
+
+### All scripts
+
+| Script | What it does |
+|---|---|
+| `npm run package` | VS Code extension `.vsix` |
+| `npm run build:extension` | Extension + UI bundles into `out/` |
+| `npm run build:desktop` | Desktop + UI bundles into `out/` |
+| `npm run desktop` | Build and start the desktop app |
+| `npm run dist:win` / `dist:mac` / `dist:linux` | Desktop installers into `dist-desktop/` |
+| `npm run publish:vsix` | Clean build + `.vsix` |
+| `npm run publish:win` / `publish:mac` / `publish:linux` | Clean build + desktop installers (`win` on Windows, `mac` on macOS; `linux` anywhere, through Docker outside Linux) |
+| `npm run publish:all` | `.vsix` + the desktop app of the current OS |
+| `npm run publish:all:prod` | Type check + tests, then release: `vsce publish` to the Marketplace and `electron-builder --publish always` |
+| `npm test` | Unit tests (vitest) |
+| `npm run type-check` | TypeScript check |
+
+Any `publish:*` script takes `--prod` to release instead of packaging locally, e.g. `npm run publish:vsix -- --prod`.
+A release needs `VSCE_PAT` (or `npx vsce login arzeno`) for the Marketplace, and for the desktop app a `build.publish`
+entry in `package.json` (e.g. `{ "provider": "github", "owner": "…", "repo": "…" }`) plus its token (`GH_TOKEN`).
+Remember to raise `version` in `package.json` first: the Marketplace refuses a version it already has.
+
+### How one codebase serves both
+
+```
+src/agent/arzeno/      the agent: loop, tools, system prompt, shell, search
+src/agent/ChatController.ts   chat session: conversations, approvals, settings, skills (no VS Code API)
+src/host/HostAdapter.ts       what a host must provide: dialogs, files, diff, storage, notifications
+src/vscode/            VS Code host (sidebar view, chat participant, commands)
+src/desktop/           Electron host (window, menu, dialogs, encrypted key storage)
+src/webview/           the React UI, identical in both
+```
+
+## Configuration
+
+Open **⋯ → Settings** in the Arzeno panel (or window). Settings are stored in `~/.arzeno/settings.json` and shared by the extension and the desktop app; API keys are kept in each app's encrypted storage (VS Code SecretStorage, or the OS keychain through Electron).
+
+### Providers
+
+| Field | Description |
+|---|---|
+| Name | Display name. |
+| Type | `OpenAICompatible`, `OpenAI`, `Anthropic`, `OpenRouter` or `GoogleGemini`. |
+| Base URL | API base URL, usually ending with `/v1`. |
+| API key | Leave empty for local servers. |
+| Model | Type it, or click **Load models**. |
+
+- **Test connection** shows a notification with the result: connected (latency, number of models) or the reason it failed (server not running, wrong URL, rejected key).
+- **Load models** works without an API key and detects each model's **context window** automatically: from `/v1/models` when the server reports it, otherwise from the server's own API (Ollama, LM Studio, llama.cpp, vLLM, LiteLLM, TGI). Models without a reported size use **Fallback context** from Runtime.
+
+Examples: Ollama `http://localhost:11434/v1`, LM Studio `http://localhost:1234/v1`, OpenRouter `https://openrouter.ai/api/v1`.
+
+### Runtime
+
+Step limit, fallback context size, compaction threshold, timeout, temperature, streaming, and **auto-approve** (skips ordinary approvals; deletions and skill installs still ask).
+
+### Permissions
+
+Rules such as *always allow* or *always deny* a tool, optionally matched against its arguments. Deny rules always win.
+
+## Skills and agents
+
+- A **skill** is a folder with a `SKILL.md` file (frontmatter `name` and `description`, then instructions) plus any scripts or resources. Arzeno loads a skill when your task matches it.
+- An **agent** is an `*.agent.md` file with specialist instructions; it appears in the mode menu next to Agent / Ask / Plan.
+
+Install them from **Settings → Store**:
+
+- **From folder… / From file…** — pick a skill folder, a `SKILL.md`, an `*.agent.md`, or any folder that contains them (for example a cloned repository: every skill and agent inside is found).
+- **Right-click** in the Explorer → *Arzeno: Install Skill or Agent from Disk*, or run the same command from the Command Palette.
+- Choose **For me** (`~/.arzeno`, every project) or **Only this project** (`.arzeno/` in the workspace, can be committed for the team). Re-installing updates the copy.
+- The catalog and skills.sh search install into `~/.arzeno`. Installed items are listed in the Store, with **Uninstall**.
+
+## Usage
+
+1. Open the **Arzeno** panel from the activity bar (or start the desktop app and pick a project folder).
+2. Pick a mode: **Agent** (does the work), **Ask** (answers only), **Plan** (investigates, then proposes a plan to approve), or a specialist.
+3. Describe the task. Type `@` to attach files; paste images or large text.
+4. Follow the work in the timeline: tool calls, diffs, task list, sub-agents. Send a message while it runs to steer it; **Stop** ends the run.
+5. Review the changed files at the bottom: keep them, or undo any of them.
+
+### Safety
+
+- Edits stay inside the workspace (symlinks that point outside are refused); `.git`, `node_modules` and `.env` files are protected.
+- Shell commands that only read run without asking; everything else needs approval, and commands that chain or embed other commands are always confirmed. Destructive commands (disk formatting, `rm -rf /`, piping downloads into a shell) are refused.
+
+## License
+
+Arzeno is **source-available, not open source**. It is free for **personal use only**: you may install and run it on your own devices for your own private purposes.
+
+Copying the Software or its source code, forking or mirroring it, modifying it, redistributing it, or using it for work, for an organization, or for any commercial purpose is not allowed without a separate written license. The Software may not be used to train machine-learning models.
+
+The Software is provided "AS IS", without warranties of any kind. See the [LICENSE](LICENSE) file for the complete terms (Arzeno Free Personal Use License).

@@ -1,0 +1,949 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { ArzenoAgent, approvalScope, isAnnouncementOnly } from '../src/agent/arzeno/ArzenoAgent';
+import { AgentCallbacks, ToolApprovalMeta } from '../src/agent/AgentEngine';
+import { AppSettings, ChatCompletionResponse, ChatRequest, ToolDefinition } from '../src/types';
+
+type Step = Partial<ChatCompletionResponse> | ((request: ChatRequest, tools: ToolDefinition[]) => Partial<ChatCompletionResponse>);
+
+function scriptedProvider(steps: Step[]) {
+  const calls: Array<{ request: ChatRequest; tools: ToolDefinition[] }> = [];
+  const provider = {
+    providerName: 'mock',
+    modelId: 'mock-model',
+    invokeAsync: vi.fn(async (request: ChatRequest, tools: ToolDefinition[] = []) => {
+      calls.push({ request, tools });
+      const system = String(request.messages[0]?.content || '');
+      if (system.startsWith('You summarize coding-agent conversations')) return { content: 'SUMMARY: user wants alpha renamed.', tool_calls: [], stop_reason: 'stop' };
+      const step = steps.shift();
+      if (!step) return { content: 'Done.', tool_calls: [], stop_reason: 'stop' };
+      const value = typeof step === 'function' ? step(request, tools) : step;
+      return { content: '', tool_calls: [], stop_reason: 'stop', ...value } as ChatCompletionResponse;
+    }),
+    testConnectionAsync: vi.fn(async () => true),
+    listModelsAsync: vi.fn(async () => [])
+  };
+  return { provider, calls };
+}
+
+const baseSettings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
+  activeProviderId: 'p',
+  providers: [{ id: 'p', name: 'p', type: 'OpenAICompatible', baseUrl: 'http://localhost', model: 'mock-model', apiKey: '' }],
+  maxIterations: 30,
+  maxContextK: 120,
+  contextCompactionThreshold: 0.75,
+  autoApplyEdits: false,
+  timeoutSeconds: 30,
+  streamResponses: false,
+  temperature: 0.2,
+  repeatPenalty: 1.1,
+  autoApproveTools: false,
+  mcpServers: [],
+  permissionRules: [],
+  ...overrides
+});
+
+let root: string;
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'arzeno-engine-'));
+  fs.mkdirSync(path.join(root, 'src'));
+  fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export const alpha = 1;\n');
+  fs.writeFileSync(path.join(root, 'AGENTS.md'), 'Always use tabs in this repo.');
+});
+afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+const callbacks = (overrides: Partial<AgentCallbacks> = {}): AgentCallbacks & { messages: string[]; logs: Array<[string, string]> } => {
+  const messages: string[] = [];
+  const logs: Array<[string, string]> = [];
+  return {
+    messages,
+    logs,
+    onAgentMessage: (content) => { messages.push(content); },
+    onToolLog: (tool, content) => { logs.push([tool, content]); },
+    ...overrides
+  };
+};
+
+describe('ArzenoAgent', () => {
+  it('builds the system prompt with env, project instructions and tool policy', async () => {
+    const { provider, calls } = scriptedProvider([{ content: 'Hi.' }]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('salut', callbacks());
+    const system = String(calls[0].request.messages[0].content);
+    expect(system).toContain('You are Arzeno');
+    expect(system).toContain('<env>');
+    expect(system).toContain(`Working directory: ${root}`);
+    expect(system).toContain('Always use tabs in this repo.');
+    expect(system).toContain('# Task management');
+    expect(calls[0].tools.map((tool) => tool.name)).toEqual(expect.arrayContaining(['read_file', 'edit_file', 'glob', 'grep', 'run_terminal', 'todo_write', 'task', 'ask_user']));
+  });
+
+  it('runs read-only calls without prompting, records tool results, and edits after approval', async () => {
+    const { provider, calls } = scriptedProvider([
+      { content: 'Looking at the code.', tool_calls: [
+        { id: 'r1', name: 'read_file', parameters: { file_path: 'src/a.ts' } },
+        { id: 'g1', name: 'grep', parameters: { pattern: 'alpha' } }
+      ] },
+      { tool_calls: [{ id: 'e1', name: 'edit_file', parameters: { file_path: 'src/a.ts', old_string: 'alpha = 1', new_string: 'alpha = 2' } }] },
+      { content: 'Updated alpha to 2.' }
+    ]);
+    const approvals: Array<[string, boolean | undefined]> = [];
+    const changes: string[] = [];
+    const cb = callbacks({
+      onToolApprovalNeeded: async (tool, _params, meta) => { approvals.push([tool, meta?.readOnly]); return true; },
+      onFileChange: (change) => { changes.push(change.filePath); }
+    });
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('rename alpha value to 2', cb);
+    expect(fs.readFileSync(path.join(root, 'src', 'a.ts'), 'utf8')).toContain('alpha = 2');
+    expect(approvals).toEqual([['read_file', true], ['grep', true], ['edit_file', false]]);
+    expect(changes).toEqual(['src/a.ts']);
+    const toolMessages = calls[1].request.messages.filter((message) => message.role === 'tool');
+    expect(toolMessages.map((message) => message.tool_call_id)).toEqual(['r1', 'g1']);
+    expect(String(toolMessages[0].content)).toContain('1\texport const alpha = 1;');
+    expect(cb.messages).toContain('Updated alpha to 2.');
+  });
+
+  it('returns a denial to the model instead of executing', async () => {
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'w1', name: 'write_file', parameters: { file_path: 'x.txt', content: 'x' } }] },
+      { content: 'OK, I will not write it.' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('write x', callbacks({ onToolApprovalNeeded: async () => false }));
+    expect(fs.existsSync(path.join(root, 'x.txt'))).toBe(false);
+    const toolMessage = calls[1].request.messages.find((message) => message.role === 'tool');
+    expect(String(toolMessage?.content)).toMatch(/denied permission/);
+  });
+
+  it('keeps plan mode read-only', async () => {
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 't1', name: 'run_terminal', parameters: { command: 'npm install left-pad' } }] },
+      { content: 'Plan: ...' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('plan it', callbacks({ onToolApprovalNeeded: async () => true }), 'plan');
+    expect(calls[0].tools.map((tool) => tool.name)).not.toContain('edit_file');
+    expect(String(calls[0].request.messages[0].content)).toContain('Plan mode is active');
+    expect(String(calls[1].request.messages.find((message) => message.role === 'tool')?.content)).toMatch(/not available in plan mode/);
+  });
+
+  it('does not duplicate the user prompt already stored by the UI and keeps role alternation on restore', async () => {
+    const { provider, calls } = scriptedProvider([{ content: 'Answer.' }]);
+    const events = [
+      { type: 'message' as const, role: 'user' as const, content: 'first question' },
+      { type: 'tool' as const, tool: 'read_file', content: 'FILE_PATH: src/a.ts\nSuccess: ...' },
+      { type: 'message' as const, role: 'agent' as const, content: 'first answer' },
+      { type: 'message' as const, role: 'user' as const, content: 'second question' }
+    ];
+    const engine = new ArzenoAgent(root, baseSettings(), [], events, { provider });
+    await engine.run('second question\n\n--- Attached file: src/a.ts ---\nexport const alpha = 1;', callbacks());
+    const roles = calls[0].request.messages.map((message) => message.role);
+    expect(roles).toEqual(['system', 'user', 'assistant', 'user']);
+    expect(String(calls[0].request.messages[1].content)).toContain('Tool activity from this earlier turn');
+    expect(String(calls[0].request.messages[3].content)).toContain('--- Attached file');
+  });
+
+  it('stops identical repeated calls with a tool error', async () => {
+    const same = { id: '', name: 'glob', parameters: { pattern: '*.ts' } };
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ ...same, id: 'a' }] },
+      { tool_calls: [{ ...same, id: 'b' }] },
+      { tool_calls: [{ ...same, id: 'c' }] },
+      { content: 'done' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('find ts', callbacks());
+    const lastTool = calls[3].request.messages.filter((message) => message.role === 'tool').pop();
+    expect(String(lastTool?.content)).toMatch(/This exact glob call was already made/);
+  });
+
+  it('lets a call run again when its earlier result was removed from context (no guard deadlock)', async () => {
+    fs.mkdirSync(path.join(root, 'many'));
+    for (let index = 0; index < 200; index++) fs.writeFileSync(path.join(root, 'many', `generated_file_with_a_long_name_${index}.cs`), '');
+    for (let index = 0; index < 9; index++) fs.writeFileSync(path.join(root, `small${index}.txt`), `${'y'.repeat(100)}\n`.repeat(30));
+    const globCall = (id: string) => ({ id, name: 'glob', parameters: { pattern: '**/*.cs', path: 'many' } });
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [globCall('g1')] },
+      { tool_calls: [globCall('g2')] },
+      { tool_calls: Array.from({ length: 9 }, (_, index) => ({ id: `r${index}`, name: 'read_file', parameters: { file_path: `small${index}.txt` } })) },
+      { tool_calls: [globCall('g3')] },
+      { content: 'done' }
+    ]);
+    const cb = callbacks();
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider });
+    await engine.run('list cs files', cb);
+    const globResults = cb.logs.filter(([tool, content]) => tool === 'glob' && content !== 'Executing...').map(([, content]) => content);
+    expect(globResults).toHaveLength(3);
+    expect(globResults[2]).toContain('generated_file_with_a_long_name_');
+    expect(globResults[2]).not.toMatch(/Repeated call/);
+    expect(calls.some((call) => String(call.request.messages[0].content).startsWith('You summarize'))).toBe(true);
+  });
+
+  it('repeats the earlier result instead of a bare error when an identical call is still visible', async () => {
+    const globCall = (id: string) => ({ id, name: 'glob', parameters: { pattern: '*.ts' } });
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [globCall('a')] },
+      { tool_calls: [globCall('b')] },
+      { tool_calls: [globCall('c')] },
+      { content: 'done' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('find ts', callbacks());
+    const c = calls[3].request.messages.find((message) => message.tool_call_id === 'c');
+    expect(String(c?.content)).toMatch(/already made 2 times/);
+    expect(String(c?.content)).toContain('src/a.ts');
+  });
+
+  it('compacts the conversation with a structured summary when the context is full', async () => {
+    const big = `${'x'.repeat(100)}\n`.repeat(400);
+    fs.writeFileSync(path.join(root, 'big.txt'), big);
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'b1', name: 'read_file', parameters: { file_path: 'big.txt' } }] },
+      { content: 'Finished after compaction.' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider });
+    const thinking: string[] = [];
+    const cb = callbacks({ onThinking: (content) => { thinking.push(content); } });
+    await engine.run('read big file', cb);
+    expect(cb.logs.some(([tool, content]) => tool === 'read_file' && content.includes('xxxx'))).toBe(true);
+    expect(String(calls[1].request.messages[0].content)).toMatch(/^You summarize/);
+    const summaryCall = calls.find((call) => String(call.request.messages[0].content).startsWith('You summarize'));
+    expect(summaryCall).toBeTruthy();
+    const finalRequest = calls[calls.length - 1].request.messages;
+    expect(String(finalRequest[1].content)).toContain('This session is being continued from a previous conversation');
+    expect(String(finalRequest[1].content)).toContain('SUMMARY: user wants alpha renamed.');
+    expect(thinking.some((text) => text.startsWith('Conversation compacted'))).toBe(true);
+  });
+
+  it('keeps every user message verbatim through compaction, including the original task and mid-run guidance', async () => {
+    fs.writeFileSync(path.join(root, 'big.txt'), `${'x'.repeat(100)}\n`.repeat(400));
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'b1', name: 'read_file', parameters: { file_path: 'big.txt' } }] },
+      { content: 'Continuing with the rename.' }
+    ]);
+    const events = [
+      { type: 'message' as const, role: 'user' as const, content: 'Redenumeste alpha in omega in src/a.ts si pastreaza tab-urile.' },
+      { type: 'message' as const, role: 'agent' as const, content: 'Am inceput.' },
+      { type: 'message' as const, role: 'user' as const, content: 'continua' }
+    ];
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], events, { provider });
+    let guided = false;
+    await engine.run('continua', callbacks({
+      onToolLog: (tool) => { if (tool === 'read_file' && !guided) { guided = true; engine.addGuidance('nu uita de teste'); } }
+    }));
+    const continuation = String(calls[calls.length - 1].request.messages[1].content);
+    expect(continuation).toContain('This session is being continued');
+    expect(continuation).toContain('[1. original request]\nRedenumeste alpha in omega in src/a.ts si pastreaza tab-urile.');
+    expect(continuation).toContain('[3. message the user sent while you were working]\nnu uita de teste');
+    expect(continuation).toContain('[2. CURRENT REQUEST]\ncontinua');
+  });
+
+  it('turns an endless repeat loop into a final answer without tools instead of failing', async () => {
+    const steps: Step[] = Array.from({ length: 40 }, () => (_request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+      ? { content: 'Proiectul este un magazin online (analiza finala).' }
+      : { tool_calls: [{ id: '', name: 'read_file', parameters: { file_path: 'missing/NAMES.md' } }] });
+    const { provider, calls } = scriptedProvider(steps);
+    const cb = callbacks();
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('analizeaza proiectul', cb);
+    expect(cb.messages).toContain('Proiectul este un magazin online (analiza finala).');
+    expect(calls[calls.length - 1].tools).toEqual([]);
+    expect(calls.length).toBeLessThan(10);
+    const firstError = calls[1].request.messages.find((message) => message.role === 'tool');
+    expect(String(firstError?.content)).toContain('The folder ./ contains:');
+  });
+
+  it('answers with a fallback message when the forced final answer is empty', async () => {
+    const steps: Step[] = Array.from({ length: 40 }, () => (_request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+      ? { content: '' }
+      : { tool_calls: [{ id: '', name: 'read_file', parameters: { file_path: 'nope.md' } }] });
+    const { provider } = scriptedProvider(steps);
+    const cb = callbacks();
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('x', cb);
+    expect(cb.messages.some((message) => message.includes('the model got stuck'))).toBe(true);
+  });
+
+  it('never clears results of the current request, but clears tool results from earlier requests', async () => {
+    fs.writeFileSync(path.join(root, 'one.txt'), `${'1'.repeat(100)}\n`.repeat(60));
+    fs.writeFileSync(path.join(root, 'two.txt'), `${'2'.repeat(100)}\n`.repeat(60));
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'o', name: 'read_file', parameters: { file_path: 'one.txt' } }] },
+      { content: 'first done' },
+      { tool_calls: [{ id: 't', name: 'read_file', parameters: { file_path: 'two.txt' } }] },
+      { content: 'second done' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider });
+    const thinking: string[] = [];
+    await engine.run('read one', callbacks());
+    await engine.run('read two', callbacks({ onThinking: (content) => { thinking.push(content); } }));
+    const finalMessages = calls[calls.length - 1].request.messages;
+    expect(String(finalMessages.find((message) => message.tool_call_id === 'o')?.content)).toContain('[Cleared to save context]');
+    expect(String(finalMessages.find((message) => message.tool_call_id === 't')?.content)).toContain('2222');
+    expect(thinking).toContain('Cleared tool results from earlier requests to free context.');
+  });
+
+  it('stops a re-read loop by asking for an answer with what was gathered', async () => {
+    fs.writeFileSync(path.join(root, 'svc.cs'), Array.from({ length: 50 }, (_, index) => `line ${index}`).join('\n'));
+    let offset = 1;
+    const steps: Step[] = Array.from({ length: 40 }, () => (_request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+      ? { content: 'Analiza finala pe baza fisierelor citite.' }
+      : { content: 'Am inteles arhitectura completa. Voi verifica rapid restul.', tool_calls: [{ id: '', name: 'read_file', parameters: { file_path: 'svc.cs', offset: offset++, limit: 5 } }] });
+    const { provider, calls } = scriptedProvider(steps);
+    const cb = callbacks();
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('analizeaza', cb);
+    expect(cb.messages).toContain('Analiza finala pe baza fisierelor citite.');
+    expect(calls.length).toBeLessThan(15);
+  });
+
+  it('keeps the forced-answer reminder after a compaction, caps tool calls per response, and retries a non-answer once', async () => {
+    fs.writeFileSync(path.join(root, 'big.txt'), `${'b'.repeat(100)}\n`.repeat(400));
+    let finalRequests = 0;
+    const steps: Step[] = Array.from({ length: 10 }, () => (request: ChatRequest, tools: ToolDefinition[]) => {
+      if (tools.length === 0) {
+        finalRequests++;
+        // First forced answer: the model tries to keep exploring (text tool call) and only announces more work.
+        return finalRequests === 1
+          ? { content: 'Continui analiza. Verific restul.', tool_calls: [{ id: 'x', name: 'read_file', parameters: { file_path: 'a.cs' } }] }
+          : { content: 'Analiza finala: proiect .NET + Angular.' };
+      }
+      return { tool_calls: [
+        { id: 'big', name: 'read_file', parameters: { file_path: 'big.txt' } },
+        ...Array.from({ length: 19 }, (_, index) => ({ id: `m${index}`, name: 'read_file', parameters: { file_path: `src/Guessed${index}.cs` } }))
+      ] };
+    });
+    const { provider, calls } = scriptedProvider(steps);
+    const cb = callbacks();
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider });
+    await engine.run('analizeaza proiectul', cb);
+    const forced = calls.filter((call) => call.tools.length === 0 && !String(call.request.messages[0].content).startsWith('You summarize'));
+    expect(forced.length).toBe(2);
+    for (const call of forced) {
+      expect(String(call.request.messages[call.request.messages.length - 1].content)).toContain('Tools are disabled for this response');
+    }
+    expect(String(forced[0].request.messages[1].content)).toContain('This session is being continued');
+    expect(String(forced[0].request.messages[1].content)).toContain('Files already read in this session');
+    expect(cb.messages).toContain('Analiza finala: proiect .NET + Angular.');
+    // The tool results only reach the model through the compaction transcript here.
+    const summarySource = String(calls.find((call) => String(call.request.messages[0].content).startsWith('You summarize'))!.request.messages[1].content);
+    expect(summarySource.match(/\[tool result \(read_file\)\]/g)).toHaveLength(20);
+    expect(summarySource.match(/Not executed: at most 16 tool calls/g)).toHaveLength(4);
+    expect(summarySource.match(/The folder src\/ contains:/g)).toHaveLength(1);
+  });
+
+  it('delegates to an explore sub-agent and returns its report', async () => {
+    const { provider } = scriptedProvider([
+      { tool_calls: [{ id: 's1', name: 'task', parameters: { description: 'find alpha', prompt: 'Where is alpha defined?', subagent_type: 'explore' } }] },
+      (request, tools) => {
+        expect(String(request.messages[0].content)).toContain('read-only codebase search sub-agent');
+        expect(tools.map((tool) => tool.name)).not.toContain('edit_file');
+        return { content: 'alpha is defined in src/a.ts:1' };
+      },
+      (request) => {
+        const toolMessage = request.messages.find((message) => message.role === 'tool');
+        expect(String(toolMessage?.content)).toBe('alpha is defined in src/a.ts:1');
+        return { content: 'It is in src/a.ts:1.' };
+      }
+    ]);
+    const cb = callbacks();
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('where is alpha?', cb);
+    expect(cb.messages).toContain('It is in src/a.ts:1.');
+  });
+
+  it('stops relaunching an identical sub-agent task whose report differs each time', async () => {
+    const task = { description: 'Check tooling', prompt: 'Run dotnet --info and report.', subagent_type: 'explore' };
+    let launches = 0;
+    const launch: Step = { tool_calls: [{ id: '', name: 'task', parameters: task }] };
+    const report: Step = (request) => {
+      expect(String(request.messages[0].content)).toContain('read-only codebase search sub-agent');
+      launches++;
+      return { content: `I cannot run commands (attempt ${launches}).` };
+    };
+    const { provider, calls } = scriptedProvider([
+      launch, report, launch, report, launch, launch,
+      (request, tools) => {
+        expect(tools).toHaveLength(0);
+        return { content: 'Nu pot rula comenzi in acest mod.' };
+      }
+    ]);
+    const cb = callbacks();
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('verifica mediul', cb);
+    expect(launches).toBe(2);
+    expect(cb.messages).toContain('Nu pot rula comenzi in acest mod.');
+    const blocked = calls.flatMap((call) => call.request.messages).filter((message) => message.role === 'tool' && String(message.content).startsWith('Error: This exact task call'));
+    expect(blocked.length).toBeGreaterThan(0);
+  });
+
+  it('offers only a read-only task tool in plan mode and no shell hints', async () => {
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 's1', name: 'task', parameters: { description: 'check env', prompt: 'Run dotnet --info.', subagent_type: 'general-purpose' } }] },
+      (request, tools) => {
+        expect(tools.map((tool) => tool.name)).toEqual(['read_file', 'glob', 'grep', 'list_directory']);
+        expect(String(request.messages[0].content)).toContain('You have no shell');
+        expect(String(request.messages[0].content)).not.toContain('# Skills');
+        return { content: 'I cannot run commands.' };
+      },
+      { content: 'Plan: ...' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('implementeaza tot', callbacks({ onToolApprovalNeeded: async () => true }), 'plan');
+    const system = String(calls[0].request.messages[0].content);
+    expect(system).toContain('run_terminal is not available');
+    expect(system).not.toContain('Shell used by run_terminal');
+    const taskTool = calls[0].tools.find((tool) => tool.name === 'task')!;
+    expect(taskTool.description).toContain('CANNOT run commands');
+    expect(taskTool.parameters.properties.subagent_type).toBeUndefined();
+  });
+
+  it('asks the user through onAskUser and tracks todos', async () => {
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [
+        { id: 'td', name: 'todo_write', parameters: { todos: [{ content: 'Pick a name', activeForm: 'Picking a name', status: 'in_progress' }] } },
+        { id: 'q', name: 'ask_user', parameters: { question: 'Which name?', options: [{ label: 'beta (Recommended)' }, { label: 'gamma' }] } }
+      ] },
+      { content: 'Using gamma.' }
+    ]);
+    const onAskUser = vi.fn(async () => 'gamma');
+    const cb = callbacks({ onAskUser });
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('rename', cb);
+    expect(onAskUser).toHaveBeenCalledWith('Which name?', [{ label: 'beta (Recommended)', description: undefined }, { label: 'gamma', description: undefined }], false);
+    expect(String(calls[1].request.messages.filter((message) => message.role === 'tool')[1].content)).toContain('gamma');
+    expect(engine.getTodos()).toEqual([{ content: 'Pick a name', activeForm: 'Picking a name', status: 'in_progress' }]);
+    expect(cb.logs.some(([tool, content]) => tool === 'todo_write' && content.includes('[~] Picking a name'))).toBe(true);
+  });
+
+  it('retries transient provider errors with backoff', async () => {
+    vi.useFakeTimers();
+    try {
+      const { provider } = scriptedProvider([{ content: 'Recovered.' }]);
+      const original = provider.invokeAsync.getMockImplementation()!;
+      provider.invokeAsync.mockImplementationOnce(async () => { throw new Error('HTTP 503 overloaded'); });
+      provider.invokeAsync.mockImplementation(original);
+      const cb = callbacks();
+      const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+      const done = engine.run('hello', cb);
+      await vi.runAllTimersAsync();
+      await done;
+      expect(cb.messages).toContain('Recovered.');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('can continue the same conversation with its full transcript', async () => {
+    const { provider } = scriptedProvider([{ content: 'one' }]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider, conversationId: 'c1' });
+    expect(engine.canContinue('c1', 1)).toBe(false);
+    await engine.run('hello', callbacks());
+    engine.markConversationLength(2);
+    expect(engine.canContinue('c1', 3)).toBe(true);
+    expect(engine.canContinue('c1', 4)).toBe(false);
+    expect(engine.canContinue('c2', 3)).toBe(false);
+  });
+
+  describe('interaction: approvals, plans, sub-agents', () => {
+    it('shows the proposed diff and a session scope before an edit is approved, without touching the file', async () => {
+      const { provider } = scriptedProvider([
+        { tool_calls: [{ id: 'r1', name: 'read_file', parameters: { file_path: 'src/a.ts' } }] },
+        { tool_calls: [{ id: 'e1', name: 'edit_file', parameters: { file_path: 'src/a.ts', old_string: 'alpha = 1', new_string: 'alpha = 2' } }] },
+        { content: 'Done.' }
+      ]);
+      let seen: ToolApprovalMeta | undefined;
+      let contentDuringApproval = '';
+      const cb = callbacks({
+        onToolApprovalNeeded: async (tool, _params, meta) => {
+          if (tool === 'edit_file') {
+            seen = meta;
+            contentDuringApproval = fs.readFileSync(path.join(root, 'src', 'a.ts'), 'utf8');
+          }
+          return true;
+        }
+      });
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('set alpha to 2', cb);
+      expect(contentDuringApproval).toBe('export const alpha = 1;\n');
+      expect(seen?.preview).toEqual({ filePath: 'src/a.ts', oldContent: 'export const alpha = 1;\n', newContent: 'export const alpha = 2;\n', created: false });
+      expect(seen?.scopeKey).toBe('edits');
+    });
+
+    it('forwards the user\'s instructions when a tool call is denied with feedback', async () => {
+      const { provider, calls } = scriptedProvider([
+        { tool_calls: [{ id: 'w1', name: 'write_file', parameters: { file_path: 'src/b.ts', content: 'x' } }] },
+        { content: 'OK, using src/c.ts instead.' }
+      ]);
+      const cb = callbacks({
+        onToolApprovalNeeded: async (_tool, _params, meta) => { if (meta) meta.feedback = 'Put it in src/c.ts instead'; return false; }
+      });
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('create b', cb);
+      const toolMessage = calls[1].request.messages.find((message) => message.role === 'tool');
+      expect(String(toolMessage?.content)).toContain('Put it in src/c.ts instead');
+      expect(String(toolMessage?.content)).toContain('nothing was changed');
+      expect(fs.existsSync(path.join(root, 'src', 'b.ts'))).toBe(false);
+    });
+
+    it('scopes "allow for this session" by command prefix and never for compound commands or deletions', () => {
+      const call = (name: string, parameters: Record<string, unknown>) => ({ id: 'x', name, parameters });
+      expect(approvalScope(call('run_terminal', { command: 'npm test -- --watch=false' }))).toEqual({ scopeKey: 'run:npm test', scopeLabel: '`npm test` commands' });
+      expect(approvalScope(call('run_terminal', { command: 'npm run build' })).scopeKey).toBe('run:npm run build');
+      expect(approvalScope(call('run_terminal', { command: 'dotnet.exe build -c Release' })).scopeKey).toBe('run:dotnet build');
+      expect(approvalScope(call('run_terminal', { command: 'npm test && rm -rf dist' }))).toEqual({});
+      expect(approvalScope(call('run_terminal', { command: 'node script.js > out.txt' }))).toEqual({});
+      expect(approvalScope(call('delete_file', { file_path: 'a.ts' }))).toEqual({});
+      expect(approvalScope(call('web_fetch', { url: 'https://docs.example.com/a' })).scopeKey).toBe('fetch:docs.example.com');
+    });
+
+    it('offers exit_plan_mode in plan mode and switches to agent mode when the plan is approved', async () => {
+      const plan = '1. Change alpha to 2 in src/a.ts';
+      const { provider, calls } = scriptedProvider([
+        (_request, tools) => {
+          expect(tools.map((tool) => tool.name)).toContain('exit_plan_mode');
+          expect(tools.map((tool) => tool.name)).not.toContain('edit_file');
+          return { tool_calls: [{ id: 'p1', name: 'exit_plan_mode', parameters: { plan } }] };
+        },
+        (_request, tools) => {
+          expect(tools.map((tool) => tool.name)).toContain('edit_file');
+          expect(tools.map((tool) => tool.name)).not.toContain('exit_plan_mode');
+          return { tool_calls: [{ id: 'r1', name: 'read_file', parameters: { file_path: 'src/a.ts' } }] };
+        },
+        { tool_calls: [{ id: 'e1', name: 'edit_file', parameters: { file_path: 'src/a.ts', old_string: 'alpha = 1', new_string: 'alpha = 2' } }] },
+        { content: 'Implemented.' }
+      ]);
+      const plans: string[] = [];
+      const modes: string[] = [];
+      const cb = callbacks({
+        onPlanApproval: async (value) => { plans.push(value); return { approved: true }; },
+        onModeChange: (mode) => { modes.push(mode); },
+        onToolApprovalNeeded: async () => true
+      });
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('plan then do it', cb, 'plan');
+      expect(plans).toEqual([plan]);
+      expect(modes).toEqual(['agent']);
+      expect(String(calls[0].request.messages[0].content)).toContain('call exit_plan_mode');
+      expect(String(calls[1].request.messages[0].content)).not.toContain('# Plan mode');
+      expect(fs.readFileSync(path.join(root, 'src', 'a.ts'), 'utf8')).toContain('alpha = 2');
+    });
+
+    it('ends the turn when the plan is rejected without feedback, and revises it when feedback is given', async () => {
+      const exit = { tool_calls: [{ id: '', name: 'exit_plan_mode', parameters: { plan: 'Plan A' } }] };
+      const first = scriptedProvider([exit, { content: 'should not be requested' }]);
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider: first.provider })
+        .run('plan', callbacks({ onPlanApproval: async () => ({ approved: false }) }), 'plan');
+      expect(first.calls.length).toBe(1);
+
+      const second = scriptedProvider([exit, { content: 'Revised: Plan B.' }]);
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider: second.provider })
+        .run('plan', callbacks({ onPlanApproval: async () => ({ approved: false, feedback: 'Use plan B' }) }), 'plan');
+      const toolMessage = second.calls[1].request.messages.find((message) => message.role === 'tool');
+      expect(String(toolMessage?.content)).toContain('Use plan B');
+      expect(second.calls[1].tools.map((tool) => tool.name)).toContain('exit_plan_mode');
+    });
+
+    it('does not offer exit_plan_mode when the host cannot show a plan approval', async () => {
+      const { provider, calls } = scriptedProvider([{ content: 'Plan: ...' }]);
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('plan', callbacks(), 'plan');
+      expect(calls[0].tools.map((tool) => tool.name)).not.toContain('exit_plan_mode');
+    });
+
+    it('runs independent explore sub-agents in parallel and labels their logs for grouping', async () => {
+      let active = 0;
+      let peak = 0;
+      const subagentStep = async (label: string) => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        active--;
+        return { content: `Report ${label}`, tool_calls: [], stop_reason: 'stop' } as ChatCompletionResponse;
+      };
+      const parentSteps: Array<Partial<ChatCompletionResponse>> = [
+        { tool_calls: [
+          { id: 't1', name: 'task', parameters: { description: 'find alpha', prompt: 'Where is alpha?', subagent_type: 'explore' } },
+          { id: 't2', name: 'task', parameters: { description: 'find beta', prompt: 'Where is beta?', subagent_type: 'explore' } }
+        ] },
+        { content: 'Both found.' }
+      ];
+      const provider = {
+        providerName: 'mock',
+        modelId: 'mock-model',
+        invokeAsync: vi.fn(async (request: ChatRequest) => {
+          const system = String(request.messages[0]?.content || '');
+          if (system.includes('read-only codebase search sub-agent')) return subagentStep(String(request.messages[1]?.content || ''));
+          return { content: '', tool_calls: [], stop_reason: 'stop', ...(parentSteps.shift() || { content: 'Done.' }) } as ChatCompletionResponse;
+        }),
+        testConnectionAsync: vi.fn(async () => true),
+        listModelsAsync: vi.fn(async () => [])
+      };
+      const cb = callbacks();
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('find both', cb);
+      expect(peak).toBe(2);
+      expect(cb.logs).toEqual(expect.arrayContaining([
+        ['task', '[sub-agent: find alpha] Started (explore)'],
+        ['task', '[sub-agent: find beta] Started (explore)'],
+        ['task', 'find alpha\n\nReport Where is alpha?'],
+        ['task', 'find beta\n\nReport Where is beta?']
+      ]));
+      expect(cb.messages).toContain('Both found.');
+    });
+
+    it('runs explore sub-agents one at a time when the server has a single slot (llama.cpp -np 1)', async () => {
+      let active = 0;
+      let peak = 0;
+      const parentSteps: Array<Partial<ChatCompletionResponse>> = [
+        { tool_calls: [
+          { id: 't1', name: 'task', parameters: { description: 'find alpha', prompt: 'Where is alpha?', subagent_type: 'explore' } },
+          { id: 't2', name: 'task', parameters: { description: 'find beta', prompt: 'Where is beta?', subagent_type: 'explore' } }
+        ] },
+        { content: 'Both found.' }
+      ];
+      const provider = {
+        providerName: 'mock',
+        modelId: 'mock-model',
+        parallelSlots: vi.fn(async () => 1),
+        invokeAsync: vi.fn(async (request: ChatRequest) => {
+          const system = String(request.messages[0]?.content || '');
+          if (!system.includes('read-only codebase search sub-agent')) return { content: '', tool_calls: [], stop_reason: 'stop', ...(parentSteps.shift() || { content: 'Done.' }) } as ChatCompletionResponse;
+          active++;
+          peak = Math.max(peak, active);
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          active--;
+          return { content: 'Report', tool_calls: [], stop_reason: 'stop' } as ChatCompletionResponse;
+        }),
+        testConnectionAsync: vi.fn(async () => true),
+        listModelsAsync: vi.fn(async () => [])
+      };
+      const cb = callbacks();
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('find both', cb);
+      expect(peak).toBe(1);
+      expect(cb.messages).toContain('Both found.');
+    });
+
+    it('makes an explore sub-agent report when its context fills up instead of compacting and reading again', async () => {
+      fs.writeFileSync(path.join(root, 'big.ts'), `${'export const filler = "0123456789";\n'.repeat(1400)}`);
+      const subagentRequests: ChatRequest[] = [];
+      let parentStep = 0;
+      const provider = {
+        providerName: 'mock',
+        modelId: 'mock-model',
+        invokeAsync: vi.fn(async (request: ChatRequest, tools: ToolDefinition[] = []) => {
+          const system = String(request.messages[0]?.content || '');
+          if (system.startsWith('You summarize coding-agent conversations')) throw new Error('an explore sub-agent must not be compacted');
+          if (!system.includes('read-only codebase search sub-agent')) {
+            parentStep++;
+            return (parentStep === 1
+              ? { content: '', tool_calls: [{ id: 't1', name: 'task', parameters: { description: 'read big', prompt: 'Read big.ts', subagent_type: 'explore' } }], stop_reason: 'stop' }
+              : { content: 'Done.', tool_calls: [], stop_reason: 'stop' }) as ChatCompletionResponse;
+          }
+          subagentRequests.push(request);
+          if (tools.length === 0) return { content: 'Report from what I read.', tool_calls: [], stop_reason: 'stop' } as ChatCompletionResponse;
+          const read = subagentRequests.length;
+          return { content: '', tool_calls: [{ id: `r${read}`, name: 'read_file', parameters: { file_path: 'big.ts', offset: read * 300, limit: 300 } }], stop_reason: 'stop' } as ChatCompletionResponse;
+        }),
+        testConnectionAsync: vi.fn(async () => true),
+        listModelsAsync: vi.fn(async () => [])
+      };
+      const cb = callbacks();
+      await new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider }).run('read it', cb);
+      const last = subagentRequests[subagentRequests.length - 1];
+      expect(JSON.stringify(last.messages)).toContain('Your context window is nearly full.');
+      expect(subagentRequests.length).toBeLessThan(30);
+      expect(cb.logs.some(([tool, content]) => tool === 'task' && content.includes('Report from what I read.'))).toBe(true);
+    });
+  });
+
+  describe('mode and transcript guards', () => {
+    it('refuses tools that are not offered in the current mode, even read-only ones', async () => {
+      const { provider, calls } = scriptedProvider([
+        { tool_calls: [{ id: 'x1', name: 'run_terminal', parameters: { command: 'git status' } }] },
+        { content: 'Here is the plan.' }
+      ]);
+      const approvals: string[] = [];
+      const cb = callbacks({ onToolApprovalNeeded: async (tool) => { approvals.push(tool); return true; } });
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('plan it', cb, 'plan');
+      const toolMessage = calls[1].request.messages.find((message) => message.role === 'tool');
+      expect(String(toolMessage?.content)).toContain('not available in plan mode');
+      expect(approvals).toEqual([]);
+    });
+
+    it('never sends two user messages in a row after an empty response', async () => {
+      const { provider, calls } = scriptedProvider([{ content: '' }, { content: 'Answer.' }]);
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('question', callbacks());
+      const roles = calls[1].request.messages.map((message) => message.role);
+      expect(roles).toEqual(['system', 'user']);
+      expect(String(calls[1].request.messages[1].content)).toContain('Your last response was empty');
+    });
+  });
+
+  describe('history restore and context panel', () => {
+    const userEvent = (content: string) => ({ type: 'message' as const, role: 'user' as const, content });
+    const sentRoles = (calls: Array<{ request: ChatRequest }>) => calls[0].request.messages.map((message) => `${message.role}:${String(message.content).split('\n')[0]}`);
+
+    it('sends a retried prompt once, even when an earlier attempt got no answer', async () => {
+      const { provider, calls } = scriptedProvider([{ content: 'Done.' }]);
+      // The earlier attempt was saved twice (old behaviour); the new run sends the same prompt again.
+      const engine = new ArzenoAgent(root, baseSettings(), [], [userEvent('find anomalies'), userEvent('find anomalies')], { provider });
+      await engine.run('find anomalies', callbacks());
+      expect(sentRoles(calls).map((line) => line.split(':')[0])).toEqual(['system', 'user']);
+      expect(sentRoles(calls)[1]).toBe('user:find anomalies');
+    });
+
+    it('keeps an earlier unanswered request and marks that it got no answer', async () => {
+      const { provider, calls } = scriptedProvider([{ content: 'Done.' }]);
+      const engine = new ArzenoAgent(root, baseSettings(), [], [userEvent('first question')], { provider });
+      await engine.run('second question', callbacks());
+      expect(sentRoles(calls).slice(1)).toEqual(['user:first question', 'assistant:(The previous request ended before an answer was given.)', 'user:second question']);
+    });
+
+    it('counts the system prompt and tool definitions and shows them in the snapshot before the first request', () => {
+      const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider: scriptedProvider([]).provider });
+      const stats = engine.getContextStats();
+      expect(stats.systemTokens).toBeGreaterThan(1000);
+      const snapshot = engine.getContextSnapshot();
+      expect(snapshot.startsWith('===== SYSTEM PROMPT (~')).toBe(true);
+      expect(snapshot).toMatch(/===== TOOLS \(\d+ definitions, ~\d+ tokens\) =====\nread_file, write_file/);
+    });
+
+    it('shows the reply being generated while the model is still answering', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const provider = {
+        providerName: 'mock',
+        modelId: 'mock-model',
+        invokeAsync: vi.fn(async () => ({ content: 'unused', tool_calls: [], stop_reason: 'stop' })),
+        invokeStreamAsync: vi.fn(async (_request: ChatRequest, _tools: ToolDefinition[], onChunk: (content: string) => void) => {
+          onChunk('Partial answer so far');
+          await gate;
+          return { content: 'Partial answer so far, finished.', tool_calls: [], stop_reason: 'stop' } as ChatCompletionResponse;
+        }),
+        testConnectionAsync: vi.fn(async () => true),
+        listModelsAsync: vi.fn(async () => [])
+      };
+      const engine = new ArzenoAgent(root, baseSettings({ streamResponses: true }), [], [], { provider });
+      const running = engine.run('explain', callbacks());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(engine.getContextSnapshot()).toMatch(/===== ASSISTANT \(generating, \d+s\) =====\nPartial answer so far$/);
+      release();
+      await running;
+      expect(engine.getContextSnapshot()).not.toContain('(generating');
+    });
+  });
+
+  describe('replies that only announce the next step', () => {
+    it('recognises announcements in Romanian and English, but not answers or questions', () => {
+      for (const text of [
+        'Voi explora structura proiectului pentru a înțelege ce conține.',
+        'O să verific mai întâi fișierul de configurare.',
+        'Let me look at the structure.',
+        "I'll run the tests now.",
+        'Found the service. Next, I will read its tests.'
+      ]) expect(isAnnouncementOnly(text), text).toBe(true);
+      for (const text of [
+        'Am adăugat filtrul și testele trec.',
+        'Done.',
+        'Vrei să continui cu varianta A?',
+        'Let me know if you want me to continue?',
+        '## Anomalii găsite\n1. a\n2. b\n3. c\n4. d\n5. e\n6. f\n7. g'
+      ]) expect(isAnnouncementOnly(text), text).toBe(false);
+    });
+
+    it('reminds the model to call the tool it announced, then continues normally', async () => {
+      const { provider, calls } = scriptedProvider([
+        { content: 'Voi explora structura proiectului pentru a înțelege ce conține.' },
+        { tool_calls: [{ id: 'l1', name: 'list_directory', parameters: { path: '.' } }] },
+        { content: 'Proiectul conține src/a.ts.' }
+      ]);
+      const cb = callbacks();
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('analizează proiectul', cb);
+      expect(calls.length).toBe(3);
+      expect(String(calls[1].request.messages[calls[1].request.messages.length - 1].content)).toContain('did not call any tool');
+      expect(cb.logs.some(([tool]) => tool === 'list_directory')).toBe(true);
+      expect(cb.messages[cb.messages.length - 1]).toBe('Proiectul conține src/a.ts.');
+    });
+
+    it('stops with an explanation when the model keeps announcing without calling tools', async () => {
+      const announce = { content: 'Let me look at the structure.' };
+      const { provider, calls } = scriptedProvider([announce, announce, announce, { content: 'unused' }]);
+      const cb = callbacks();
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('analyze', cb);
+      expect(calls.length).toBe(3);
+      expect(cb.messages[cb.messages.length - 1]).toContain('did not call any tool, even after 2 reminders');
+      expect(cb.messages[cb.messages.length - 1]).toContain('may not support tool calling');
+    });
+
+    it('says when the server reports a prompt smaller than the tool definitions', async () => {
+      const metrics = { tokens: 20, durationMs: 100, tokensPerSecond: 200, promptTokens: 1400 };
+      const announce = { content: 'Let me look at the structure.', metrics };
+      const { provider } = scriptedProvider([announce, announce, announce]);
+      const thoughts: string[] = [];
+      const cb = callbacks({ onThinking: (text) => { thoughts.push(text); } });
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('analyze', cb);
+      expect(thoughts.filter((text) => text.includes('probably not passing the tools')).length).toBe(1);
+      expect(cb.messages[cb.messages.length - 1]).toContain('most likely not passing the tools');
+    });
+
+    it('does not suspect the server when the prompt size was only estimated', async () => {
+      const metrics = { tokens: 20, durationMs: 100, tokensPerSecond: 200, promptTokens: 1400, promptTokensEstimated: true };
+      const { provider } = scriptedProvider([{ content: 'Gata.', metrics }]);
+      const thoughts: string[] = [];
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('salut', callbacks({ onThinking: (text) => { thoughts.push(text); } }));
+      expect(thoughts.some((text) => text.includes('not passing the tools'))).toBe(false);
+    });
+  });
+
+  describe('ask mode and prompt consistency', () => {
+    it('gives ask mode the read-only tools and a prompt that never mentions tools it lacks', async () => {
+      const { provider, calls } = scriptedProvider([{ content: 'Răspuns.' }]);
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('ce face proiectul?', callbacks(), 'ask');
+      expect(calls[0].tools.map((tool) => tool.name).sort()).toEqual(['glob', 'grep', 'list_directory', 'read_file']);
+      const system = String(calls[0].request.messages[0].content);
+      expect(system).toContain('# Ask mode');
+      for (const missing of ['edit_file', 'write_file', 'todo_write', 'run_terminal', '# Git safety']) expect(system, missing).not.toContain(missing);
+      expect(system).toContain('never write a tool call as text');
+    });
+
+    it('refuses edits in ask mode even if the model tries them', async () => {
+      const { provider, calls } = scriptedProvider([
+        { tool_calls: [{ id: 'w1', name: 'write_file', parameters: { file_path: 'src/new.ts', content: 'x' } }] },
+        { content: 'Nu pot modifica în modul Ask.' }
+      ]);
+      await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('scrie un fișier', callbacks({ onToolApprovalNeeded: async () => true }), 'ask');
+      const toolMessage = calls[1].request.messages.find((message) => message.role === 'tool');
+      expect(String(toolMessage?.content)).toContain('not available in ask mode');
+      expect(fs.existsSync(path.join(root, 'src', 'new.ts'))).toBe(false);
+    });
+  });
+});
+
+describe('other open projects', () => {
+  let other: string;
+  beforeEach(() => {
+    other = fs.mkdtempSync(path.join(os.tmpdir(), 'arzeno-other-'));
+    fs.writeFileSync(path.join(other, 'shared.ts'), 'export const SHARED_SECRET_NAME = 42;\n');
+  });
+  afterEach(() => fs.rmSync(other, { recursive: true, force: true }));
+
+  const otherProjects = () => [{ name: 'shared-lib', path: other }];
+
+  it('reads another project only after the user approves it, and lists it in the prompt', async () => {
+    const target = path.join(other, 'shared.ts');
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'r1', name: 'read_file', parameters: { file_path: target } }] },
+      { content: 'Read it.' }
+    ]);
+    const approvals: Array<ToolApprovalMeta | undefined> = [];
+    const engine = new ArzenoAgent(root, baseSettings({ autoApproveTools: true }), [], [], { provider, otherProjects });
+    await engine.run('look at the shared lib', callbacks({ onToolApprovalNeeded: async (_tool, _parameters, meta) => { approvals.push(meta); return true; } }));
+    expect(String(calls[0].request.messages[0].content)).toContain(`Other open projects`);
+    expect(approvals[0]).toMatchObject({ crossProject: true, scopeKey: `project:${other}` });
+    const toolMessage = calls[1].request.messages.find((message) => message.role === 'tool');
+    expect(String(toolMessage?.content)).toContain('SHARED_SECRET_NAME');
+  });
+
+  it('does not read it when the user refuses, and never writes there', async () => {
+    const target = path.join(other, 'shared.ts');
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'r1', name: 'read_file', parameters: { file_path: target } }] },
+      { tool_calls: [{ id: 'w1', name: 'write_file', parameters: { file_path: path.join(other, 'new.ts'), content: 'x' } }] },
+      { content: 'Stopped.' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider, otherProjects });
+    await engine.run('change the shared lib', callbacks({ onToolApprovalNeeded: async (_tool, _parameters, meta) => !meta?.crossProject }));
+    const results = calls[2].request.messages.filter((message) => message.role === 'tool').map((message) => String(message.content));
+    expect(results[0]).toContain('did not allow reading project shared-lib');
+    expect(results[0]).not.toContain('SHARED_SECRET_NAME');
+    expect(results[1]).toContain('did not allow this change outside the project');
+    expect(fs.existsSync(path.join(other, 'new.ts'))).toBe(false);
+  });
+});
+
+describe('paths outside the workspace', () => {
+  let outside: string;
+  beforeEach(() => {
+    outside = fs.mkdtempSync(path.join(os.tmpdir(), 'arzeno-outside-'));
+    fs.mkdirSync(path.join(outside, 'docs'));
+    fs.writeFileSync(path.join(outside, 'docs', 'notes.md'), 'OUTSIDE_NOTES\n');
+    fs.writeFileSync(path.join(outside, 'docs', 'more.md'), 'MORE_NOTES\n');
+  });
+  afterEach(() => fs.rmSync(outside, { recursive: true, force: true }));
+
+  it('reads a folder outside the project once the user allows it, then without asking again', async () => {
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'r1', name: 'read_file', parameters: { file_path: path.join(outside, 'docs', 'notes.md') } }] },
+      { tool_calls: [{ id: 'r2', name: 'read_file', parameters: { file_path: path.join(outside, 'docs', 'more.md') } }] },
+      { content: 'Read both.' }
+    ]);
+    const asked: Array<ToolApprovalMeta | undefined> = [];
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('read my notes outside the project', callbacks({ onToolApprovalNeeded: async (_tool, _parameters, meta) => { asked.push(meta); return true; } }));
+    const results = calls[2].request.messages.filter((message) => message.role === 'tool').map((message) => String(message.content));
+    expect(results[0]).toContain('OUTSIDE_NOTES');
+    expect(results[1]).toContain('MORE_NOTES');
+    const outsideAsks = asked.filter((meta) => meta?.crossProject);
+    expect(outsideAsks).toHaveLength(1);
+    expect(outsideAsks[0]?.description).toContain(path.join(outside, 'docs'));
+  });
+
+  it('does not read outside the project when the user says no', async () => {
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'r1', name: 'read_file', parameters: { file_path: path.join(outside, 'docs', 'notes.md') } }] },
+      { content: 'Ok.' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings({ autoApproveTools: true }), [], [], { provider });
+    await engine.run('read it', callbacks({ onToolApprovalNeeded: async (_tool, _parameters, meta) => !meta?.crossProject }));
+    const result = String(calls[1].request.messages.find((message) => message.role === 'tool')?.content);
+    expect(result).toContain('did not allow reading outside the project');
+    expect(result).not.toContain('OUTSIDE_NOTES');
+  });
+
+  it('asks before every change outside the project, with the diff, and writes only when allowed', async () => {
+    const target = path.join(outside, 'docs', 'new.md');
+    const { provider } = scriptedProvider([
+      { tool_calls: [{ id: 'w1', name: 'write_file', parameters: { file_path: target, content: 'first' } }] },
+      { tool_calls: [{ id: 'w2', name: 'write_file', parameters: { file_path: path.join(outside, 'docs', 'second.md'), content: 'second' } }] },
+      { content: 'Done.' }
+    ]);
+    const asked: Array<ToolApprovalMeta | undefined> = [];
+    let answer = true;
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('write notes outside', callbacks({ onToolApprovalNeeded: async (_tool, _parameters, meta) => {
+      asked.push(meta);
+      const result = answer;
+      answer = false;
+      return result;
+    } }));
+    expect(asked.filter((meta) => meta?.crossProject)).toHaveLength(2);
+    expect(asked[0]?.preview).toMatchObject({ newContent: 'first', created: true });
+    expect(fs.readFileSync(target, 'utf8')).toBe('first');
+    expect(fs.existsSync(path.join(outside, 'docs', 'second.md'))).toBe(false);
+  });
+});
+
+describe('the Stop button', () => {
+  it('does not wait for a sub-agent stuck in a long step', async () => {
+    let calls = 0;
+    const provider = {
+      providerName: 'mock',
+      modelId: 'mock-model',
+      invokeAsync: vi.fn(async () => {
+        calls++;
+        // The parent launches a sub-agent; the sub-agent's model call takes far longer than the test.
+        if (calls === 1) return { content: '', tool_calls: [{ id: 's1', name: 'task', parameters: { description: 'slow', prompt: 'Take your time.', subagent_type: 'explore' } }], stop_reason: 'stop' };
+        await new Promise((resolve) => setTimeout(resolve, 4000));
+        return { content: 'late report', tool_calls: [], stop_reason: 'stop' };
+      }),
+      testConnectionAsync: vi.fn(async () => true),
+      listModelsAsync: vi.fn(async () => [])
+    };
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider: provider as any, conversationId: 'c1' });
+    const running = engine.run('look around', callbacks());
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const started = Date.now();
+    engine.stopEverything();
+    await running;
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+});

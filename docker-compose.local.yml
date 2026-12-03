@@ -1,0 +1,15 @@
+# Try Arzeno on this computer, without a domain or a reverse proxy:
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+#   docker logs arzeno          (one-time password)
+#   open http://localhost:8765
+# Projects live in a Docker volume here; create or clone them from the page.
+services:
+  arzeno:
+    environment:
+      ARZENO_PUBLIC_URL: ""         # accept the address the browser uses (localhost or 127.0.0.1)
+      ARZENO_TRUST_PROXY: "0"       # no reverse proxy in front
+    volumes:
+      - arzeno-local-projects:/projects
+
+volumes:
+  arzeno-local-projects:

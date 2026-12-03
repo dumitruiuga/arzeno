@@ -1,0 +1,106 @@
+export type ProviderType = 'OpenAICompatible' | 'OpenAI' | 'Anthropic' | 'OpenRouter' | 'GoogleGemini';
+export type ChatMode = 'agent' | 'ask' | 'plan' | `builtin:${string}` | string;
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  type: ProviderType;
+  baseUrl: string;
+  model: string;
+  modelContexts?: Record<string, number>;
+  /** Whether each model accepts images: reported by the server, or set by the user in Settings. */
+  modelVision?: Record<string, boolean>;
+  apiKey: string;
+}
+
+export interface ProviderModel {
+  id: string;
+  contextLength?: number;
+  /** True or false when the server says whether the model accepts images; undefined when it does not say. */
+  vision?: boolean;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface PermissionRule {
+  tool: string;
+  matcher?: string;
+  decision: 'allow' | 'deny' | 'ask';
+}
+
+export interface AppSettings {
+  activeProviderId: string;
+  providers: ProviderConfig[];
+  maxIterations: number;
+  maxContextK: number;
+  contextCompactionThreshold: number;
+  autoApplyEdits: boolean;
+  timeoutSeconds: number;
+  streamResponses: boolean;
+  temperature: number;
+  repeatPenalty: number;
+  autoApproveTools: boolean;
+  mcpServers: McpServerConfig[];
+  permissionRules: PermissionRule[];
+}
+
+/**
+ * Context window used for a run: the active model's own size when it is known (detected or saved in
+ * modelContexts); "Fallback context" (maxContextK) only for models whose size is unknown.
+ */
+export function resolveContextWindow(settings: Pick<AppSettings, 'providers' | 'activeProviderId' | 'maxContextK'>): { tokens: number; source: 'model' | 'fallback' } {
+  const provider = settings.providers.find((item) => item.id === settings.activeProviderId) || settings.providers[0];
+  const modelContext = provider?.modelContexts?.[provider.model];
+  if (modelContext && modelContext > 0) return { tokens: modelContext, source: 'model' };
+  return { tokens: (settings.maxContextK > 0 ? settings.maxContextK : 120) * 1000, source: 'fallback' };
+}
+
+/** Families known to accept images, for servers that do not report it (OpenAI, Anthropic, Gemini and others). */
+const VISION_MODEL_NAMES = /gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-5|\bo[134](?:-|$)|claude-(?:3|sonnet|opus|haiku|fable)|gemini|gemma-?3|llava|vision|[-_.]vl\b|-vl-|qwen[\d.]*-?vl|qvq|pixtral|mistral-small-3|minicpm-v|moondream|internvl|idefics|smolvlm|llama-?4|kimi-vl/i;
+
+export function guessVisionFromName(model: string): boolean | undefined {
+  return VISION_MODEL_NAMES.test(model) ? true : undefined;
+}
+
+/**
+ * Whether the active model accepts images: what the server reported or the user set, else a guess from the model
+ * name. undefined means unknown: images the user attaches are still sent, automatic screenshots are not.
+ */
+export function resolveModelVision(settings: Pick<AppSettings, 'providers' | 'activeProviderId'>): boolean | undefined {
+  const provider = settings.providers.find((item) => item.id === settings.activeProviderId) || settings.providers[0];
+  if (!provider?.model) return undefined;
+  return provider.modelVision?.[provider.model] ?? guessVisionFromName(provider.model);
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  activeProviderId: 'ollama-local',
+  providers: [
+    {
+      id: 'ollama-local',
+      name: 'Ollama (local)',
+      type: 'OpenAICompatible',
+      baseUrl: 'http://localhost:11434/v1',
+      model: 'llama3.1:8b',
+      apiKey: ''
+    }
+  ],
+  maxIterations: 160,
+  maxContextK: 120,
+  contextCompactionThreshold: 0.75,
+  autoApplyEdits: false,
+  timeoutSeconds: 180,
+  streamResponses: true,
+  temperature: 0.2,
+  repeatPenalty: 1.1,
+  autoApproveTools: false,
+  mcpServers: [],
+  permissionRules: []
+};
+

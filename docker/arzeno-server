@@ -1,0 +1,3 @@
+#!/bin/sh
+# Maintenance commands: arzeno-server reset-password | rotate-keys | print-config
+exec node /app/out/server/cli.js "$@"

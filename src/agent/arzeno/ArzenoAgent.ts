@@ -1,0 +1,1375 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import { SkillStore } from '../SkillStore';
+import { AgentCallbacks, ArzenoAgentOptions, resolveOutputTokenBudget, ToolApprovalMeta, ToolResult } from './types';
+import { IModelProvider } from '../../providers/IModelProvider';
+import { ProviderFactory } from '../../providers/ProviderFactory';
+import { AppSettings, ChatCompletionResponse, ChatMessage, ChatMode, ConversationEvent, ConversationMessage, FileChange, GenerationMetrics, PromptAttachment, ToolCall, ToolDefinition, resolveContextWindow, resolveModelVision } from '../../types';
+import { prepareImagesForModel, toolImagesMessage } from './ImageContext';
+import { browserActionHost, browserActionKind, describeBrowserCall } from '../browser/BrowserTool';
+import { estimateTokens } from '../../utils/TokenCounter';
+import { ModelTranscriptLogger, log } from '../../utils/Logger';
+import { ArzenoToolExecutor, TodoItem } from './ArzenoToolExecutor';
+import { ARZENO_CONCURRENCY_SAFE_TOOLS, ARZENO_READ_ONLY_TOOLS, ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, EXPLORE_TOOL_NAMES, READ_ONLY_TASK_SCHEMA } from './ArzenoTools';
+import { buildSystemPrompt, loadProjectInstructions } from './ArzenoSystemPrompt';
+import { BackgroundShellManager, describeShell, hasShellMetacharacters } from './ShellRunner';
+
+export type SubagentType = 'explore' | 'general-purpose';
+
+const READ_ONLY_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'ask_user', 'task', 'web_fetch', 'browser'];
+/** Ask mode: reading and searching only. */
+const ASK_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory'];
+const MAX_IDENTICAL_CALLS = 3;
+const FAILURE_REMINDER_THRESHOLD = 5;
+const MAX_CONSECUTIVE_FAILURES = 10;
+const MAX_REPEAT_STRIKES = 2;
+/** More calls than this in one response are not executed (models sometimes emit dozens of guessed reads at once). */
+const MAX_TOOL_CALLS_PER_RESPONSE = 16;
+const TODO_REMINDER_INTERVAL = 10;
+const MAX_PROVIDER_RETRIES = 4;
+const SUBAGENT_MAX_STEPS = 60;
+/** Tool name of a sub-agent's own text in the log (not a real tool; the UI renders it as a message in the card). */
+export const SUBAGENT_MESSAGE_TOOL = 'subagent_message';
+/** Explore sub-agents report back sooner: on a local model every step can take minutes. */
+const EXPLORE_MAX_STEPS = 30;
+/** Reminders sent when the model only announces its next step instead of calling a tool. */
+const MAX_ANNOUNCEMENT_NUDGES = 2;
+const CLEARED_MARKER = '[Cleared to save context]';
+const CLEARED_TOOL_RESULT = `${CLEARED_MARKER} This older tool result is no longer needed: it belongs to an earlier, finished request or was superseded by a newer identical call.`;
+const MAX_REPEATED_READS = 8;
+const MAX_REPEATED_RESULT_CHARS = 6000;
+const REPEATED_CALL_PREFIX = 'This exact ';
+const REMINDER_SUFFIX = /\n\n<system-reminder>[\s\S]*<\/system-reminder>$/;
+
+/** One background-shell registry per extension host, so shell ids survive engine re-creation between turns. */
+const sharedBackgroundShells = new BackgroundShellManager();
+
+/** Stops every background command (dev servers, watchers) started by the agent; called when the extension deactivates. */
+export function killAllBackgroundShells(): void {
+  sharedBackgroundShells.killAll();
+}
+
+/** Background commands for the UI's Background tasks panel. */
+export function listBackgroundShells(): ReturnType<BackgroundShellManager['list']> {
+  return sharedBackgroundShells.list();
+}
+
+export function killBackgroundShell(id: string): string {
+  return sharedBackgroundShells.kill(id);
+}
+
+interface ToolRun {
+  call: ToolCall;
+  result: ToolResult;
+}
+
+/**
+ * Arzeno, the coding agent behind Arzeno:
+ * - a system prompt with tone, task-management, tool-usage and safety rules plus an <env> block and AGENTS.md;
+ * - read-before-edit file tools, glob/grep search, a real shell, todo list, ask_user, web_fetch and sub-agents;
+ * - parallel execution of independent read-only calls;
+ * - permission prompts only for state-changing actions;
+ * - loop guards that answer the model through tool errors and <system-reminder> blocks instead of fake user turns;
+ * - automatic compaction with a structured summary when the context fills up.
+ */
+export class ArzenoAgent {
+  readonly conversationId?: string;
+  private readonly projectRoot: string;
+  private settings: AppSettings;
+  private readonly provider: IModelProvider;
+  private readonly executor: ArzenoToolExecutor;
+  private readonly additionalTools: ToolDefinition[];
+  private readonly additionalToolExecutor?: ArzenoAgentOptions['additionalToolExecutor'];
+  private readonly hostName?: string;
+  private readonly otherProjects?: () => Array<{ name: string; path: string }>;
+  /** The conversation's tag on background commands (sub-agents share it). */
+  private readonly shellOwner: string;
+  /** Resolved by stop(): a parent waiting for its sub-agents stops waiting at once. */
+  private readonly stopWaiters = new Set<() => void>();
+  private readonly subagentType?: SubagentType;
+  private readonly transcript: ModelTranscriptLogger;
+  private history: ChatMessage[] = [];
+  private guidanceQueue: string[] = [];
+  private running = false;
+  private stopRequested = false;
+  private abortController?: AbortController;
+  /** Running sub-agents (explore sub-agents run in parallel). */
+  private readonly activeChildren = new Set<ArzenoAgent>();
+  /** Sub-agents of this conversation by their card label (latest wins), so their context can be viewed. */
+  private readonly subagentsByLabel = new Map<string, ArzenoAgent>();
+  /** Set by exit_plan_mode when the user approves the plan: the run continues in this mode. */
+  private pendingModeSwitch?: ChatMode;
+  /** Set when the user rejects a plan without feedback: the turn ends and waits for the user. */
+  private endTurnRequested = false;
+  /** exit_plan_mode is only offered when the UI can show a plan approval. */
+  private canApprovePlans = false;
+  /** System prompt and tool definitions sent with every request (fixed context cost), shown in the context panel. */
+  private fixedContext?: { systemPrompt: string; toolNames: string[]; systemTokens: number; toolTokens: number };
+  /** Set when the server's reported prompt size shows that the tool definitions never reached the model. */
+  private toolsIgnoredByServer = false;
+  /** The model request in flight: when it started, and the reply and reasoning streamed so far. */
+  private liveRequest?: { startedAt: number; reply: string; reasoning: string; status: string };
+  /** Names of the tools offered for the current mode; anything else the model calls (e.g. from older history) is refused. */
+  private allowedToolNames = new Set<string>();
+  private modeLabel = 'agent';
+  private stepsSinceTodoWrite = 0;
+  /** Identical-call tracking: how often a call returned the same result, and which tool message holds it. */
+  private readonly callCounts = new Map<string, { count: number; lastResult: string; toolCallId: string }>();
+  private consecutiveFailures = 0;
+  private completedTurns = 0;
+  private lastKnownConversationLength = -1;
+  private lastMetrics?: GenerationMetrics;
+  /**
+   * Verbatim journal of everything the user wrote in this session (requests and mid-run guidance).
+   * Compaction can summarize tool output and assistant text, but these are always carried over word for word.
+   */
+  private userJournal: Array<{ kind: 'request' | 'guidance'; text: string }> = [];
+  /** Index in `history` of the user message that started the current request. */
+  private turnStartIndex = 0;
+  /** Per-run count of reads of each file since it was last edited, to catch re-read loops. */
+  private readsSinceEdit = new Map<string, number>();
+  private repeatedReads = 0;
+  private pendingForcedAnswer = '';
+
+  constructor(projectRoot: string, settings: AppSettings, conversation: ConversationMessage[] = [], events: ConversationEvent[] = [], options: ArzenoAgentOptions = {}) {
+    this.projectRoot = path.resolve(projectRoot);
+    this.settings = settings;
+    this.conversationId = options.conversationId;
+    this.hostName = options.hostName;
+    this.otherProjects = options.otherProjects;
+    this.shellOwner = options.shellOwner || options.conversationId || `agent-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    this.subagentType = options.subagentType;
+    this.provider = options.provider || ProviderFactory.createProvider(settings);
+    const builtInNames = new Set(ARZENO_TOOL_SCHEMAS.map((tool) => tool.name));
+    this.additionalTools = (options.additionalTools || []).filter((tool) => !builtInNames.has(tool.name));
+    this.additionalToolExecutor = options.additionalToolExecutor;
+    this.transcript = new ModelTranscriptLogger(options.conversationId || `arzeno-${Date.now()}`);
+    this.executor = new ArzenoToolExecutor(this.projectRoot, settings, {
+      backgroundShells: sharedBackgroundShells,
+      summarize: (content, prompt, signal) => this.summarizeWebContent(content, prompt, signal),
+      otherProjects: options.otherProjects,
+      shellOwner: this.shellOwner
+    });
+    this.history = this.restoreHistory(conversation, events);
+    this.userJournal = this.history
+      .filter((message) => message.role === 'user')
+      .map((message) => ({ kind: 'request' as const, text: messageText(message).replace(REMINDER_SUFFIX, '') }));
+  }
+
+  // ===== Conversation restore =====
+
+  /** Rebuilds a valid alternating transcript from persisted UI events; tool activity is attached to the preceding user turn as context. */
+  private restoreHistory(conversation: ConversationMessage[], events: ConversationEvent[]): ChatMessage[] {
+    const source: ConversationEvent[] = events.length > 0
+      ? events
+      : conversation.map((message) => ({ type: 'message' as const, role: message.role, content: message.content }));
+    const restored: ChatMessage[] = [];
+    let pendingActivity: string[] = [];
+    const flushActivity = () => {
+      if (pendingActivity.length === 0) return;
+      const note = `<system-reminder>Tool activity from this earlier turn (summarized; results may be stale):\n${pendingActivity.join('\n')}</system-reminder>`;
+      const lastUser = [...restored].reverse().find((message) => message.role === 'user');
+      if (lastUser) lastUser.content = `${String(lastUser.content)}\n\n${note}`;
+      pendingActivity = [];
+    };
+    for (const event of source) {
+      if (event.type === 'tool') {
+        if (event.content === 'Executing...' || event.tool.startsWith('dvcr_')) continue;
+        pendingActivity.push(`- ${event.tool}: ${event.content.replace(/^FILE_PATH: [^\n]*\n/, '').replace(/\s+/g, ' ').slice(0, 300)}`);
+        continue;
+      }
+      if (event.type === 'file-change') {
+        pendingActivity.push(`- changed file ${event.change.filePath}${event.change.created ? ' (created)' : ''}`);
+        continue;
+      }
+      if (event.role === 'thinking' || !event.content?.trim()) continue;
+      const role: ChatMessage['role'] = event.role === 'user' ? 'user' : 'assistant';
+      if (role === 'assistant') flushActivity();
+      const last = restored[restored.length - 1];
+      if (last && last.role === role) {
+        // The same prompt sent again after an attempt that got no answer is a retry, not a second request.
+        if (role === 'user' && String(last.content).replace(REMINDER_SUFFIX, '').endsWith(String(event.content).trim())) continue;
+        last.content = role === 'assistant' ? String(event.content) : `${String(last.content)}\n\n${event.content}`;
+      } else {
+        restored.push({ role, content: event.content });
+      }
+    }
+    flushActivity();
+    return restored;
+  }
+
+  /** True when this engine can continue the given conversation with its full in-memory transcript (tool calls included). */
+  canContinue(conversationId: string | undefined, conversationLength: number): boolean {
+    return !this.running && !!conversationId && conversationId === this.conversationId && this.completedTurns > 0 && conversationLength === this.lastKnownConversationLength + 1;
+  }
+
+  /** Records the UI conversation length after a turn, so the next turn can verify nothing was edited in between. */
+  markConversationLength(length: number): void {
+    this.lastKnownConversationLength = length;
+  }
+
+  // ===== Main loop =====
+
+  async run(userPrompt: string, callbacks: AgentCallbacks, mode: ChatMode = 'agent', attachments: PromptAttachment[] = [], specialistInstructions = ''): Promise<void> {
+    if (this.running) {
+      callbacks.onError?.('Agent is already running.');
+      return;
+    }
+    this.running = true;
+    this.stopRequested = false;
+    this.abortController = new AbortController();
+    this.callCounts.clear();
+    this.consecutiveFailures = 0;
+    this.readsSinceEdit.clear();
+    this.repeatedReads = 0;
+    this.pendingForcedAnswer = '';
+    this.pendingModeSwitch = undefined;
+    this.endTurnRequested = false;
+    this.canApprovePlans = !!callbacks.onPlanApproval && !this.subagentType;
+    let finishedNormally = false;
+
+    try {
+      this.pushUserPrompt(userPrompt, attachments);
+      const prepare = (activeMode: ChatMode) => {
+        const modeTools = this.toolsForMode(activeMode);
+        const names = modeTools.map((tool) => tool.name);
+        const prompt = buildSystemPrompt({
+          projectRoot: this.projectRoot,
+          model: this.provider.modelId,
+          shell: describeShell(),
+          mode: activeMode,
+          toolNames: names,
+          skillsCatalog: names.includes('load_skill') ? new SkillStore(this.projectRoot).catalog().replace(/^No workspace or user skills are currently installed\.$/, '') : '',
+          projectInstructions: loadProjectInstructions(this.projectRoot),
+          specialistInstructions,
+          subagentType: this.subagentType,
+          hostName: this.hostName,
+          otherProjects: this.otherProjects?.()
+        });
+        return { tools: modeTools, toolNames: names, systemPrompt: prompt };
+      };
+      let { tools, toolNames, systemPrompt } = prepare(mode);
+      this.rememberFixedContext(systemPrompt, tools);
+      this.allowedToolNames = new Set(toolNames);
+      this.modeLabel = this.subagentType ? `${this.subagentType} sub-agent` : mode.replace(/^builtin:/, '');
+      const maxSteps = this.subagentType === 'explore' ? EXPLORE_MAX_STEPS : this.subagentType ? SUBAGENT_MAX_STEPS : Math.max(1, this.settings.maxIterations || 160);
+      let emptyResponseNudges = 0;
+      let announcementNudges = 0;
+      // Set when the run is stuck (step limit, repeated identical calls, or a streak of failures): the next
+      // request is sent without tools so the model must answer with what it already gathered, instead of the
+      // run ending with nothing but an error.
+      let forcedAnswerReason = '';
+      let repeatStrikes = 0;
+      let finalAttempts = 0;
+
+      for (let step = 1; !this.stopRequested; step++) {
+        this.drainGuidance();
+        if (!forcedAnswerReason && step > maxSteps) forcedAnswerReason = `The step limit for this request (${maxSteps}) has been reached.`;
+        // An explore sub-agent whose context is full reports what it has: compacting would make it forget the files
+        // it read and read them all again (seen with a 27B local model: two compactions, the same files three times).
+        if (!forcedAnswerReason && this.subagentType === 'explore' && this.contextOverBudget(systemPrompt, tools)) {
+          forcedAnswerReason = 'Your context window is nearly full.';
+        }
+        const finalStep = !!forcedAnswerReason;
+        // Compact first: a compaction replaces the transcript and would drop a reminder pushed before it.
+        await this.manageContext(systemPrompt, finalStep ? [] : tools, callbacks, finalStep && this.subagentType === 'explore');
+        if (finalStep) {
+          this.pushUserNote(`<system-reminder>${forcedAnswerReason} Tools are disabled for this response${finalAttempts > 0 ? ' and any tool call you write will be ignored' : ''}. Do not announce further investigation. Using only what you have already gathered, write your complete answer to the user now, in the user's language: what you found or completed, what is verified, and exactly what remains or could not be determined.</system-reminder>`);
+        }
+
+        callbacks.onStatus?.('thinking');
+        const response = await this.requestModel(systemPrompt, finalStep ? [] : tools, callbacks);
+        if (!response) {
+          if (!this.stopRequested) return;
+          break;
+        }
+        this.checkToolsReachedModel(response, finalStep ? [] : tools, callbacks);
+
+        const toolCalls = finalStep ? [] : this.normalizeToolCalls(response, toolNames);
+        const content = (response.content || '').trim();
+        if (content || toolCalls.length > 0) {
+          this.history.push({
+            role: 'assistant',
+            content: response.content || '',
+            ...(toolCalls.length > 0 ? { tool_calls: toolCalls.map((call) => ({ id: call.id, type: 'function' as const, function: { name: call.name, arguments: JSON.stringify(call.parameters) } })) } : {})
+          });
+        }
+        const streamed = this.settings.streamResponses && !!this.provider.invokeStreamAsync && !this.subagentType;
+        if (content) callbacks.onAgentMessage?.(response.content, streamed ? false : undefined, response.metrics);
+
+        if (toolCalls.length === 0) {
+          if (!content && emptyResponseNudges < 1 && !finalStep) {
+            emptyResponseNudges++;
+            this.pushUserNote('<system-reminder>Your last response was empty. Either call the next tool or reply to the user with the result.</system-reminder>');
+            continue;
+          }
+          // The model described its next step ("Let me look at...", "Voi explora...") but called no tool, so nothing
+          // happened. Smaller and local models do this often; without a nudge the run would end right there.
+          if (!finalStep && content && tools.length > 0 && isAnnouncementOnly(content)) {
+            if (announcementNudges < MAX_ANNOUNCEMENT_NUDGES) {
+              announcementNudges++;
+              callbacks.onThinking?.('The model announced its next step without calling a tool; reminding it to call the tool.');
+              this.pushUserNote('<system-reminder>You described your next step but did not call any tool, so nothing was done. If more work is needed, call the tool(s) now, in this response. If the task is complete, give your final answer instead.</system-reminder>');
+              continue;
+            }
+            const diagnosis = this.toolsIgnoredByServer
+              ? 'The server reported fewer prompt tokens than the tool definitions alone, so it is most likely not passing the tools to the model.'
+              : 'The model may not support tool calling on this server.';
+            callbacks.onAgentMessage?.(`The model said what it would do next but did not call any tool, even after ${announcementNudges} reminders, so the run stopped. ${diagnosis} Check that the model supports tools (Ollama: a model tagged "tools"; llama.cpp: start the server with --jinja; LM Studio: a model with tool use), or try another model.`);
+            finishedNormally = true;
+            break;
+          }
+          const triedTools = finalStep && (response.tool_calls?.length || 0) > 0;
+          if (finalStep && (!content || triedTools) && finalAttempts < 1) {
+            // The model tried to keep exploring (or said nothing) although tools are off: ask once more.
+            finalAttempts++;
+            continue;
+          }
+          if (!content && finalStep) {
+            const fallback = `The run was ended because the model got stuck (${forcedAnswerReason.replace(/\.$/, '')}) and it did not produce a final answer. See the tool results above; you can ask it to continue.`;
+            this.history.push({ role: 'assistant', content: fallback });
+            callbacks.onAgentMessage?.(fallback);
+          }
+          finishedNormally = true;
+          break;
+        }
+
+        callbacks.onStatus?.('tool');
+        const runs = await this.executeToolCalls(toolCalls, callbacks, mode);
+        if (this.stopRequested) break;
+        if (this.endTurnRequested) {
+          // The user rejected the plan without saying what to change: wait for them instead of guessing.
+          finishedNormally = true;
+          break;
+        }
+        if (this.pendingModeSwitch && this.pendingModeSwitch !== mode) {
+          mode = this.pendingModeSwitch;
+          this.pendingModeSwitch = undefined;
+          ({ tools, toolNames, systemPrompt } = prepare(mode));
+          this.rememberFixedContext(systemPrompt, tools);
+          this.allowedToolNames = new Set(toolNames);
+          this.modeLabel = mode.replace(/^builtin:/, '');
+          callbacks.onModeChange?.(mode);
+        }
+        this.appendReminders(runs);
+        if (this.pendingForcedAnswer && !forcedAnswerReason) {
+          forcedAnswerReason = this.pendingForcedAnswer;
+          callbacks.onThinking?.('The model keeps re-reading files it already read; asking it to answer with what it has gathered.');
+        }
+        const onlyRepeats = runs.length > 0 && runs.every((run) => !run.result.success && (run.result.error || '').startsWith(REPEATED_CALL_PREFIX));
+        repeatStrikes = onlyRepeats ? repeatStrikes + 1 : 0;
+        if (forcedAnswerReason) {
+          // Already decided above.
+        } else if (repeatStrikes >= MAX_REPEAT_STRIKES) {
+          forcedAnswerReason = 'You kept repeating tool calls whose results you already have.';
+          callbacks.onThinking?.('The model keeps repeating identical tool calls; asking it to answer with what it has already gathered.');
+        } else if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          forcedAnswerReason = `${this.consecutiveFailures} tool calls in a row have failed.`;
+          callbacks.onThinking?.(`${this.consecutiveFailures} tool calls in a row failed; asking the model to answer with what it has already gathered.`);
+        }
+      }
+
+      if (this.stopRequested && !finishedNormally) {
+        this.history.push({ role: 'user', content: '<system-reminder>The user interrupted the previous request. Wait for further instructions.</system-reminder>' });
+        callbacks.onAgentMessage?.('Stopped by user.');
+      }
+      callbacks.onStatus?.('idle');
+    } catch (error: any) {
+      if (this.stopRequested) {
+        callbacks.onStatus?.('idle');
+      } else {
+        this.transcript.append('ENGINE ERROR', error instanceof Error ? { message: error.message, stack: error.stack } : error);
+        callbacks.onError?.(error?.message || String(error));
+        callbacks.onStatus?.('error');
+      }
+    } finally {
+      this.completedTurns++;
+      this.running = false;
+      this.liveRequest = undefined;
+      this.abortController = undefined;
+      this.activeChildren.clear();
+    }
+  }
+
+  /** The UI already stored the raw prompt as the last user message; replace it with the enriched prompt instead of duplicating it. */
+  private pushUserPrompt(userPrompt: string, attachments: PromptAttachment[]): void {
+    const pastedText = attachments.filter((attachment) => attachment.kind === 'pasted-text' && attachment.content)
+      .map((attachment) => `\n\n${attachment.path}\n${attachment.content}`)
+      .join('');
+    const text = userPrompt + pastedText;
+    const images = attachments.filter((attachment) => attachment.kind === 'image' && attachment.content);
+    const content: ChatMessage['content'] = images.length > 0
+      ? [{ type: 'text', text }, ...images.map((image) => ({ type: 'image_url' as const, image_url: { url: image.content! } }))]
+      : text;
+    const last = this.history[this.history.length - 1];
+    if (last?.role === 'user' && typeof last.content === 'string') {
+      const previous = last.content.replace(/\n\n<system-reminder>[\s\S]*<\/system-reminder>$/, '');
+      if (previous && text.startsWith(previous)) {
+        this.history[this.history.length - 1] = { role: 'user', content };
+        this.turnStartIndex = this.history.length - 1;
+        const lastEntry = this.userJournal[this.userJournal.length - 1];
+        if (lastEntry?.kind === 'request' && lastEntry.text === previous) lastEntry.text = text;
+        else this.userJournal.push({ kind: 'request', text });
+        return;
+      }
+    }
+    if (last?.role === 'user') {
+      // The previous request ended without an answer (stopped or failed). Keep strict user/assistant
+      // alternation for chat templates that require it, and say what happened instead of a bare placeholder.
+      this.history.push({ role: 'assistant', content: '(The previous request ended before an answer was given.)' });
+    }
+    this.history.push({ role: 'user', content });
+    this.turnStartIndex = this.history.length - 1;
+    this.userJournal.push({ kind: 'request', text });
+  }
+
+  /**
+   * Adds an extension note as a user turn. When the last message is already a user turn it is appended to it,
+   * because chat templates such as Mistral's or Gemma's reject two user messages in a row.
+   */
+  private pushUserNote(text: string): void {
+    const last = this.history[this.history.length - 1];
+    if (last?.role === 'user' && typeof last.content === 'string') last.content = `${last.content}
+
+${text}`;
+    else if (last?.role === 'user' && Array.isArray(last.content)) last.content = [...last.content, { type: 'text', text }];
+    else this.history.push({ role: 'user', content: text });
+  }
+
+  private drainGuidance(): void {
+    if (this.guidanceQueue.length === 0) return;
+    const guidance = this.guidanceQueue.splice(0).join('\n');
+    this.userJournal.push({ kind: 'guidance', text: guidance });
+    // A user turn (never appended to a tool result), so microcompaction can never clear it.
+    this.pushUserNote(`<system-reminder>The user sent the following message while you were working:\n${guidance}\nTake it into account in your next step.</system-reminder>`);
+  }
+
+  private toolsForMode(mode: ChatMode): ToolDefinition[] {
+    if (this.subagentType === 'explore') return ARZENO_TOOL_SCHEMAS.filter((tool) => EXPLORE_TOOL_NAMES.includes(tool.name));
+    if (this.subagentType === 'general-purpose') {
+      return [...ARZENO_TOOL_SCHEMAS.filter((tool) => !['task', 'todo_write', 'ask_user', 'install_skill', 'search_skills'].includes(tool.name)), ...this.additionalTools];
+    }
+    // Ask: answer questions about the code. The model may read and search the workspace, never change it.
+    // (Without any tool it kept "announcing" reads it could not do, and some servers then buffered its output.)
+    if (mode === 'ask') return ARZENO_TOOL_SCHEMAS.filter((tool) => ASK_MODE_TOOLS.includes(tool.name));
+    if (mode === 'plan' || mode === 'builtin:explore' || mode === 'builtin:review') {
+      const readOnly = ARZENO_TOOL_SCHEMAS.filter((tool) => READ_ONLY_MODE_TOOLS.includes(tool.name)).map((tool) => tool.name === 'task' ? READ_ONLY_TASK_SCHEMA : tool);
+      return mode === 'plan' && this.canApprovePlans ? [...readOnly, EXIT_PLAN_MODE_SCHEMA] : readOnly;
+    }
+    if (mode === 'builtin:test' || mode === 'builtin:webtest') {
+      // Verification and web testing run commands (tests, the dev server) and use the browser, but edit nothing.
+      return ARZENO_TOOL_SCHEMAS.filter((tool) => [...READ_ONLY_MODE_TOOLS, 'run_terminal', 'shell_output', 'kill_shell'].includes(tool.name));
+    }
+    return [...ARZENO_TOOL_SCHEMAS, ...this.additionalTools];
+  }
+
+  // ===== Model calls =====
+
+  private async requestModel(systemPrompt: string, tools: ToolDefinition[], callbacks: AgentCallbacks): Promise<ChatCompletionResponse | undefined> {
+    const contextBudget = this.resolveContextBudget();
+    const request = {
+      messages: [{ role: 'system' as const, content: systemPrompt }, ...prepareImagesForModel(this.history, resolveModelVision(this.settings))] as ChatMessage[],
+      temperature: this.settings.temperature,
+      repeat_penalty: this.settings.repeatPenalty,
+      max_tokens: resolveOutputTokenBudget(contextBudget)
+    };
+    let contextRetryDone = false;
+    for (let attempt = 0; ; attempt++) {
+      if (this.stopRequested) return undefined;
+      const startedAt = Date.now();
+      this.liveRequest = { startedAt, reply: '', reasoning: '', status: attempt > 0 ? `retry ${attempt + 1}` : '' };
+      try {
+        this.transcript.append('MODEL REQUEST', { request, tools: tools.map((tool) => tool.name) });
+        const stream = this.settings.streamResponses && !!this.provider.invokeStreamAsync && !this.subagentType;
+        const response = stream
+          ? await this.provider.invokeStreamAsync!(request, tools, (content, metrics, reasoning) => {
+            if (metrics) callbacks.onMetrics?.(metrics);
+            if (this.liveRequest) {
+              if (reasoning) this.liveRequest.reasoning = reasoning;
+              if (content) this.liveRequest.reply = content;
+            }
+            if (reasoning) callbacks.onThinking?.(reasoning, true);
+            if (content) callbacks.onAgentMessage?.(content, true);
+          }, this.abortController?.signal)
+          : await this.provider.invokeAsync(request, tools, this.abortController?.signal);
+        this.liveRequest = undefined;
+        this.transcript.append('MODEL RESPONSE', response);
+        response.metrics ??= this.estimateMetrics(request.messages, response.content || '', Date.now() - startedAt);
+        this.lastMetrics = response.metrics;
+        callbacks.onMetrics?.(response.metrics);
+        if (response.reasoning && !stream) callbacks.onThinking?.(response.reasoning, false);
+        return response;
+      } catch (error: any) {
+        this.liveRequest = undefined;
+        this.transcript.append('MODEL ERROR', error instanceof Error ? { message: error.message } : error);
+        if (this.stopRequested || this.abortController?.signal.aborted) return undefined;
+        const message = error?.message || String(error);
+        const isContextError = /context (?:length|window|size)|maximum context|too long|maximum.*tokens|token limit|prompt is too long|exceeds.*(?:context|tokens|limit)/i.test(message);
+        if (isContextError) {
+          if (!contextRetryDone) {
+            contextRetryDone = true;
+            callbacks.onThinking?.('The request exceeded the model context. Compacting the conversation and retrying...');
+            await this.compact(callbacks, true);
+            request.messages = [{ role: 'system', content: systemPrompt }, ...this.history];
+            continue;
+          }
+          // Compaction already ran but the context is still too large (e.g. a very large pasted file):
+          // retrying would just fail again, so report a clear error instead of looping.
+          callbacks.onError?.(`The conversation is still larger than the model's context window (${message}). Start a new conversation, or increase the context window in Settings, then retry.`);
+          callbacks.onStatus?.('error');
+          return undefined;
+        }
+        const isRateLimit = /\b429\b|rate limit|too many requests|overloaded|\b529\b|\b503\b/i.test(message);
+        if (attempt >= MAX_PROVIDER_RETRIES) {
+          callbacks.onError?.(`Provider error after ${attempt + 1} attempts: ${message}`);
+          callbacks.onStatus?.('error');
+          return undefined;
+        }
+        const delay = Math.min(30000, (isRateLimit ? 4000 : 1000) * 2 ** attempt);
+        callbacks.onThinking?.(`Provider error (${message.slice(0, 200)}). Retrying in ${Math.round(delay / 1000)}s (attempt ${attempt + 2}/${MAX_PROVIDER_RETRIES + 1})...`);
+        await this.sleep(delay);
+      }
+    }
+  }
+
+  private estimateMetrics(messages: ChatMessage[], content: string, durationMs: number): GenerationMetrics {
+    const promptTokens = estimateTokens(messages);
+    const completionTokens = estimateTokens([{ role: 'assistant', content }]);
+    return { tokens: completionTokens, durationMs, tokensPerSecond: completionTokens / Math.max(durationMs / 1000, 0.001), promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, promptTokensEstimated: true };
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      this.abortController?.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+  }
+
+  private normalizeToolCalls(response: ChatCompletionResponse, allowedNames: string[]): ToolCall[] {
+    let calls = Array.isArray(response.tool_calls) ? response.tool_calls : [];
+    if (calls.length === 0 && response.content?.trim().startsWith('{')) {
+      // Recovery for models that print a JSON tool call instead of using native tool calling.
+      try {
+        const parsed = JSON.parse(response.content.trim());
+        const name = parsed?.name || parsed?.function?.name;
+        if (typeof name === 'string' && allowedNames.includes(name)) {
+          const args = parsed.arguments ?? parsed.parameters ?? parsed.function?.arguments ?? {};
+          calls = [{ id: '', name, parameters: typeof args === 'string' ? JSON.parse(args) : args }];
+          response.content = '';
+        }
+      } catch {
+        // Not a tool call.
+      }
+    }
+    const seen = new Set<string>();
+    const normalized: ToolCall[] = [];
+    for (const call of calls) {
+      const name = String(call.name || '').trim().replace(/^functions\./, '');
+      let parameters: any = call.parameters;
+      if (typeof parameters === 'string') {
+        try { parameters = JSON.parse(parameters); } catch { parameters = { __invalid_json: parameters }; }
+      }
+      if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) parameters = {};
+      const signature = `${name}:${JSON.stringify(parameters)}`;
+      if (!name || seen.has(signature)) continue;
+      seen.add(signature);
+      normalized.push({ id: call.id || `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`, name, parameters });
+    }
+    return normalized;
+  }
+
+  // ===== Tool execution =====
+
+  private async executeToolCalls(allCalls: ToolCall[], callbacks: AgentCallbacks, mode: ChatMode): Promise<ToolRun[]> {
+    const runs: ToolRun[] = [];
+    const calls = allCalls.slice(0, MAX_TOOL_CALLS_PER_RESPONSE);
+    const skipped = allCalls.slice(MAX_TOOL_CALLS_PER_RESPONSE);
+    if (skipped.length > 0) {
+      callbacks.onThinking?.(`The model requested ${allCalls.length} tool calls at once; running the first ${MAX_TOOL_CALLS_PER_RESPONSE}.`);
+      for (const call of skipped) {
+        runs.push({ call, result: { success: false, output: '', error: `Not executed: at most ${MAX_TOOL_CALLS_PER_RESPONSE} tool calls are run per response. Review the results above first, then request only what you still need, using glob or list_directory to find real file names instead of guessing.` } });
+      }
+    }
+    // Read-only explore sub-agents need no approvals and touch nothing, so several of them run at the same time,
+    // unless the server runs one request at a time (llama.cpp -np 1): then they would only evict each other's cache.
+    const parallelModel = calls.filter((call) => call.name === 'task').length > 1 ? ((await this.provider.parallelSlots?.()) ?? 2) > 1 : true;
+    const concurrent = (call: ToolCall) => ARZENO_CONCURRENCY_SAFE_TOOLS.has(call.name)
+      || (parallelModel && call.name === 'task' && !this.subagentType && this.resolveSubagentType(call, mode) === 'explore');
+    let index = 0;
+    while (index < calls.length && !this.stopRequested) {
+      if (concurrent(calls[index])) {
+        const batch: ToolCall[] = [];
+        while (index < calls.length && concurrent(calls[index])) batch.push(calls[index++]);
+        const results = await Promise.all(batch.map((call) => this.runOneTool(call, callbacks, mode)));
+        batch.forEach((call, position) => runs.push({ call, result: results[position] }));
+      } else {
+        const call = calls[index++];
+        runs.push({ call, result: await this.runOneTool(call, callbacks, mode) });
+      }
+    }
+    // Every tool call in the assistant message needs a matching tool result, even when the run was interrupted.
+    const listedFolders = new Set<string>();
+    const canSeeImages = resolveModelVision(this.settings) === true;
+    for (const call of allCalls) {
+      const run = runs.find((item) => item.call.id === call.id);
+      let content = run
+        ? (run.result.success ? run.result.output : `Error: ${run.result.error || 'Tool failed.'}`)
+        : 'Error: Tool call was not executed because the user interrupted the request.';
+      if (run?.result.images?.length && !canSeeImages) {
+        content += '\n(The image was not shown to you: the current model does not accept images, or it is not known to. Read pages with the browser snapshot action instead.)';
+      }
+      // Several guessed paths in the same folder: show that folder's listing only once.
+      content = content.replace(/\nThe folder (\S+) contains: [^\n]*/, (listing, folder: string) => {
+        if (listedFolders.has(folder)) return `\n(See the listing of ${folder} above.)`;
+        listedFolders.add(folder);
+        return listing;
+      });
+      this.history.push({ role: 'tool', content: content || '(no output)', tool_call_id: call.id, name: call.name });
+    }
+    const images = runs.flatMap((run) => (run.result.images || []).map((image) => ({ tool: run.call.name, ...image })));
+    const imageMessage = canSeeImages ? toolImagesMessage(images) : undefined;
+    if (imageMessage) {
+      this.history.push(imageMessage);
+      // Older screenshots leave the history itself (not only the request), so they do not pile up in memory.
+      this.history = prepareImagesForModel(this.history, true);
+    }
+    return runs;
+  }
+
+  private async runOneTool(call: ToolCall, callbacks: AgentCallbacks, mode: ChatMode): Promise<ToolResult> {
+    const filePath = typeof call.parameters.file_path === 'string' ? call.parameters.file_path : undefined;
+    const validationError = this.validate(call);
+    if (validationError) {
+      this.consecutiveFailures++;
+      callbacks.onToolLog?.(call.name, `Error: ${validationError}`, filePath);
+      return { success: false, output: '', error: validationError };
+    }
+
+    const signature = `${call.name}:${JSON.stringify(call.parameters)}`;
+    const previous = this.callCounts.get(signature);
+    if (previous && previous.count >= MAX_IDENTICAL_CALLS - 1 && !['shell_output', 'run_terminal'].includes(call.name)) {
+      if (!this.isResultVisible(previous.toolCallId)) {
+        // The earlier result was cleared by compaction, so the model cannot "use the earlier result": let it run again.
+        this.callCounts.delete(signature);
+      } else {
+        // Never answer with a bare error: repeat the earlier result so a looping model always has the data it asked for.
+        const repeated = previous.lastResult.length > MAX_REPEATED_RESULT_CHARS
+          ? `${previous.lastResult.slice(0, MAX_REPEATED_RESULT_CHARS)}\n...[truncated]`
+          : previous.lastResult;
+        const message = `This exact ${call.name} call was already made ${previous.count} times in this request with the same result, shown again below. Do not call it again: use this result and move on to the next step (read a specific file, search for something else, or answer the user).\n\n${repeated}`;
+        this.consecutiveFailures++;
+        callbacks.onToolLog?.(call.name, `Repeated call: returned the earlier result again (${previous.count}x).`, filePath);
+        return { success: false, output: '', error: message };
+      }
+    }
+
+    const denial = await this.checkPermission(call, callbacks, mode);
+    if (denial) {
+      callbacks.onToolLog?.(call.name, `Error: ${denial}`, filePath);
+      return { success: false, output: '', error: denial };
+    }
+
+    callbacks.onToolLog?.(call.name, 'Executing...', filePath);
+    log(`arzeno tool: ${call.name}`);
+    let result: ToolResult;
+    try {
+      if (call.name === 'ask_user') result = await this.askUser(call, callbacks);
+      else if (call.name === 'exit_plan_mode') result = await this.exitPlanMode(call, callbacks, mode);
+      else if (call.name === 'task') result = await this.runSubagent(call, callbacks, mode);
+      else if (this.additionalTools.some((tool) => tool.name === call.name) && this.additionalToolExecutor) {
+        result = (await this.additionalToolExecutor(call)) || { success: false, output: '', error: `No executor available for ${call.name}.` };
+      } else result = await this.executor.execute(call, this.abortController?.signal);
+    } catch (error: any) {
+      result = { success: false, output: '', error: error?.message || String(error) };
+    }
+
+    const resultText = result.success ? result.output : `Error: ${result.error || 'Tool failed.'}`;
+    const record = this.callCounts.get(signature);
+    // A sub-agent report is different text every time, so for task an identical prompt counts as a repeat by itself
+    // (otherwise a model that cannot get what it wants relaunches the same sub-agent until the step limit).
+    const sameOutcome = !!record && (record.lastResult === resultText || call.name === 'task');
+    this.callCounts.set(signature, { count: sameOutcome ? record!.count + 1 : 1, lastResult: resultText, toolCallId: call.id });
+    this.consecutiveFailures = result.success ? 0 : this.consecutiveFailures + 1;
+    this.stepsSinceTodoWrite = call.name === 'todo_write' ? 0 : this.stepsSinceTodoWrite + 1;
+
+    this.trackRereads(call, result);
+    const display = call.name === 'todo_write' && result.success
+      ? formatTodos(this.executor.getTodos())
+      : call.name === 'task'
+        ? `${subagentLabel(call)}\n\n${resultText}`
+      : call.name === 'exit_plan_mode'
+        ? `${result.success ? 'Plan approved' : 'Plan not approved'}\n\n${String(call.parameters.plan || '')}`
+      : call.name === 'run_terminal' && typeof call.parameters.command === 'string'
+        ? `$ ${call.parameters.command}\n${resultText}`
+        : call.name === 'grep' && typeof call.parameters.pattern === 'string' && result.success
+          ? `${resultText.split('\n')[0]} · /${call.parameters.pattern}/\n${resultText.split('\n').slice(1).join('\n')}`
+          : resultText;
+    callbacks.onToolLog?.(call.name, display, result.filePath || filePath);
+    if (result.success && result.change) callbacks.onFileChange?.(result.change);
+    return result;
+  }
+
+  private trackRereads(call: ToolCall, result: ToolResult): void {
+    if (!result.success || typeof call.parameters.file_path !== 'string') return;
+    let key: string;
+    try {
+      key = this.executor.resolve(call.parameters.file_path).toLowerCase();
+    } catch {
+      return;
+    }
+    if (call.name === 'read_file') {
+      const count = (this.readsSinceEdit.get(key) || 0) + 1;
+      this.readsSinceEdit.set(key, count);
+      if (count >= 2) this.repeatedReads++;
+      if (this.repeatedReads > MAX_REPEATED_READS) {
+        this.pendingForcedAnswer = 'You keep re-reading files you already read in this request.';
+      }
+    } else if (['edit_file', 'write_file', 'multi_replace_string_in_file', 'delete_file'].includes(call.name)) {
+      this.readsSinceEdit.delete(key);
+    }
+  }
+
+  private validate(call: ToolCall): string | undefined {
+    if (call.parameters.__invalid_json !== undefined) return `InputValidationError: the arguments for ${call.name} were not valid JSON. Send a JSON object matching the tool schema.`;
+    const schema = [...ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, ...this.additionalTools].find((tool) => tool.name === call.name);
+    if (!schema) return `Unknown tool: ${call.name}. Use only the tools in your tool definitions.`;
+    if (this.allowedToolNames.size > 0 && !this.allowedToolNames.has(call.name)) {
+      return `${call.name} is not available in ${this.modeLabel} mode. Use only the tools in your current tool definitions${this.modeLabel === 'plan' ? ', and present your plan instead of making changes' : ''}.`;
+    }
+    const properties: Record<string, any> = schema.parameters?.properties || {};
+    for (const required of schema.parameters?.required || []) {
+      if (call.parameters[required] === undefined || call.parameters[required] === null) return `InputValidationError: ${call.name} requires the "${required}" parameter.`;
+    }
+    for (const [name, value] of Object.entries(call.parameters)) {
+      const expected = properties[name]?.type;
+      if (!expected || value === undefined || value === null) continue;
+      if ((expected === 'integer' || expected === 'number') && typeof value === 'string' && /^-?\d+(?:\.\d+)?$/.test(value)) {
+        call.parameters[name] = Number(value);
+        continue;
+      }
+      if (expected === 'boolean' && (value === 'true' || value === 'false')) {
+        call.parameters[name] = value === 'true';
+        continue;
+      }
+      const actual = Array.isArray(value) ? 'array' : typeof value;
+      const ok = expected === actual || (expected === 'integer' && actual === 'number' && Number.isInteger(value));
+      if (!ok) return `InputValidationError: "${name}" for ${call.name} must be ${expected}, got ${actual}.`;
+    }
+    return undefined;
+  }
+
+  /** Returns an error message when the call must not run, or undefined when it may proceed. */
+  private async checkPermission(call: ToolCall, callbacks: AgentCallbacks, mode: ChatMode): Promise<string | undefined> {
+    const readOnlyMode = mode === 'plan' || mode === 'ask' || mode === 'builtin:explore' || mode === 'builtin:review' || this.subagentType === 'explore';
+    let readOnly = ARZENO_READ_ONLY_TOOLS.has(call.name);
+    if (call.name === 'run_terminal') {
+      const assessment = this.executor.assessCommand(String(call.parameters.command || ''));
+      if (assessment.decision === 'deny') return `Command refused for safety: ${assessment.reason}`;
+      readOnly = assessment.decision === 'readonly' && call.parameters.run_in_background !== true;
+    }
+    const browserKind = call.name === 'browser' ? browserActionKind(call.parameters) : undefined;
+    if (browserKind) readOnly = browserKind === 'read';
+    // Read-only modes may still look things up on the web (open and read pages), but not click or type on sites.
+    if (readOnlyMode && !readOnly && call.name !== 'web_fetch' && browserKind !== 'navigate') {
+      return `${call.name} is not available in ${mode === 'plan' ? 'plan' : mode === 'ask' ? 'ask' : 'read-only'} mode. Present your plan or findings instead.`;
+    }
+    // Reading another open project: allowed in every mode, but the user approves each project (once per session).
+    const pathParam = ['read_file', 'glob', 'grep', 'list_directory'].includes(call.name)
+      ? String(call.parameters.file_path ?? call.parameters.path ?? call.parameters.dir_path ?? '')
+      : '';
+    const otherProject = pathParam ? this.executor.otherProjectFor(pathParam) : undefined;
+    if (otherProject) {
+      if (!callbacks.onToolApprovalNeeded) return `Reading project ${otherProject.name} needs the user's approval, which is not available here.`;
+      const crossMeta: ToolApprovalMeta = {
+        readOnly: false,
+        crossProject: true,
+        description: `Read from another project: ${otherProject.name}\n${describeCall(call)}`,
+        scopeKey: `project:${otherProject.path}`,
+        scopeLabel: `reading files of ${otherProject.name}`
+      };
+      if (await callbacks.onToolApprovalNeeded(call.name, call.parameters, crossMeta)) return undefined;
+      return `The user did not allow reading project ${otherProject.name}. Do not try other paths into it; continue with this project or ask the user.`;
+    }
+    // Anywhere else outside the workspace: reading asks once per folder (then that folder stays readable for this
+    // conversation); changing a file or running a command there asks every time, even with auto-approve.
+    const writeTools = ['write_file', 'edit_file', 'multi_replace_string_in_file', 'delete_file'];
+    const isWrite = !pathParam;
+    const outsideTarget = pathParam
+      || (writeTools.includes(call.name) ? String(call.parameters.file_path ?? call.parameters.path ?? '') : '')
+      || (call.name === 'run_terminal' && typeof call.parameters.cwd === 'string' ? call.parameters.cwd : '');
+    const outside = outsideTarget ? this.executor.outsideAccessFor(outsideTarget, isWrite) : undefined;
+    if (outside) {
+      if (!callbacks.onToolApprovalNeeded) return `${outside.path} is outside the project and needs the user's approval, which is not available here.`;
+      // Granted before asking so the diff preview can be computed; taken back if the user says no.
+      this.executor.grantOutside(outside.folder, isWrite);
+      const outsideMeta: ToolApprovalMeta = {
+        readOnly: false,
+        crossProject: true,
+        description: isWrite
+          ? `${call.name === 'run_terminal' ? 'Run a command in a folder' : 'Change a file'} outside the project: ${outside.path}\n${describeCall(call)}`
+          : `Read outside the project: ${outside.folder} (and its subfolders, for the rest of this conversation)\n${describeCall(call)}`,
+        ...(isWrite ? {} : { scopeKey: `outside:${outside.folder}`, scopeLabel: `reading ${outside.folder}` })
+      };
+      if (isWrite && call.name !== 'run_terminal') outsideMeta.preview = this.executor.previewChange(call);
+      if (await callbacks.onToolApprovalNeeded(call.name, call.parameters, outsideMeta)) return undefined;
+      this.executor.revokeOutside(outside.folder, isWrite);
+      const feedback = outsideMeta.feedback?.trim();
+      if (feedback) return `The user did not allow this ${isWrite ? 'change' : 'read'} outside the project. The user said:\n${feedback}\nFollow these instructions in your next step.`;
+      return `The user did not allow ${isWrite ? 'this change' : 'reading'} outside the project (${outside.folder}). Do not retry it; continue inside the project or ask the user.`;
+    }
+    if (!callbacks.onToolApprovalNeeded) return undefined;
+    const meta: ToolApprovalMeta = { readOnly, description: describeCall(call), ...(readOnly ? {} : approvalScope(call)) };
+    if (!readOnly && ['edit_file', 'multi_replace_string_in_file', 'write_file', 'delete_file'].includes(call.name)) {
+      meta.preview = this.executor.previewChange(call);
+    }
+    const approved = await callbacks.onToolApprovalNeeded(call.name, call.parameters, meta);
+    if (approved) return undefined;
+    const feedback = meta.feedback?.trim();
+    if (feedback) {
+      return `The user doesn't want to proceed with this ${call.name} call. The tool use was rejected and nothing was changed. The user said:\n${feedback}\nFollow these instructions in your next step.`;
+    }
+    return `The user denied permission to run ${call.name}. The tool use was rejected and nothing was changed. Do not retry the same action; continue with a different approach, or ask the user how to proceed.`;
+  }
+
+  /** Plan mode hand-off: the user approves the plan (continue in agent mode), sends feedback, or stops the turn. */
+  private async exitPlanMode(call: ToolCall, callbacks: AgentCallbacks, mode: ChatMode): Promise<ToolResult> {
+    const plan = String(call.parameters.plan || '').trim();
+    if (mode !== 'plan') return { success: false, output: '', error: 'exit_plan_mode is only available in plan mode. You can already make changes; continue with the task.' };
+    if (!plan) return { success: false, output: '', error: 'InputValidationError: plan must contain the implementation plan.' };
+    if (!callbacks.onPlanApproval) {
+      return { success: false, output: '', error: 'Plan approval is not available here. Present the plan to the user as your final answer and tell them to switch to Agent mode to implement it.' };
+    }
+    const decision = await callbacks.onPlanApproval(plan);
+    if (this.stopRequested) return { success: false, output: '', error: 'The user interrupted the request.' };
+    if (decision.approved) {
+      this.pendingModeSwitch = 'agent';
+      return {
+        success: true,
+        output: `User has approved your plan. Plan mode is over: you can now edit files and run commands. Start implementing it now${this.toolsForMode('agent').some((tool) => tool.name === 'todo_write') ? ', beginning with a todo list that tracks the plan\'s steps' : ''}.${decision.feedback?.trim() ? `\nThe user added: ${decision.feedback.trim()}` : ''}\n\n## Approved plan\n${plan}`
+      };
+    }
+    if (decision.feedback?.trim()) {
+      return { success: false, output: '', error: `The user wants to keep planning and did not approve the plan. Their feedback:\n${decision.feedback.trim()}\nRevise the plan accordingly (investigate more if needed), then call exit_plan_mode again.` };
+    }
+    this.endTurnRequested = true;
+    return { success: false, output: '', error: 'The user did not approve the plan. Stop here and wait for their instructions.' };
+  }
+
+  private resolveSubagentType(call: ToolCall, mode: ChatMode): SubagentType {
+    // Only agent mode may launch a sub-agent that edits files (test mode runs commands but must not edit).
+    const readOnlyMode = mode !== 'agent';
+    return readOnlyMode || call.parameters.subagent_type !== 'general-purpose' ? 'explore' : 'general-purpose';
+  }
+
+  private async askUser(call: ToolCall, callbacks: AgentCallbacks): Promise<ToolResult> {
+    const question = String(call.parameters.question || '').trim();
+    const options = (Array.isArray(call.parameters.options) ? call.parameters.options : [])
+      .map((option: any) => typeof option === 'string' ? { label: option } : { label: String(option?.label || ''), description: option?.description ? String(option.description) : undefined })
+      .filter((option: { label: string }) => option.label);
+    if (!callbacks.onAskUser) {
+      return { success: false, output: '', error: 'Asking the user is not available here. Make the most reasonable choice, state your assumption, and continue.' };
+    }
+    const answer = await callbacks.onAskUser(question, options, call.parameters.multi_select === true);
+    if (!answer) return { success: false, output: '', error: 'The user dismissed the question without answering. Choose a sensible default, state it, and continue.' };
+    return { success: true, output: `The user answered "${question}": ${answer}` };
+  }
+
+  private async runSubagent(call: ToolCall, callbacks: AgentCallbacks, mode: ChatMode): Promise<ToolResult> {
+    if (this.subagentType) return { success: false, output: '', error: 'Sub-agents cannot launch further sub-agents.' };
+    const type = this.resolveSubagentType(call, mode);
+    const label = subagentLabel(call);
+    const child = new ArzenoAgent(this.projectRoot, { ...this.settings, streamResponses: false }, [], [], {
+      provider: this.provider,
+      hostName: this.hostName,
+      otherProjects: this.otherProjects,
+      shellOwner: this.shellOwner,
+      subagentType: type,
+      additionalTools: type === 'general-purpose' ? this.additionalTools : [],
+      additionalToolExecutor: this.additionalToolExecutor
+    });
+    this.activeChildren.add(child);
+    this.subagentsByLabel.delete(label);
+    this.subagentsByLabel.set(label, child);
+    while (this.subagentsByLabel.size > 30) this.subagentsByLabel.delete(this.subagentsByLabel.keys().next().value as string);
+    let finalReport = '';
+    let failure = '';
+    callbacks.onToolLog?.(call.name, `[sub-agent: ${label}] Started (${type})`);
+    // Stop does not wait for a sub-agent to finish its current step: the parent returns at once.
+    let stopWaiter: () => void = () => undefined;
+    const stopped = new Promise<void>((resolve) => { stopWaiter = resolve; this.stopWaiters.add(resolve); });
+    const finished = child.run(String(call.parameters.prompt || ''), {
+      onAgentMessage: (content, streaming) => {
+        if (streaming || !content.trim() || content === 'Stopped by user.') return;
+        finalReport = content.trim();
+        // What the sub-agent says between its tool calls shows in its card, in order; the UI drops the last one
+        // when it turns out to be the final report (shown separately).
+        callbacks.onToolLog?.(SUBAGENT_MESSAGE_TOOL, `[sub-agent: ${label}] ${finalReport}`);
+      },
+      onToolLog: (tool, content, filePath) => { if (content !== 'Executing...') callbacks.onToolLog?.(tool, `[sub-agent: ${label}] ${content}`, filePath); },
+      onFileChange: callbacks.onFileChange,
+      onToolApprovalNeeded: callbacks.onToolApprovalNeeded,
+      onError: (message) => { failure = message; }
+    }, 'agent');
+    if (this.stopRequested) child.stop();
+    await Promise.race([finished.catch(() => undefined), stopped]);
+    this.stopWaiters.delete(stopWaiter);
+    this.activeChildren.delete(child);
+    if (this.stopRequested) return { success: false, output: '', error: 'The sub-agent was interrupted by the user.' };
+    if (!finalReport) return { success: false, output: '', error: `The sub-agent finished without a report.${failure ? ` Last error: ${failure}` : ''}` };
+    return { success: true, output: finalReport };
+  }
+
+  private appendReminders(runs: ToolRun[]): void {
+    const last = this.history[this.history.length - 1];
+    if (!last || last.role !== 'tool') return;
+    const reminders: string[] = [];
+    const todos = this.executor.getTodos();
+    if (!this.subagentType && todos.length > 0 && this.stepsSinceTodoWrite >= TODO_REMINDER_INTERVAL) {
+      reminders.push(`The todo list has not been updated for a while. If it is out of date, update it with todo_write. Current list:\n${formatTodos(todos)}`);
+      this.stepsSinceTodoWrite = 0;
+    }
+    if (this.consecutiveFailures >= FAILURE_REMINDER_THRESHOLD && this.consecutiveFailures - runs.length < FAILURE_REMINDER_THRESHOLD) {
+      reminders.push('Several tool calls in a row have failed. Re-check your assumptions: read the exact errors, verify paths and parameters, and try a different approach.');
+    }
+    if (reminders.length > 0) last.content = `${String(last.content)}\n\n<system-reminder>${reminders.join('\n\n')}</system-reminder>`;
+  }
+
+  // ===== Context management =====
+
+  /** Transcript tokens allowed before compaction (the threshold, or nearly the whole window when `full`). */
+  private contextAllowance(systemPrompt: string, tools: ToolDefinition[], full = false): number {
+    const budget = this.resolveContextBudget();
+    // Account for a realistic reply size rather than the full max_tokens cap, so small windows keep more history.
+    const reserve = Math.min(resolveOutputTokenBudget(budget), 8192);
+    const threshold = full ? 0.95 : Math.min(0.95, Math.max(0.5, this.settings.contextCompactionThreshold ?? 0.75));
+    // Fixed overhead (system prompt, tool schemas, output reserve) cannot be compacted; only the transcript can.
+    const fixed = estimateTokens([{ role: 'system', content: systemPrompt }]) + Math.ceil(JSON.stringify(tools).length / 4) + reserve;
+    return Math.max(budget * threshold - fixed, budget * 0.15);
+  }
+
+  private contextOverBudget(systemPrompt: string, tools: ToolDefinition[]): boolean {
+    return estimateTokens(this.history) > this.contextAllowance(systemPrompt, tools);
+  }
+
+  /** `reportOnly`: the final, tool-less answer of a sub-agent; compact only if it would not fit at all. */
+  private async manageContext(systemPrompt: string, tools: ToolDefinition[], callbacks: AgentCallbacks, reportOnly = false): Promise<void> {
+    const allowed = this.contextAllowance(systemPrompt, tools, reportOnly);
+    if (estimateTokens(this.history) <= allowed) return;
+    if (this.microcompact(Math.floor(allowed * 0.8)) > 0) callbacks.onThinking?.('Cleared tool results from earlier requests to free context.');
+    if (estimateTokens(this.history) <= allowed || this.history.length <= 1) return;
+    await this.compact(callbacks, false);
+  }
+
+  /**
+   * Cheap context relief that never drops knowledge the current request still needs: clears tool results
+   * from earlier, finished requests and results superseded by a newer identical call. Everything the model
+   * learned during the current request stays until a full compaction summarizes it.
+   */
+  private microcompact(targetTokens: number): number {
+    const callKeys = new Map<string, string>();
+    for (const message of this.history) {
+      for (const toolCall of message.tool_calls || []) callKeys.set(toolCall.id, `${toolCall.function.name}:${toolCall.function.arguments}`);
+    }
+    const toolIndexes = this.history.map((message, index) => message.role === 'tool' ? index : -1).filter((index) => index >= 0);
+    const lastIndexByKey = new Map<string, number>();
+    for (const index of toolIndexes) {
+      const key = callKeys.get(this.history[index].tool_call_id || '');
+      if (key) lastIndexByKey.set(key, index);
+    }
+    let cleared = 0;
+    let tokens = estimateTokens(this.history);
+    for (const index of toolIndexes) {
+      if (tokens <= targetTokens) break;
+      const message = this.history[index];
+      const key = callKeys.get(message.tool_call_id || '');
+      const fromEarlierRequest = index < this.turnStartIndex;
+      const superseded = !!key && (lastIndexByKey.get(key) ?? index) > index;
+      if (!fromEarlierRequest && !superseded) continue;
+      if (typeof message.content === 'string' && message.content.length > 400 && !message.content.startsWith(CLEARED_MARKER)) {
+        tokens -= Math.ceil((message.content.length - CLEARED_TOOL_RESULT.length) / 4);
+        message.content = CLEARED_TOOL_RESULT;
+        cleared++;
+      }
+    }
+    return cleared;
+  }
+
+  private isResultVisible(toolCallId: string): boolean {
+    const message = this.history.find((item) => item.role === 'tool' && item.tool_call_id === toolCallId);
+    return !!message && !String(message.content).startsWith(CLEARED_MARKER);
+  }
+
+  /** Replaces the transcript with a structured 9-section summary so the work can continue in a fresh context. */
+  private async compact(callbacks: Pick<AgentCallbacks, 'onThinking'>, aggressive: boolean): Promise<void> {
+    callbacks.onThinking?.('Context is full: summarizing what was learned so far (this can take a while on slow models)...');
+    const budget = this.resolveContextBudget();
+    const perMessage = aggressive ? 1500 : 4000;
+    const transcriptText = this.history.map((message) => {
+      const content = Array.isArray(message.content) ? message.content.map((part) => part.text || '[image]').join('\n') : String(message.content || '');
+      const calls = message.tool_calls?.map((call) => `\n-> ${call.function.name}(${call.function.arguments.slice(0, 600)})`).join('') || '';
+      const label = message.role === 'tool' ? `tool result (${message.name})` : message.role;
+      return `[${label}]\n${content.length > perMessage ? `${content.slice(0, perMessage / 2)}\n...\n${content.slice(-perMessage / 2)}` : content}${calls}`;
+    }).join('\n\n');
+    const sourceLimit = Math.max(16000, Math.floor(budget * (aggressive ? 1.6 : 2.4)));
+    const source = transcriptText.length > sourceLimit
+      ? `${transcriptText.slice(0, Math.floor(sourceLimit * 0.3))}\n\n...[middle omitted]...\n\n${transcriptText.slice(-Math.floor(sourceLimit * 0.7))}`
+      : transcriptText;
+    let summary = '';
+    // One retry: a transient provider error (429, timeout) should not turn into a lossy truncation.
+    for (let attempt = 0; attempt < 2 && !summary; attempt++) {
+    if (attempt > 0) {
+      if (this.stopRequested || this.abortController?.signal.aborted) break;
+      await this.sleep(3000);
+    }
+    try {
+      const response = await this.provider.invokeAsync({
+        messages: [
+          { role: 'system', content: 'You summarize coding-agent conversations so the work can continue in a fresh context. Be precise and complete; never invent details. Do not call tools.' },
+          { role: 'user', content: `Write a detailed summary of the conversation below so another instance can continue the work seamlessly. Use these sections:
+1. Primary request and intent - every explicit user request, in detail.
+2. Key technical concepts - technologies, frameworks, conventions.
+3. Files and code sections - each file examined, modified or created, why it matters, and the important code snippets or exact changes.
+4. Errors and fixes - errors encountered, how they were fixed, and any user feedback.
+5. Problem solving - what was solved and what is still being investigated.
+6. All user messages - every user message (not tool results), verbatim when short.
+7. Pending tasks - what was asked and is not done yet.
+8. Current work - exactly what was being done immediately before this summary, with file names and code.
+9. Next step - the single next step that directly continues the current work, quoting the most recent instruction it serves.
+Write the summary in the same language as the user.
+
+<conversation>
+${source}
+</conversation>` }
+        ],
+        temperature: 0,
+        max_tokens: Math.min(4000, Math.max(1200, Math.floor(budget * 0.06)))
+      }, [], this.abortController?.signal);
+      summary = response.content?.trim() || '';
+    } catch (error: any) {
+      this.transcript.append('COMPACT ERROR', { message: error?.message || String(error) });
+    }
+    }
+    if (!summary && (this.stopRequested || this.abortController?.signal.aborted)) {
+      // Stopped mid-summary: keep the full transcript (tool calls included) instead of committing a lossy truncation.
+      callbacks.onThinking?.('Compaction was interrupted; the conversation was left unchanged.');
+      return;
+    }
+    const todos = this.executor.getTodos();
+    const parts = [
+      'This session is being continued from a previous conversation that ran out of context. The conversation is summarized below:',
+      summary || `(The automatic summary failed; the end of the transcript follows.)\n${source.slice(-Math.floor(budget * 1.2))}`,
+      this.formatUserJournal(budget),
+      todos.length > 0 ? `<system-reminder>Current todo list:\n${formatTodos(todos)}</system-reminder>` : '',
+      this.executor.getReadFiles().length > 0 ? `Files already read in this session (they exist; re-read only when you need their exact content):\n${this.executor.getReadFiles().slice(-80).join('\n')}` : '',
+      'Continue from where the conversation left off without asking the user further questions. Continue with the last task you were asked to work on, and re-read files before editing them. Never guess file names: use glob or list_directory to find files that are not listed above.'
+    ].filter(Boolean);
+    this.history = [{ role: 'user', content: parts.join('\n\n') }];
+    this.turnStartIndex = 0;
+    this.callCounts.clear();
+    callbacks.onThinking?.(summary ? `Conversation compacted.\n\n${summary}` : 'Conversation compacted (fallback truncation).');
+  }
+
+  /**
+   * Everything the user wrote, verbatim, oldest to newest. The first request (the original task) and the
+   * latest one are always kept; middle entries fill the remaining budget; very long entries keep head and tail.
+   */
+  private formatUserJournal(budgetTokens: number): string {
+    if (this.userJournal.length === 0) return '';
+    const budgetChars = Math.min(32000, Math.max(6000, budgetTokens));
+    const perEntry = Math.max(1500, Math.floor(budgetChars / Math.min(this.userJournal.length, 4)));
+    const clip = (text: string) => text.length > perEntry ? `${text.slice(0, Math.floor(perEntry * 0.7))}\n...[${text.length - perEntry} characters omitted]...\n${text.slice(-Math.floor(perEntry * 0.3))}` : text;
+    const lastIndex = this.userJournal.length - 1;
+    let currentRequestIndex = lastIndex;
+    while (currentRequestIndex > 0 && this.userJournal[currentRequestIndex].kind !== 'request') currentRequestIndex--;
+    const render = (index: number) => {
+      const entry = this.userJournal[index];
+      const label = entry.kind === 'guidance'
+        ? 'message the user sent while you were working'
+        : index === currentRequestIndex ? 'CURRENT REQUEST' : index === 0 ? 'original request' : 'earlier request';
+      return `[${index + 1}. ${label}]\n${clip(entry.text)}`;
+    };
+    // The original task, the current request and any guidance sent after it are always kept.
+    const mandatory = new Set([0, ...Array.from({ length: lastIndex - currentRequestIndex + 1 }, (_, offset) => currentRequestIndex + offset)]);
+    let used = [...mandatory].reduce((sum, index) => sum + render(index).length, 0);
+    const included = new Set(mandatory);
+    for (let index = lastIndex - 1; index > 0; index--) {
+      const length = render(index).length;
+      if (used + length > budgetChars) break;
+      included.add(index);
+      used += length;
+    }
+    const omitted = this.userJournal.length - included.size;
+    const lines = [...included].sort((left, right) => left - right).map(render);
+    return `All messages the user wrote in this session, verbatim (these are authoritative; the summary above may be imperfect)${omitted > 0 ? `; ${omitted} older message(s) omitted for space` : ''}:\n\n${lines.join('\n\n')}`;
+  }
+
+  private async summarizeWebContent(content: string, prompt: string, signal?: AbortSignal): Promise<string> {
+    const response = await this.provider.invokeAsync({
+      messages: [
+        { role: 'system', content: 'You extract information from a web page. Answer only from the page content, quote exact values (code, versions, commands) verbatim, and say when the page does not contain the answer.' },
+        { role: 'user', content: `Web page content:\n<page>\n${content}\n</page>\n\n${prompt}` }
+      ],
+      temperature: 0,
+      max_tokens: 4000
+    }, [], signal);
+    return response.content?.trim() || content.slice(0, 20000);
+  }
+
+  private resolveContextBudget(): number {
+    return resolveContextWindow(this.settings).tokens;
+  }
+
+  // ===== IAgentEngine =====
+
+  updateSettings(settings: AppSettings): void {
+    this.settings = settings;
+  }
+
+  /** Ends this run and every sub-agent at once (a sub-agent in the middle of a tool does not hold the parent back). */
+  stop(): void {
+    this.stopRequested = true;
+    for (const child of this.activeChildren) child.stop();
+    this.abortController?.abort();
+    for (const resolve of this.stopWaiters) resolve();
+    this.stopWaiters.clear();
+  }
+
+  /**
+   * The Stop button: the run, its sub-agents and the background commands (dev servers, watchers) this conversation
+   * started. Switching conversations only stops the run; its commands keep running.
+   */
+  stopEverything(): number {
+    this.stop();
+    return this.executor.stopOwnBackgroundShells();
+  }
+
+  addGuidance(content: string): void {
+    if (content.trim()) this.guidanceQueue.push(content.trim());
+  }
+
+  undoChange(change: FileChange): ToolResult {
+    try {
+      const absolutePath = this.executor.resolve(change.filePath);
+      if (change.created) {
+        if (fs.existsSync(absolutePath)) fs.unlinkSync(absolutePath);
+      } else {
+        fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+        fs.writeFileSync(absolutePath, change.oldContent, 'utf8');
+      }
+      return { success: true, output: `Undid changes to ${change.filePath}` };
+    } catch (error: any) {
+      return { success: false, output: '', error: error?.message || String(error) };
+    }
+  }
+
+  async compressContext(onThinking?: (content: string, streaming?: boolean) => void): Promise<boolean> {
+    if (this.history.length < 2 || this.running) return false;
+    const before = estimateTokens(this.history);
+    await this.compact({ onThinking }, false);
+    return estimateTokens(this.history) < before;
+  }
+
+  /**
+   * Some servers silently drop the tool definitions (models without tool support, llama.cpp without --jinja, chat
+   * templates without tools), and the model then can only talk about what it would do. When the server reports a
+   * prompt smaller than the tool definitions alone, say so once instead of letting the run look like a model failure.
+   */
+  private checkToolsReachedModel(response: ChatCompletionResponse, tools: ToolDefinition[], callbacks: AgentCallbacks): void {
+    const metrics = response.metrics;
+    if (this.toolsIgnoredByServer || tools.length === 0 || !metrics?.promptTokens || metrics.promptTokensEstimated || !this.fixedContext) return;
+    if (metrics.promptTokens >= this.fixedContext.toolTokens * 0.6) return;
+    this.toolsIgnoredByServer = true;
+    callbacks.onThinking?.(`The server reported ${metrics.promptTokens} prompt tokens, but the tool definitions alone are about ${this.fixedContext.toolTokens} tokens: it is probably not passing the tools to the model, so the agent cannot read files or run commands. Use a model and server with tool calling support.`);
+  }
+
+  private rememberFixedContext(systemPrompt: string, tools: ToolDefinition[]): void {
+    this.fixedContext = {
+      systemPrompt,
+      toolNames: tools.map((tool) => tool.name),
+      systemTokens: estimateTokens([{ role: 'system', content: systemPrompt }]),
+      toolTokens: Math.ceil(JSON.stringify(tools).length / 4)
+    };
+  }
+
+  /** Before the first request, estimates the fixed cost from the agent-mode prompt and tools. */
+  private ensureFixedContext(): NonNullable<ArzenoAgent['fixedContext']> {
+    if (!this.fixedContext) {
+      const tools = this.toolsForMode('agent');
+      const names = tools.map((tool) => tool.name);
+      this.rememberFixedContext(buildSystemPrompt({
+        projectRoot: this.projectRoot,
+        model: this.provider.modelId,
+        shell: describeShell(),
+        mode: 'agent',
+        toolNames: names,
+        skillsCatalog: '',
+        projectInstructions: loadProjectInstructions(this.projectRoot),
+        subagentType: this.subagentType,
+        hostName: this.hostName,
+        otherProjects: this.otherProjects?.()
+      }), tools);
+    }
+    return this.fixedContext!;
+  }
+
+  /**
+   * Tokens sent with the next request: system prompt and tool definitions (systemTokens), tool results,
+   * and messages, including the reply being generated right now.
+   */
+  getContextStats(): { messagesTokens: number; toolTokens: number; systemTokens: number } {
+    const fixed = this.ensureFixedContext();
+    const stats = this.history.reduce((totals, message) => {
+      const tokens = estimateTokens([message]);
+      if (message.role === 'tool') totals.toolTokens += tokens;
+      else totals.messagesTokens += tokens;
+      return totals;
+    }, { messagesTokens: 0, toolTokens: 0, systemTokens: fixed.systemTokens + fixed.toolTokens });
+    if (this.liveRequest?.reply) stats.messagesTokens += Math.ceil(this.liveRequest.reply.length / 4);
+    return stats;
+  }
+
+  /** Context window of this agent, in tokens. */
+  getContextWindow(): number {
+    return this.resolveContextBudget();
+  }
+
+  /** The context of one of this conversation's sub-agents (by its card label), for the context viewer. */
+  getSubagentContext(label: string): { snapshot: string; stats: { messagesTokens: number; toolTokens: number; systemTokens: number }; maxTokens: number; running: boolean } | undefined {
+    const child = this.subagentsByLabel.get(label);
+    if (!child) return undefined;
+    return { snapshot: child.getContextSnapshot(), stats: child.getContextStats(), maxTokens: child.getContextWindow(), running: this.activeChildren.has(child) };
+  }
+
+  /** Everything the model receives, in order, plus the reply being generated right now. */
+  getContextSnapshot(): string {
+    const fixed = this.ensureFixedContext();
+    const parts = [
+      `===== SYSTEM PROMPT (~${fixed.systemTokens} tokens) =====\n${fixed.systemPrompt}`,
+      `===== TOOLS (${fixed.toolNames.length} definitions, ~${fixed.toolTokens} tokens) =====\n${fixed.toolNames.join(', ')}`,
+      ...this.history.map((message, index) => {
+        const content = Array.isArray(message.content) ? message.content.map((part) => part.text || '[image]').join('\n') : String(message.content || '');
+        const calls = message.tool_calls?.length ? `\nTool calls: ${message.tool_calls.map((call) => `${call.function.name} ${call.function.arguments}`).join('\n')}` : '';
+        return `===== ${index + 1}. ${message.role.toUpperCase()}${message.name ? ` (${message.name})` : ''} =====\n${content}${calls}`;
+      })
+    ];
+    if (this.liveRequest) {
+      const seconds = Math.round((Date.now() - this.liveRequest.startedAt) / 1000);
+      const label = `ASSISTANT (generating, ${seconds}s${this.liveRequest.status ? `, ${this.liveRequest.status}` : ''})`;
+      const body = [
+        this.liveRequest.reasoning ? `[reasoning]\n${this.liveRequest.reasoning}` : '',
+        this.liveRequest.reply || (this.liveRequest.reasoning ? '' : 'Waiting for the model to start answering...')
+      ].filter(Boolean).join('\n\n');
+      parts.push(`===== ${label} =====\n${body}`);
+    }
+    return parts.join('\n\n');
+  }
+
+  testConnection(): Promise<boolean> {
+    return this.provider.testConnectionAsync();
+  }
+
+  getTodos(): TodoItem[] {
+    return this.executor.getTodos();
+  }
+
+  getLastMetrics(): GenerationMetrics | undefined {
+    return this.lastMetrics;
+  }
+
+  /** Exposed for tests and the context viewer. */
+  getHistory(): ChatMessage[] {
+    return this.history.map((message) => ({ ...message }));
+  }
+}
+
+/** One-line label shared by a sub-agent's progress logs ("[sub-agent: label] ...") and its final report, so the UI can group them. */
+function subagentLabel(call: ToolCall): string {
+  return String(call.parameters.description || 'Sub-agent task').replace(/[\]\r\n]+/g, ' ').trim() || 'Sub-agent task';
+}
+
+/**
+ * True when a short reply ends by announcing an action ("Let me check...", "I'll run...", "Voi explora...",
+ * "O să verific...") rather than answering. Questions and long or structured answers are never matched.
+ */
+export function isAnnouncementOnly(content: string): boolean {
+  const text = content.trim();
+  if (!text || text.length > 600 || /\?\s*$/.test(text)) return false;
+  if (text.split(/\r?\n/).filter((line) => line.trim()).length > 6) return false;
+  const sentences = text.split(/(?<=[.!:])\s+/).filter((sentence) => sentence.trim());
+  const last = (sentences[sentences.length - 1] || text).trim();
+  const english = /\b(?:I(?:'ll| will| am going to|'m going to| need to (?:check|look|read|explore|search|find|run|inspect|open))|let me|let's|next,? I|now I|first,? I)\b/i;
+  const romanian = /(?:^|[\s,])(?:voi|o să|am să|urmează să|hai să|să (?:verific|caut|citesc|explorez|analizez|rulez|văd|deschid)|acum (?:voi|o să|verific|caut|citesc|explorez|analizez|rulez)|mai întâi|încep (?:cu|prin))\s/iu;
+  return english.test(last) || romanian.test(` ${last} `);
+}
+
+function messageText(message: ChatMessage): string {
+  return Array.isArray(message.content) ? message.content.map((part) => part.text || '').join('\n') : String(message.content || '');
+}
+
+export function formatTodos(todos: TodoItem[]): string {
+  if (todos.length === 0) return '(todo list is empty)';
+  return todos.map((todo) => `${todo.status === 'completed' ? '[x]' : todo.status === 'in_progress' ? '[~]' : '[ ]'} ${todo.status === 'in_progress' && todo.activeForm ? todo.activeForm : todo.content}`).join('\n');
+}
+
+const SUBCOMMAND_PROGRAMS = new Set(['npm', 'pnpm', 'yarn', 'npx', 'bun', 'git', 'dotnet', 'cargo', 'go', 'mvn', 'gradle', 'make', 'docker', 'kubectl', 'pip', 'poetry', 'uv']);
+
+/**
+ * The "allow for this session" scope of a state-changing call ("Yes, and don't ask again for ...").
+ * Compound shell commands (pipes, &&, redirection) and deletions get no scope, so they are always confirmed.
+ */
+export function approvalScope(call: ToolCall): Pick<ToolApprovalMeta, 'scopeKey' | 'scopeLabel'> {
+  switch (call.name) {
+    case 'browser': {
+      const host = browserActionHost(call.parameters) || 'local pages';
+      if (browserActionKind(call.parameters) === 'navigate') return { scopeKey: `browse:${host}`, scopeLabel: `opening pages on ${host}` };
+      if (call.parameters.action === 'evaluate') return { scopeKey: `browser-js:${host}`, scopeLabel: `running JavaScript on ${host}` };
+      return { scopeKey: `browser-interact:${host}`, scopeLabel: `clicks and typing on ${host}` };
+    }
+    case 'edit_file':
+    case 'multi_replace_string_in_file':
+    case 'write_file':
+      return { scopeKey: 'edits', scopeLabel: 'file edits' };
+    case 'run_terminal': {
+      const command = String(call.parameters.command || '').trim();
+      if (!command || /[|;&]/.test(command) || hasShellMetacharacters(command)) return {};
+      const tokens = command.split(/\s+/);
+      const program = tokens[0].replace(/^["']|["']$/g, '').replace(/\.(?:exe|cmd|bat)$/i, '').toLowerCase();
+      const parts = [program];
+      if (SUBCOMMAND_PROGRAMS.has(program) && tokens[1] && !tokens[1].startsWith('-')) {
+        parts.push(tokens[1]);
+        if (['run', 'exec', 'x'].includes(tokens[1]) && tokens[2] && !tokens[2].startsWith('-')) parts.push(tokens[2]);
+      }
+      const prefix = parts.join(' ');
+      return { scopeKey: `run:${prefix}`, scopeLabel: `\`${prefix}\` commands` };
+    }
+    case 'web_fetch': {
+      try {
+        const host = new URL(String(call.parameters.url || '')).hostname;
+        return host ? { scopeKey: `fetch:${host}`, scopeLabel: `fetches from ${host}` } : {};
+      } catch {
+        return {};
+      }
+    }
+    case 'kill_shell':
+      return { scopeKey: 'kill_shell', scopeLabel: 'stopping background commands' };
+    case 'delete_file':
+    case 'install_skill':
+      return {};
+    default:
+      return { scopeKey: `tool:${call.name}`, scopeLabel: `${call.name} calls` };
+  }
+}
+
+function describeCall(call: ToolCall): string {
+  const p = call.parameters;
+  switch (call.name) {
+    case 'run_terminal': return `${p.description ? `${p.description}\n` : ''}$ ${p.command}${p.cwd && p.cwd !== '.' ? `\n(cwd: ${p.cwd})` : ''}${p.run_in_background ? '\n(background)' : ''}`;
+    case 'write_file': return `Write ${p.file_path} (${String(p.content || '').split(/\r?\n/).length} lines)`;
+    case 'edit_file': return `Edit ${p.file_path}${p.replace_all ? ' (replace all)' : ''}`;
+    case 'multi_replace_string_in_file': return `Apply ${Array.isArray(p.edits) ? p.edits.length : 0} edits to ${p.file_path}`;
+    case 'delete_file': return `Delete ${p.file_path}`;
+    case 'web_fetch': return `Fetch ${p.url}`;
+    case 'browser': return describeBrowserCall(p);
+    default: return Object.entries(p).map(([key, value]) => `${key}: ${typeof value === 'string' ? value.slice(0, 300) : JSON.stringify(value).slice(0, 300)}`).join('\n');
+  }
+}

@@ -1,0 +1,46 @@
+# Exclude source files
+src/**
+tsconfig.json
+tsconfig.webview.json
+webpack.config.js
+
+# Exclude all node_modules (everything is bundled by webpack)
+node_modules/**
+
+# Exclude VS Code workspace files
+.vscode/**
+
+# Exclude build artifacts (keep out/)
+out/**/*.map
+
+# Exclude misc
+.gitignore
+*.vsix
+_dump.js
+
+tests/**
+.arzeno/**
+
+# Exclude repository-only subprojects and development assets
+*.ignore
+
+# Development-only files
+vitest.config.ts
+DECISIONS.md
+.claude/**
+out/desktop/**
+dist-desktop/**
+media/logo.svg
+scripts/**
+
+# Repository-only: Docker, docs and packaging scripts (not part of the extension)
+docs/**
+docker/**
+packaging/**
+Dockerfile
+.dockerignore
+docker-compose.yml
+docker-compose.local.yml
+
+# GitHub workflows (CI only)
+.github/**

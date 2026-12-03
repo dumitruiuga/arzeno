@@ -1,0 +1,608 @@
+import * as http from 'http';
+import * as https from 'https';
+import axios from 'axios';
+import packageJson from '../../package.json';
+import { ChatMessage, ChatRequest, ChatCompletionResponse, GenerationMetrics, ProviderModel } from '../types';
+import { ToolDefinition } from '../types';
+import { IModelProvider } from './IModelProvider';
+
+/**
+ * Model servers close idle connections quickly (llama.cpp: Keep-Alive timeout=5s) and Node keeps them for about as
+ * long, so a request sent after a few seconds of tool work often went out on a connection the server was closing:
+ * "socket hang up" at once, then a retry. A fresh connection per request costs a millisecond on a local network.
+ */
+const httpClient = axios.create({
+  httpAgent: new http.Agent({ keepAlive: false }),
+  httpsAgent: new https.Agent({ keepAlive: false })
+});
+
+/**
+ * Universal provider for any OpenAI-compatible endpoint:
+ * Ollama, LM Studio, vLLM, DeepSeek, Groq, Together.ai, OpenRouter, custom servers.
+ */
+export class OpenAICompatibleProvider implements IModelProvider {
+  private static readonly appName = 'Arzeno';
+  private static readonly appVersion = packageJson.version;
+  providerName: string;
+  modelId: string;
+  private baseUrl: string;
+  private apiKey?: string;
+  private timeoutMs: number;
+
+  constructor(baseUrl: string, model: string, apiKey?: string, timeoutSeconds = 120) {
+    this.providerName = 'OpenAICompatible';
+    this.modelId = model;
+    this.baseUrl = baseUrl.replace(/\/$/, '');
+    this.apiKey = apiKey;
+    this.timeoutMs = Math.max(1, timeoutSeconds) * 1000;
+  }
+
+  /**
+   * OpenAI-compatible endpoints (Bifrost, vLLM, OpenAI, Anthropic) do not accept
+   * a `repeat_penalty` field. Only Ollama does. Sending it to other providers
+   * can trigger 400 Bad Request from strict proxies.
+   */
+  private shouldSendRepeatPenalty(): boolean {
+    return /ollama/i.test(this.baseUrl);
+  }
+
+  async invokeAsync(request: ChatRequest, tools: ToolDefinition[] = [], signal?: AbortSignal): Promise<ChatCompletionResponse> {
+    const startedAt = Date.now();
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'User-Agent': `${OpenAICompatibleProvider.appName}/${OpenAICompatibleProvider.appVersion}`,
+        'X-App-Name': OpenAICompatibleProvider.appName,
+        'X-App-Version': OpenAICompatibleProvider.appVersion
+      };
+      if (this.apiKey) {
+        headers['Authorization'] = `Bearer ${this.apiKey}`;
+      }
+
+      const payload: Record<string, any> = {
+        model: this.modelId,
+        messages: this.normalizeMessages(request.messages),
+        temperature: request.temperature ?? 0.7,
+        max_tokens: request.max_tokens || 4000
+      };
+      if (this.shouldSendRepeatPenalty() && request.repeat_penalty) {
+        payload.repeat_penalty = request.repeat_penalty;
+      }
+
+      if (tools.length > 0) {
+        payload.tools = tools.map((tool) => ({
+          type: 'function',
+          function: {
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.parameters
+          }
+        }));
+        payload.tool_choice = 'auto';
+      } else {
+        payload.tool_choice = 'none';
+      }
+
+      const response = await httpClient.post(`${this.baseUrl}/chat/completions`, payload, {
+        headers,
+        timeout: this.timeoutMs,
+        signal
+      });
+
+      const data = response.data;
+      const choice = data.choices[0];
+      const parsedText = this.extractTextToolCalls(choice?.message?.content || '');
+      const metrics = this.createMetrics(data.usage, request.messages, parsedText.content, Date.now() - startedAt);
+      return {
+        content: parsedText.content,
+        tool_calls: [...this.extractToolCalls(choice?.message?.tool_calls), ...parsedText.tool_calls],
+        stop_reason: choice?.finish_reason || 'stop',
+        reasoning: this.extractReasoning(choice?.message),
+        metrics
+      };
+    } catch (error: any) {
+      const detail = this.extractErrorDetail(error);
+      throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}`);
+    }
+  }
+
+  /**
+   * Streaming requests use responseType "stream", so on an HTTP error the body is an unread stream, not JSON:
+   * without reading it the agent only saw "Request failed with status code 400" and could not recognise a
+   * context overflow (llama.cpp: {"error":{"message":"request (N tokens) exceeds the available context size"}}).
+   */
+  private async readErrorDetail(error: any): Promise<string> {
+    const data = error?.response?.data;
+    if (!data || typeof data.on !== 'function') return this.extractErrorDetail(error);
+    const text = await new Promise<string>((resolve) => {
+      let body = '';
+      const timer = setTimeout(() => resolve(body), 5000);
+      data.on('data', (chunk: Buffer | string) => { if (body.length < 65536) body += chunk.toString(); });
+      data.on('end', () => { clearTimeout(timer); resolve(body); });
+      data.on('error', () => { clearTimeout(timer); resolve(body); });
+    });
+    try {
+      return this.extractErrorDetail({ response: { data: JSON.parse(text) } });
+    } catch {
+      return text.trim().slice(0, 2000);
+    }
+  }
+
+  /**
+   * Extracts the human-readable error body from an axios error. Servers differ in where they put it:
+   * OpenAI and llama.cpp return `{"error": {"message": "..."}}`, some servers `{"error": "..."}`,
+   * and some a bare string body.
+   */
+  private extractErrorDetail(error: any): string {
+    const data = error?.response?.data;
+    if (typeof data === 'string') return data;
+    if (!data || typeof data !== 'object') return '';
+    if (data.error) {
+      if (typeof data.error === 'string') return data.error;
+      if (typeof data.error === 'object') return data.error.message || JSON.stringify(data.error);
+    }
+    if (typeof data.message === 'string') return data.message;
+    return '';
+  }
+
+  async embedAsync(input: string | string[], model = this.modelId): Promise<number[][]> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': `${OpenAICompatibleProvider.appName}/${OpenAICompatibleProvider.appVersion}`,
+      'X-App-Name': OpenAICompatibleProvider.appName,
+      'X-App-Version': OpenAICompatibleProvider.appVersion
+    };
+    if (this.apiKey) headers['Authorization'] = `Bearer ${this.apiKey}`;
+    try {
+      const response = await httpClient.post(`${this.baseUrl}/embeddings`, { model, input }, { headers, timeout: this.timeoutMs });
+      const values = Array.isArray(response.data?.data) ? response.data.data : [];
+      return values.sort((left: any, right: any) => (left.index || 0) - (right.index || 0)).map((entry: any) => entry.embedding).filter((embedding: any): embedding is number[] => Array.isArray(embedding));
+    } catch (error: any) {
+      const detail = this.extractErrorDetail(error);
+      throw new Error(`Provider embeddings request failed: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}`);
+    }
+  }
+
+  async invokeStreamAsync(
+    request: ChatRequest,
+    tools: ToolDefinition[] = [],
+    onContent: (content: string, metrics?: GenerationMetrics, reasoning?: string) => void,
+    signal?: AbortSignal
+  ): Promise<ChatCompletionResponse> {
+    const startedAt = Date.now();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': `${OpenAICompatibleProvider.appName}/${OpenAICompatibleProvider.appVersion}`,
+      'X-App-Name': OpenAICompatibleProvider.appName,
+      'X-App-Version': OpenAICompatibleProvider.appVersion
+    };
+    if (this.apiKey) headers['Authorization'] = `Bearer ${this.apiKey}`;
+
+    const payload: Record<string, any> = {
+      model: this.modelId,
+      messages: this.normalizeMessages(request.messages),
+      temperature: request.temperature ?? 0.7,
+      max_tokens: request.max_tokens || 4000,
+      stream: true,
+      stream_options: { include_usage: true }
+    };
+    if (this.shouldSendRepeatPenalty() && request.repeat_penalty) {
+      payload.repeat_penalty = request.repeat_penalty;
+    }
+    if (tools.length > 0) {
+      payload.tools = tools.map((tool) => ({
+        type: 'function',
+        function: { name: tool.name, description: tool.description, parameters: tool.parameters }
+      }));
+      payload.tool_choice = 'auto';
+    }
+
+    let response;
+    try {
+      response = await httpClient.post(`${this.baseUrl}/chat/completions`, payload, {
+        headers,
+        timeout: this.timeoutMs,
+        signal,
+        responseType: 'stream'
+      });
+    } catch (error: any) {
+      const detail = await this.readErrorDetail(error);
+      throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}`);
+    }
+    return new Promise((resolve, reject) => {
+      let buffer = '';
+      let content = '';
+      let reasoning = '';
+      let stopReason = 'stop';
+      let usage: any;
+      const toolCalls: Array<{ id: string; name: string; arguments: string }> = [];
+      const abortStream = () => response.data.destroy(new Error('Request aborted.'));
+      signal?.addEventListener('abort', abortStream, { once: true });
+
+      const processLine = (line: string) => {
+        if (!line.startsWith('data:')) return;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') return;
+        try {
+          const parsed = JSON.parse(data);
+          usage = parsed.usage || usage;
+          const delta = parsed.choices?.[0];
+          const text = delta?.delta?.content || '';
+          const reasoningText = delta?.delta?.reasoning_content
+            || delta?.delta?.reasoning
+            || delta?.delta?.thinking
+            || this.extractReasoningDetails(delta?.delta?.reasoning_details);
+          if (text) {
+            content += text;
+          }
+          if (reasoningText) {
+            reasoning += reasoningText;
+          }
+          if (delta?.finish_reason) stopReason = delta.finish_reason;
+          for (const toolCall of delta?.delta?.tool_calls || []) {
+            const current = toolCalls[toolCall.index] || { id: '', name: '', arguments: '' };
+            current.id = current.id || toolCall.id || '';
+            current.name = current.name || toolCall.function?.name || '';
+            current.arguments += toolCall.function?.arguments || '';
+            toolCalls[toolCall.index] = current;
+          }
+          onContent(content, this.createMetrics(usage, request.messages, content + reasoning + toolCalls.map((call) => call.arguments).join(''), Date.now() - startedAt), reasoning);
+        } catch {
+          // Ignore incomplete or non-JSON SSE lines.
+        }
+      };
+
+      response.data.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString();
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        lines.forEach(processLine);
+      });
+      response.data.on('end', () => {
+        signal?.removeEventListener('abort', abortStream);
+        if (buffer) processLine(buffer);
+        const parsedText = this.extractTextToolCalls(content);
+        const parsedToolCalls = toolCalls.filter((call) => call.name).map((call) => {
+          let parameters: Record<string, any> = {};
+          try {
+            parameters = JSON.parse(call.arguments || '{}') as Record<string, any>;
+          } catch { }
+          return {
+            id: call.id || `call_${Math.random().toString(36).slice(2)}`,
+            name: call.name,
+            parameters
+          };
+        });
+        resolve({
+          content: parsedText.content,
+          tool_calls: [...parsedToolCalls, ...parsedText.tool_calls],
+          stop_reason: stopReason,
+          reasoning: reasoning || undefined,
+          metrics: this.createMetrics(usage, request.messages, parsedText.content + reasoning + toolCalls.map((call) => call.arguments).join(''), Date.now() - startedAt)
+        });
+      });
+      response.data.on('error', (error: Error) => {
+        signal?.removeEventListener('abort', abortStream);
+        reject(error);
+      });
+    });
+  }
+
+  private estimateOutputTokens(content: string): number {
+    return Math.max(1, Math.ceil(content.length / 4));
+  }
+
+  private estimatePromptTokens(messages: ChatMessage[]): number {
+    return Math.max(1, Math.ceil(JSON.stringify(messages).length / 4));
+  }
+
+  private createMetrics(usage: any, messages: ChatMessage[], output: string, durationMs: number): GenerationMetrics {
+    const reportedPromptTokens = Number(usage?.prompt_tokens ?? usage?.prompt_token_count ?? usage?.prompt_eval_count);
+    const promptTokens = reportedPromptTokens || this.estimatePromptTokens(messages);
+    const completionTokens = Number(usage?.completion_tokens ?? usage?.completion_token_count ?? usage?.eval_count) || this.estimateOutputTokens(output);
+    const totalTokens = Number(usage?.total_tokens) || promptTokens + completionTokens;
+    return {
+      tokens: completionTokens,
+      durationMs,
+      tokensPerSecond: completionTokens / Math.max(durationMs / 1000, 0.001),
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      ...(reportedPromptTokens ? {} : { promptTokensEstimated: true })
+    };
+  }
+
+  private extractReasoning(message: any): string | undefined {
+    const direct = message?.reasoning_content || message?.reasoning || message?.thinking;
+    if (typeof direct === 'string' && direct.trim()) return direct;
+    return this.extractReasoningDetails(message?.reasoning_details) || undefined;
+  }
+
+  private extractReasoningDetails(details: any): string {
+    if (!Array.isArray(details)) return '';
+    return details
+      .map((detail) => typeof detail === 'string' ? detail : detail?.text || detail?.content || '')
+      .filter((text): text is string => typeof text === 'string' && text.length > 0)
+      .join('');
+  }
+
+  private normalizeMessages(messages: ChatMessage[]): ChatMessage[] {
+    const system = messages.filter((message) => message.role === 'system');
+    const rest = messages.filter((message) => message.role !== 'system');
+    return system.length > 0
+      ? [{ role: 'system', content: system.map((message) => typeof message.content === 'string' ? message.content : JSON.stringify(message.content)).join('\n\n') }, ...rest]
+      : rest;
+  }
+
+  async testConnectionAsync(): Promise<boolean> {
+    return (await this.checkConnectionAsync()).ok;
+  }
+
+  /** Connection check with a human-readable outcome (reachable, authenticated, how many models). */
+  async checkConnectionAsync(): Promise<{ ok: boolean; message: string; modelCount?: number; latencyMs?: number }> {
+    const startedAt = Date.now();
+    try {
+      const response = await httpClient.get(`${this.baseUrl}/models`, { headers: this.requestHeaders(), timeout: Math.min(this.timeoutMs, 20000) });
+      const latencyMs = Date.now() - startedAt;
+      const payload = response.data;
+      const models = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload?.models) ? payload.models : Array.isArray(payload) ? payload : [];
+      return { ok: true, message: `Connected in ${latencyMs} ms${models.length ? ` · ${models.length} model(s) available` : ''}.`, modelCount: models.length, latencyMs };
+    } catch (error: any) {
+      const status = error?.response?.status;
+      const detail = error?.response?.data?.error?.message || error?.response?.data?.message;
+      const reason = status === 401 || status === 403 ? `authentication failed (HTTP ${status}); check the API key`
+        : status === 404 ? `${this.baseUrl}/models was not found (HTTP 404); check the base URL (it usually ends with /v1)`
+        : status ? `HTTP ${status}${detail ? `: ${detail}` : ''}`
+        : error?.code === 'ECONNREFUSED' ? `nothing is listening at ${this.baseUrl} (is the server running?)`
+        : error?.code === 'ENOTFOUND' ? `host not found: ${this.baseUrl}`
+        : error?.code === 'ECONNABORTED' || /timeout/i.test(error?.message || '') ? 'the server did not answer in time'
+        : error?.message || String(error);
+      return { ok: false, message: reason };
+    }
+  }
+
+  private slotsPromise?: Promise<number | undefined>;
+
+  /**
+   * Requests the server can run at the same time. llama.cpp reports its slots (-np) in /props: with one slot,
+   * parallel requests queue up and each one evicts the other's prompt cache, so the agent runs sub-agents in turn.
+   */
+  parallelSlots(): Promise<number | undefined> {
+    if (!this.slotsPromise) {
+      const root = this.baseUrl.replace(/\/+$/, '').replace(/\/(?:v1|openai\/v1|api\/v1)$/i, '');
+      this.slotsPromise = httpClient.get(`${root}/props`, { headers: this.requestHeaders(), timeout: 4000 })
+        .then((response) => {
+          const slots = Number(response.data?.total_slots);
+          return Number.isFinite(slots) && slots > 0 ? slots : undefined;
+        })
+        .catch(() => undefined);
+    }
+    return this.slotsPromise;
+  }
+
+  private requestHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      'User-Agent': `${OpenAICompatibleProvider.appName}/${OpenAICompatibleProvider.appVersion}`,
+      'X-App-Name': OpenAICompatibleProvider.appName,
+      'X-App-Version': OpenAICompatibleProvider.appVersion
+    };
+    if (this.apiKey) headers['Authorization'] = `Bearer ${this.apiKey}`;
+    return headers;
+  }
+
+  async listModelsAsync(): Promise<ProviderModel[]> {
+    const headers = this.requestHeaders();
+    const response = await httpClient.get(`${this.baseUrl}/models`, { headers, timeout: this.timeoutMs });
+    const payload = response.data;
+    const rawModels = [
+      ...(Array.isArray(payload?.data) ? payload.data : []),
+      ...(Array.isArray(payload?.models) ? payload.models : []),
+      ...(Array.isArray(payload) ? payload : [])
+    ];
+    const modelMap = new Map<string, ProviderModel>();
+    for (const model of rawModels) {
+      const normalized = this.normalizeProviderModel(model);
+      if (!normalized) continue;
+      const existing = modelMap.get(normalized.id);
+      modelMap.set(normalized.id, {
+        id: normalized.id,
+        contextLength: existing?.contextLength || normalized.contextLength,
+        // A server can list a model twice (llama.cpp: "models" and "data"); any entry saying "images" wins.
+        vision: existing?.vision || normalized.vision ? true : existing?.vision ?? normalized.vision
+      });
+    }
+    const models = [...modelMap.values()].sort((a: ProviderModel, b: ProviderModel) => a.id.localeCompare(b.id));
+    if (models.some((model) => !model.contextLength || model.vision === undefined)) await this.enrichContextLengths(models);
+    return models;
+  }
+
+  /** Reads "accepts images" from the shapes servers use: OpenRouter/llama.cpp modalities, Ollama capabilities, LM Studio type. */
+  private visionFrom(entry: any): boolean | undefined {
+    const modalities = entry?.architecture?.input_modalities ?? entry?.input_modalities;
+    if (Array.isArray(modalities)) return modalities.some((item: unknown) => String(item).toLowerCase() === 'image');
+    if (typeof entry?.architecture?.modality === 'string') return /image/i.test(entry.architecture.modality.split('->')[0]);
+    if (Array.isArray(entry?.capabilities)) return entry.capabilities.some((item: unknown) => /^(vision|image|multimodal)$/i.test(String(item)));
+    if (entry?.type === 'vlm') return true;
+    if (entry?.type === 'llm') return false;
+    if (typeof entry?.modalities?.vision === 'boolean') return entry.modalities.vision;
+    return undefined;
+  }
+
+  /**
+   * Most local servers leave the context window out of /v1/models but report it through their own API.
+   * Each probe is short and best effort: a server that does not have the endpoint is simply skipped.
+   */
+  private async enrichContextLengths(models: ProviderModel[]): Promise<void> {
+    const root = this.baseUrl.replace(/\/+$/, '').replace(/\/(?:v1|openai\/v1|api\/v1)$/i, '');
+    const headers = this.requestHeaders();
+    const timeout = 4000;
+    const found = new Map<string, number>();
+    const remember = (id: unknown, ...values: unknown[]) => {
+      const value = this.firstPositiveNumber(...values);
+      if (typeof id === 'string' && value && !found.has(id)) found.set(id, value);
+    };
+    const get = (url: string) => httpClient.get(url, { headers, timeout }).then((response) => response.data);
+    const vision = new Map<string, boolean>();
+    const rememberVision = (id: unknown, value: boolean | undefined) => {
+      if (typeof id === 'string' && value !== undefined && !vision.has(id)) vision.set(id, value);
+    };
+    const missing = () => models.filter((model) => (!model.contextLength && !found.has(model.id)) || (model.vision === undefined && !vision.has(model.id)));
+
+    await Promise.allSettled([
+      // LM Studio: loaded context first (what will actually be used), then the model maximum; type "vlm" accepts images.
+      get(`${root}/api/v0/models`).then((data) => {
+        for (const entry of Array.isArray(data?.data) ? data.data : []) {
+          remember(entry?.id, entry?.loaded_context_length, entry?.max_context_length);
+          rememberVision(entry?.id, this.visionFrom(entry));
+        }
+      }),
+      // LiteLLM proxy.
+      get(`${root}/model/info`).then((data) => {
+        for (const entry of Array.isArray(data?.data) ? data.data : []) remember(entry?.model_name, entry?.model_info?.max_input_tokens, entry?.model_info?.max_tokens);
+      }),
+      // llama.cpp server: one loaded model, context in /props.
+      get(`${root}/props`).then((data) => {
+        const context = this.firstPositiveNumber(data?.default_generation_settings?.n_ctx, data?.n_ctx);
+        if (context && models.length === 1) remember(models[0].id, context);
+        // modalities.vision is true only when the server was started with an image projector (--mmproj).
+        if (models.length === 1) rememberVision(models[0].id, this.visionFrom(data));
+      }),
+      // Text Generation Inference: one model.
+      get(`${root}/info`).then((data) => {
+        const context = this.firstPositiveNumber(data?.max_input_tokens, data?.max_input_length, data?.max_total_tokens);
+        if (context && models.length === 1) remember(models[0].id, context);
+      })
+    ]);
+
+    // Ollama: per-model details; num_ctx (the configured window) wins over the model's trained maximum.
+    const ollamaCandidates = missing().slice(0, 40);
+    if (ollamaCandidates.length > 0) {
+      const isOllama = await get(`${root}/api/version`).then((data) => typeof data?.version === 'string', () => false);
+      if (isOllama) {
+        await Promise.allSettled(ollamaCandidates.map((model) => httpClient.post(`${root}/api/show`, { model: model.id }, { headers, timeout }).then((response) => {
+          const data = response.data || {};
+          const configured = String(data.parameters || '').match(/^\s*num_ctx\s+(\d+)/m)?.[1];
+          const trained = Object.entries(data.model_info || {}).find(([key]) => key.endsWith('.context_length'))?.[1];
+          remember(model.id, configured, trained);
+          rememberVision(model.id, Array.isArray(data.capabilities) ? data.capabilities.includes('vision') : undefined);
+        })));
+      }
+    }
+
+    for (const model of models) {
+      if (!model.contextLength && found.has(model.id)) model.contextLength = found.get(model.id);
+      if (model.vision === undefined && vision.has(model.id)) model.vision = vision.get(model.id);
+    }
+  }
+
+  private firstPositiveNumber(...values: unknown[]): number | undefined {
+    for (const value of values) {
+      const numberValue = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
+      if (Number.isFinite(numberValue) && numberValue > 0) return numberValue;
+    }
+    return undefined;
+  }
+
+  private normalizeProviderModel(model: any): ProviderModel | undefined {
+    if (typeof model === 'string') return { id: model };
+    const metadata = model?.meta || model?.metadata || model?.details || {};
+    const id = model?.id || model?.model || model?.name;
+    if (typeof id !== 'string' || !id.trim()) return undefined;
+    const contextLength = this.firstPositiveNumber(
+      model?.context_length,
+      model?.contextLength,
+      model?.context_window,
+      model?.max_context_length,
+      model?.max_model_len,
+      model?.loaded_context_length,
+      model?.input_token_limit,
+      metadata.n_ctx,
+      metadata.context_length,
+      metadata.contextLength,
+      metadata.n_ctx_train
+    );
+    return { id: id.trim(), contextLength, vision: this.visionFrom(model) };
+  }
+
+  private extractToolCalls(toolCalls: any[] | undefined): Array<{ id: string; name: string; parameters: Record<string, any> }> {
+    if (!toolCalls) {
+      return [];
+    }
+    return toolCalls.map((tc) => ({
+      id: tc.id || `call_${Math.random().toString(36).slice(2)}`,
+      name: this.normalizeToolName(tc.function?.name),
+      parameters: this.parseArguments(tc.function?.arguments || '{}')
+    })).filter((toolCall) => toolCall.name);
+  }
+
+  private extractTextToolCalls(content: string): { content: string; tool_calls: Array<{ id: string; name: string; parameters: Record<string, any> }> } {
+    const toolCalls: Array<{ id: string; name: string; parameters: Record<string, any> }> = [];
+    const parseJsonToolCall = (body: string, id?: string): void => {
+      try {
+        const parsed = JSON.parse(body);
+        const rawName = parsed.name || parsed.function?.name;
+        const rawArguments = parsed.arguments || parsed.function?.arguments || {};
+        const parameters = typeof rawArguments === 'string' ? this.parseArguments(rawArguments) : rawArguments;
+        if (rawName) {
+          toolCalls.push({
+            id: id || parsed.id || `call_${Math.random().toString(36).slice(2)}`,
+            name: this.normalizeToolName(rawName),
+            parameters: parameters && typeof parameters === 'object' ? parameters : {}
+          });
+        }
+      } catch {
+        // Leave malformed model output visible instead of silently deleting it.
+      }
+    };
+    const dsmlFunctionCallBlock = /<｜DSML｜tool_call>\s*<function_call>\s*([\s\S]*?)\s*<\/function_call>\s*<\/｜DSML｜tool_call>/gi;
+    let cleanContent = content.replace(dsmlFunctionCallBlock, (_match, body: string) => {
+      parseJsonToolCall(body);
+      return '';
+    }).trim();
+    const toolBlock = /(?:<tool_call>\s*)?<function=([^>]+)>([\s\S]*?)<\/function>(?:\s*<\/tool_call>)?/gi;
+    cleanContent = cleanContent.replace(toolBlock, (_match, rawName: string, body: string) => {
+      const parameters: Record<string, any> = {};
+      const parameterPattern = /<parameter=([^>]+)>\s*([\s\S]*?)\s*<\/parameter>/gi;
+      let parameterMatch: RegExpExecArray | null;
+      while ((parameterMatch = parameterPattern.exec(body))) {
+        parameters[parameterMatch[1].trim()] = this.parseValue(parameterMatch[2]);
+      }
+      toolCalls.push({
+        id: `call_${Math.random().toString(36).slice(2)}`,
+        name: this.normalizeToolName(rawName.trim()),
+        parameters
+      });
+      return '';
+    }).trim();
+    const jsonToolBlock = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+    cleanContent = cleanContent.replace(jsonToolBlock, (_match, body: string) => {
+      const beforeCount = toolCalls.length;
+      parseJsonToolCall(body);
+      if (toolCalls.length === beforeCount) return _match;
+      return '';
+    }).trim();
+    return { content: cleanContent, tool_calls: toolCalls.filter((toolCall) => toolCall.name) };
+  }
+
+  private normalizeToolName(name: string): string {
+    const aliases: Record<string, string> = {
+      list_files: 'list_directory',
+      list_directory: 'list_directory'
+    };
+    return aliases[name] || name;
+  }
+
+  private parseArguments(value: string): Record<string, any> {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private parseValue(value: string): any {
+    const trimmed = value.trim();
+    try { return JSON.parse(trimmed); } catch { return trimmed; }
+  }
+}
