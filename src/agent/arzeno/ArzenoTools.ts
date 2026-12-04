@@ -34,7 +34,7 @@ export const ARZENO_TOOL_SCHEMAS: ToolDefinition[] = [
       'Writes a file, creating parent folders as needed and overwriting any existing file.',
       '- If the file already exists you must read_file it first, or the write fails.',
       '- Prefer edit_file for changes to existing files; use write_file for new files or complete rewrites.',
-      '- With append: true the content is added to the end of the file instead (the file is created if missing): use it to write a large file in several calls, one part per call. Content written to a file you wrote earlier that does not start like the file is taken as its next part and added to the end too.',
+      '- With append: true the content is added to the end of the file instead (the file is created if missing): use it to write a large file in several calls, one part per call. Content written to a file you are writing in parts that does not start like the file is taken as its next part and added to the end too; content that starts like a whole file (its imports, <!DOCTYPE html>…) replaces it.',
       '- Never create documentation or README files unless the user asked for them.'
     ].join('\n'),
     parameters: {

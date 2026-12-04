@@ -1119,10 +1119,44 @@ describe('salvaging a write_file cut off at the output limit', () => {
     expect(parsePartialWrite('{"file_path":"a.js","append":true,"content":"const s = \\"x\\";\\n\\u00e9t\\u00e9\\nlet y')).toEqual({ filePath: 'a.js', append: true, content: 'const s = "x";\nété\n' });
     // Cut inside an escape: what came before it is kept up to the last full line.
     expect(parsePartialWrite('{"file_path":"a.js","content":"one\\ntwo\\')).toEqual({ filePath: 'a.js', append: false, content: 'one\n' });
-    // No complete line, no path, or no content yet: nothing to save.
+    // Content before file_path (arguments in alphabetical order): the lines are read, with no path yet.
+    expect(parsePartialWrite('{"content":"a\\nb\\n')).toEqual({ filePath: undefined, append: false, content: 'a\nb\n' });
+    // No complete line or no content yet: nothing to save.
     expect(parsePartialWrite('{"file_path":"a.js","content":"half a line')).toBeUndefined();
-    expect(parsePartialWrite('{"content":"a\\nb\\n')).toBeUndefined();
     expect(parsePartialWrite('{"file_path":"a.js"')).toBeUndefined();
+  });
+
+  it('keeps the lines of a write cut off before its file_path and writes them in front of the next part', async () => {
+    const cut1 = '{"content":"<!DOCTYPE html>\\n<html>\\n<script>\\nclass Game {\\n  constructor() {\\n    this.go';
+    const cut2 = '{"content":"    this.gold = 200;\\n  }\\n  update() {\\n    this.ti';
+    const { provider, calls } = scriptedProvider([
+      { stop_reason: 'length', tool_calls: [{ id: 'w1', name: 'write_file', parameters: {}, invalidArguments: true, rawArguments: cut1 }] },
+      // Cut again before the path: these lines continue the kept ones.
+      { stop_reason: 'length', tool_calls: [{ id: 'w2', name: 'write_file', parameters: {}, invalidArguments: true, rawArguments: cut2 }] },
+      { tool_calls: [{ id: 'w3', name: 'write_file', parameters: { content: '    this.tick++;\n  }\n}\n</script>\n</html>\n', file_path: 'game.html' } }] },
+      { content: 'Gata.' }
+    ]);
+    const thoughts: string[] = [];
+    const cb = callbacks({ onThinking: (text) => { thoughts.push(text); } });
+    await new ArzenoAgent(root, baseSettings({ autoApplyEdits: true, autoApproveTools: true }), [], [], { provider }).run('scrie jocul', cb);
+    expect(fs.readFileSync(path.join(root, 'game.html'), 'utf8')).toBe('<!DOCTYPE html>\n<html>\n<script>\nclass Game {\n  constructor() {\n    this.gold = 200;\n  }\n  update() {\n    this.tick++;\n  }\n}\n</script>\n</html>\n');
+    expect(thoughts.some((text) => text.includes('keeping the 5 complete lines'))).toBe(true);
+    expect(thoughts.some((text) => text.includes('keeping the 8 complete lines'))).toBe(true);
+    expect(lastMessageText(calls[1].request)).toContain('Arzeno KEPT the 5 complete lines');
+    expect(lastMessageText(calls[2].request)).toContain('only the NEXT part');
+    expect(cb.messages[cb.messages.length - 1]).toBe('Gata.');
+  });
+
+  it('drops the kept lines when the next write is the whole file again', async () => {
+    const cut = '{"content":"<!DOCTYPE html>\\n<html>\\n<body>\\n<canv';
+    const whole = '<!DOCTYPE html>\n<html>\n<body>\n<canvas></canvas>\n</body>\n</html>\n';
+    const { provider } = scriptedProvider([
+      { stop_reason: 'length', tool_calls: [{ id: 'w1', name: 'write_file', parameters: {}, invalidArguments: true, rawArguments: cut }] },
+      { tool_calls: [{ id: 'w2', name: 'write_file', parameters: { content: whole, file_path: 'page.html' } }] },
+      { content: 'Gata.' }
+    ]);
+    await new ArzenoAgent(root, baseSettings({ autoApplyEdits: true, autoApproveTools: true }), [], [], { provider }).run('scrie pagina', callbacks());
+    expect(fs.readFileSync(path.join(root, 'page.html'), 'utf8')).toBe(whole);
   });
 
   it('saves the complete lines, asks the model to append the rest, and appends the next part', async () => {

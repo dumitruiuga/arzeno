@@ -102,8 +102,12 @@ export class ArzenoToolExecutor {
   private readonly readState = new Map<string, ReadRecord>();
   private readonly backgroundShells: BackgroundShellManager;
   private todos: TodoItem[] = [];
-  /** Files this agent wrote with write_file: a write to one of them that starts differently is its next part. */
-  private readonly writtenFiles = new Set<string>();
+  /**
+   * Files this agent wrote with write_file, with the request (turn) of the last write: a write to one of them
+   * that starts differently may be its next part (see isNextPart).
+   */
+  private readonly writtenFiles = new Map<string, number>();
+  private turn = 0;
 
   constructor(projectRoot: string, _settings: AppSettings | undefined, private readonly options: ArzenoToolExecutorOptions = {}) {
     this.root = path.resolve(projectRoot);
@@ -435,7 +439,7 @@ export class ArzenoToolExecutor {
     const firstNewFolder = fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
     fs.writeFileSync(absolutePath, newContent, 'utf8');
     if (!existed) claimForAgent(absolutePath, firstNewFolder);
-    this.writtenFiles.add(absolutePath);
+    this.writtenFiles.set(absolutePath, this.turn);
     this.rememberRead(absolutePath);
     const change: FileChange = { filePath: relative, oldContent, newContent, created: !existed };
     const lineCount = newContent.split(/\r?\n/).length;
@@ -444,7 +448,7 @@ export class ArzenoToolExecutor {
       success: true,
       output: continued
         ? `${relative} already had ${lineTotal(oldContent)} lines you wrote, starting with "${firstLine(oldContent).slice(0, 80)}", and this content starts differently ("${firstLine(content).slice(0, 80)}"), so it was added to the end as the next part (${added} lines): the file now has ${lineCount} lines and ends with:\n${lastLines(newContent, 6)}\n`
-          + `Write the next part the same way. To replace the whole file instead, write a complete version that starts like the file does, or delete the file first.`
+          + `Write the next part the same way. To replace the whole file instead, write a complete version that starts like a whole file (with its imports, <!DOCTYPE html> or the file's first line); there is no need to delete it first.`
         : append
           ? `Appended ${added} lines to ${relative}; it now has ${lineCount} lines and ends with:\n${lastLines(newContent, 6)}`
           : existed ? `The file ${relative} has been overwritten (${lineCount} lines).` : `File created successfully at: ${relative}`,
@@ -460,9 +464,20 @@ export class ArzenoToolExecutor {
    * rewrite that starts like the file (a whole new version) replaces it as usual.
    */
   private isNextPart(absolutePath: string, oldContent: string, content: string): boolean {
-    if (!this.writtenFiles.has(absolutePath)) return false;
+    const writtenIn = this.writtenFiles.get(absolutePath);
+    if (writtenIn === undefined) return false;
     const oldStart = firstLine(oldContent);
-    return !!oldStart && oldStart !== firstLine(content);
+    if (!oldStart || oldStart === firstLine(content)) return false;
+    // Content that opens like a whole file (its imports, <!DOCTYPE html>, a shebang…) is a new version of it.
+    if (startsLikeWholeFile(content, absolutePath)) return false;
+    // A file written for an earlier request is continued only while it is unfinished (a "continue" after the
+    // run stopped mid-file); a finished one is being rewritten.
+    return writtenIn === this.turn || looksUnfinished(oldContent, absolutePath);
+  }
+
+  /** Called when the agent starts on a new request: files written before it count as written earlier. */
+  beginTurn(): void {
+    this.turn++;
   }
 
   /**
@@ -1031,6 +1046,40 @@ function endsWithPart(existing: string, part: string): boolean {
 /** The first line that is not blank, trimmed. */
 function firstLine(content: string): string {
   return content.split(/\r?\n/).find((line) => line.trim())?.trim() || '';
+}
+
+/** First lines that open a whole file, never the middle of one (they must start at column 0). */
+const WHOLE_FILE_STARTS: RegExp[] = [
+  /^<!doctype\b/i, /^<html\b/i, /^<\?xml\b/i, /^<svg\b/i,
+  /^#!/, /^#include\b/, /^#pragma once\b/, /^@echo off\b/i,
+  /^import\s+[\w*{'"]/, /^from\s+[\w.]+\s+import\b/,
+  /^package\s+[\w.]+;?$/, /^using\s+[\w.]+;$/,
+  /^['"]use strict['"];?$/, /^\/\/\/\s*<reference\b/,
+  /^(?:const|let|var)\s+[\w{},\s]+=\s*require\(/
+];
+
+/**
+ * Whether content opens like a whole file rather than like a later part of one: an import, a doctype, a
+ * shebang, `{`/`[` at the top of a JSON file, a `# Title` at the top of a Markdown file…
+ */
+export function startsLikeWholeFile(content: string, filePath = ''): boolean {
+  const first = content.split(/\r?\n/).find((line) => line.trim())?.trimEnd() || '';
+  if (!first) return false;
+  if (WHOLE_FILE_STARTS.some((pattern) => pattern.test(first))) return true;
+  if (/\.jsonc?$/i.test(filePath)) return /^[{[]/.test(first);
+  if (/\.(md|markdown)$/i.test(filePath)) return /^# /.test(first) || first === '---';
+  if (/\.ya?ml$/i.test(filePath)) return first === '---';
+  return false;
+}
+
+/**
+ * Whether a file looks cut off: an HTML page without </html>, or more brackets opened than closed. Rough (it
+ * also counts brackets in strings and comments), but enough to tell a stopped part from a finished file.
+ */
+export function looksUnfinished(content: string, filePath = ''): boolean {
+  if (/\.html?$/i.test(filePath)) return !/<\/html>/i.test(content);
+  const count = (char: string) => content.split(char).length - 1;
+  return count('{') > count('}') || count('(') > count(')') || count('[') > count(']');
 }
 
 /** The last lines of a file, numbered like cat -n. */

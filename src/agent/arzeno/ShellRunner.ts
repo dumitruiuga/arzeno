@@ -129,16 +129,40 @@ export function capOutput(output: string, limit = SHELL_OUTPUT_CHAR_LIMIT): stri
   return `${output.slice(0, half)}\n\n... [${output.length - limit} characters truncated] ...\n\n${output.slice(-half)}`;
 }
 
-function killTree(child: ChildProcess): void {
-  if (!child.pid) return;
-  try {
-    if (process.platform === 'win32') {
+/**
+ * Stops a shell and every process it started. Outside Windows the shell leads its own process group, and a
+ * command it started in the background (`server &`) stays in that group after the shell itself exits, so the
+ * group is signalled even when the shell is gone. Windows cannot reach those processes once the shell exited.
+ * True when a signal reached at least one process.
+ */
+function killTree(child: ChildProcess, running = true): boolean {
+  if (!child.pid) return false;
+  if (process.platform === 'win32') {
+    if (!running) return false;
+    try {
       spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
-    } else {
-      process.kill(-child.pid, 'SIGTERM');
+      return true;
+    } catch {
+      try { return child.kill('SIGKILL'); } catch { return false; }
     }
+  }
+  try {
+    process.kill(-child.pid, 'SIGTERM');
+    return true;
   } catch {
-    try { child.kill('SIGKILL'); } catch { /* already exited */ }
+    if (!running) return false; // no process of the group is left
+    try { return child.kill('SIGKILL'); } catch { return false; }
+  }
+}
+
+/** Whether processes a shell started are still running after the shell itself exited (not knowable on Windows). */
+function groupAlive(child: ChildProcess): boolean {
+  if (!child.pid || process.platform === 'win32') return false;
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -199,6 +223,8 @@ interface BackgroundShell {
   readOffset: number;
   exitCode: number | null;
   running: boolean;
+  /** Stopped with kill_shell or the Stop button: its process group was already signalled. */
+  stopped?: boolean;
   startedAt: number;
 }
 
@@ -210,6 +236,8 @@ export class BackgroundShellManager {
   start(command: string, cwd: string, owner?: string): BackgroundShell {
     const id = `shell_${++this.counter}`;
     const child = spawnShell(command, cwd);
+    // A shell that exited long ago may share this PID (reused): its process group is now this shell's.
+    for (const old of this.shells.values()) if (!old.running && old.child.pid === child.pid) old.stopped = true;
     const shell: BackgroundShell = { id, owner, command, child, output: '', readOffset: 0, exitCode: null, running: true, startedAt: Date.now() };
     const append = (chunk: Buffer | string) => {
       shell.output += chunk.toString();
@@ -236,32 +264,52 @@ export class BackgroundShellManager {
       const matcher = new RegExp(filter, 'i');
       fresh = fresh.split(/\r?\n/).filter((line) => matcher.test(line)).join('\n');
     }
-    const status = shell.running ? 'running' : `exited with code ${shell.exitCode}`;
+    let status = shell.running ? 'running' : `exited with code ${shell.exitCode}`;
+    if (!shell.running && !shell.stopped && groupAlive(shell.child)) {
+      status += '; processes it started in the background are still running (kill_shell stops them)';
+    }
     return `<status>${status}</status>\n<output>\n${capOutput(fresh) || '(no new output)'}\n</output>`;
   }
 
   kill(id: string): string {
     const shell = this.shells.get(id);
     if (!shell) throw new Error(`No background shell with id ${id}.`);
-    if (shell.running) killTree(shell.child);
+    const wasRunning = shell.running;
+    const reached = shell.stopped ? false : killTree(shell.child, wasRunning);
     shell.running = false;
-    return `Killed ${id} (${shell.command}).`;
+    shell.stopped = true;
+    if (wasRunning) return `Killed ${id} (${shell.command}).`;
+    if (reached) {
+      return `${id} (${shell.command}) had already exited with code ${shell.exitCode}, but processes it started in the background were still running; they were stopped.`;
+    }
+    return process.platform === 'win32'
+      ? `${id} (${shell.command}) had already exited with code ${shell.exitCode}. A process it started in the background, if any, cannot be reached from here: check its port and stop it by its PID.`
+      : `${id} (${shell.command}) had already exited with code ${shell.exitCode}; nothing it started is still running.`;
   }
 
   killAll(): void {
-    for (const shell of this.shells.values()) if (shell.running) killTree(shell.child);
+    for (const shell of this.shells.values()) this.stop(shell);
   }
 
-  /** Stops the running commands one conversation started; the others (other conversations, projects) go on. */
+  /**
+   * Stops the commands one conversation started, with what they left running in the background; the others
+   * (other conversations, projects) go on. Returns how many were reached.
+   */
   killOwned(owner: string): number {
     let killed = 0;
     for (const shell of this.shells.values()) {
-      if (!shell.running || shell.owner !== owner) continue;
-      killTree(shell.child);
-      shell.running = false;
-      killed++;
+      if (shell.owner === owner && this.stop(shell)) killed++;
     }
     return killed;
+  }
+
+  /** Signals a shell's process group once (a shell that exited may have left background processes in it). */
+  private stop(shell: BackgroundShell): boolean {
+    if (shell.stopped) return false;
+    const reached = killTree(shell.child, shell.running);
+    shell.running = false;
+    shell.stopped = true;
+    return reached;
   }
 
   /** For the Background tasks panel: every command with its latest output (does not move the agent's read position). */

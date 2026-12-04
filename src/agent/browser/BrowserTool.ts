@@ -45,7 +45,7 @@ const STEP_PROPERTIES: Record<string, unknown> = {
   failed_only: { type: 'boolean', description: 'network: only failed or 4xx/5xx requests.' },
   filter: { type: 'string', description: 'network: only URLs containing this text.' },
   request_id: { type: 'string', description: 'response_body: id from the network action.' },
-  script: { type: 'string', description: 'evaluate: JavaScript expression evaluated in the page; its JSON value is returned.' },
+  script: { type: 'string', description: 'evaluate: JavaScript run in the page like in the DevTools console; the JSON value of its last expression is returned, so to see several values end with an object, e.g. ({ wave: game.wave, lives: game.lives }).' },
   ms: { type: 'integer', description: 'wait: milliseconds (or the timeout when waiting for text/selector).' },
   screenshot: { type: 'boolean', description: 'Any action: attach a screenshot of the page after it (models that accept images).' }
 };

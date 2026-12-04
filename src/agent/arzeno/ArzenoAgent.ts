@@ -9,7 +9,7 @@ import { prepareImagesForModel, toolImagesMessage } from './ImageContext';
 import { browserActionHost, browserActionKind, describeBrowserCall } from '../browser/BrowserTool';
 import { estimateTokens } from '../../utils/TokenCounter';
 import { ModelTranscriptLogger, log } from '../../utils/Logger';
-import { ArzenoToolExecutor, TodoItem } from './ArzenoToolExecutor';
+import { appendText, ArzenoToolExecutor, startsLikeWholeFile, TodoItem } from './ArzenoToolExecutor';
 import { ARZENO_CONCURRENCY_SAFE_TOOLS, ARZENO_READ_ONLY_TOOLS, ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, EXPLORE_TOOL_NAMES, READ_ONLY_TASK_SCHEMA } from './ArzenoTools';
 import { buildSystemPrompt, loadProjectInstructions } from './ArzenoSystemPrompt';
 import { BackgroundShellManager, describeShell, hasShellMetacharacters } from './ShellRunner';
@@ -121,6 +121,11 @@ export class ArzenoAgent {
   private consecutiveFailures = 0;
   /** Files saved from a write_file cut off at the output limit: incomplete until the model appends the rest. */
   private readonly salvagedFiles = new Set<string>();
+  /**
+   * The complete lines of a write_file cut off before its file_path (models that write the arguments in
+   * alphabetical order give content first): kept until the next write_file, which says where they go.
+   */
+  private pendingPart?: PendingPart;
   private completedTurns = 0;
   private lastKnownConversationLength = -1;
   private lastMetrics?: GenerationMetrics;
@@ -233,6 +238,7 @@ export class ArzenoAgent {
     this.pendingModeSwitch = undefined;
     this.endTurnRequested = false;
     this.canApprovePlans = !!callbacks.onPlanApproval && !this.subagentType;
+    this.executor.beginTurn();
     let finishedNormally = false;
 
     try {
@@ -313,8 +319,13 @@ export class ArzenoAgent {
           // the model append the rest, instead of throwing it all away and asking for the whole file again.
           salvage = this.salvageCutWrite(cut, maxTokens);
           if (salvage) toolCalls.push(salvage.call);
+          const kept = salvage ? undefined : this.keepPathlessPart(cut, maxTokens);
           const answered = !!(response.content || '').trim() || toolCalls.length > 0;
-          if (salvage) {
+          if (kept) {
+            lengthRecoveries = 0;
+            lengthNote = describeKeptPart(kept);
+            callbacks.onThinking?.(`The reply hit the output limit (${maxTokens} tokens) while writing a file, before the model gave its path; keeping the ${kept.lines} complete lines written so far and asking the model to continue that file.`);
+          } else if (salvage) {
             // Real progress, so it does not count towards giving up.
             lengthRecoveries = 0;
             callbacks.onThinking?.(`The reply hit the output limit (${maxTokens} tokens) while writing ${salvage.filePath}; saving the ${salvage.lines} complete lines written so far and asking the model to continue the file from there.`);
@@ -402,6 +413,7 @@ export class ArzenoAgent {
         }
 
         callbacks.onStatus?.('tool');
+        if (this.pendingPart) toolCalls = toolCalls.map((call) => this.mergePendingPart(call, callbacks));
         const runs = await this.executeToolCalls(toolCalls, callbacks, mode);
         if (this.stopRequested) break;
         if (this.endTurnRequested) {
@@ -686,7 +698,12 @@ ${text}`;
     for (const call of cut) {
       if (call.name !== 'write_file' || !call.rawArguments) continue;
       const partial = parsePartialWrite(call.rawArguments);
-      if (!partial) continue;
+      if (!partial?.filePath) continue;
+      // Lines kept from an earlier pathless cut belong in front of these, in the same file.
+      if (this.pendingPart && !partial.append && continuesPart(partial.content, this.pendingPart.content, partial.filePath)) {
+        partial.content = appendText(this.pendingPart.content, partial.content);
+        this.pendingPart = undefined;
+      }
       if (!partial.append && this.salvagedFiles.has(partial.filePath)) continue;
       return {
         call: { id: call.id, name: 'write_file', parameters: { file_path: partial.filePath, ...(partial.append ? { append: true } : {}), content: partial.content } },
@@ -698,6 +715,42 @@ ${text}`;
       };
     }
     return undefined;
+  }
+
+  /**
+   * Keeps the complete lines of a write_file cut off before its file_path, adding them to lines kept from an
+   * earlier cut when this one continues them. Undefined when there is no such call or no complete line.
+   */
+  private keepPathlessPart(cut: ToolCall[], maxTokens: number): PendingPart | undefined {
+    for (const call of cut) {
+      if (call.name !== 'write_file' || !call.rawArguments) continue;
+      const partial = parsePartialWrite(call.rawArguments);
+      if (!partial || partial.filePath) continue;
+      const earlier = this.pendingPart;
+      const content = earlier && continuesPart(partial.content, earlier.content)
+        ? appendText(earlier.content, partial.content)
+        : partial.content;
+      this.pendingPart = { content, append: partial.append || !!earlier?.append, lines: lineCount(content), maxTokens };
+      return this.pendingPart;
+    }
+    return undefined;
+  }
+
+  /**
+   * Puts the kept lines in front of the next write_file's content. A write that starts like the kept lines, or
+   * like a whole file, is the whole file written again, so they are dropped; any other call is left as it is.
+   */
+  private mergePendingPart(call: ToolCall, callbacks: AgentCallbacks): ToolCall {
+    const kept = this.pendingPart;
+    if (!kept || call.name !== 'write_file' || typeof call.parameters?.content !== 'string') return call;
+    this.pendingPart = undefined;
+    const filePath = typeof call.parameters.file_path === 'string' ? call.parameters.file_path : '';
+    if (!continuesPart(call.parameters.content, kept.content, filePath)) return call;
+    callbacks.onThinking?.(`Writing the ${kept.lines} lines kept from the cut-off reply to ${call.parameters.file_path}, followed by the new part.`);
+    return {
+      ...call,
+      parameters: { ...call.parameters, ...(kept.append ? { append: true } : {}), content: appendText(kept.content, call.parameters.content) }
+    };
   }
 
   private normalizeToolCalls(response: ChatCompletionResponse, allowedNames: string[]): ToolCall[] {
@@ -1477,6 +1530,27 @@ export function detectRunawayReasoning(reasoning: string, limitTokens: number): 
   return undefined;
 }
 
+/** The complete lines of a write_file cut off before its file_path, waiting for the next write_file. */
+export interface PendingPart {
+  content: string;
+  append: boolean;
+  lines: number;
+  maxTokens: number;
+}
+
+const lineCount = (content: string): number => content.replace(/\r?\n$/, '').split(/\r?\n/).length;
+const firstLineOf = (content: string): string => content.split(/\r?\n/).find((line) => line.trim())?.trim() || '';
+/** Whether content is the next part after the kept lines: it starts neither like them nor like a whole file. */
+const continuesPart = (content: string, kept: string, filePath = ''): boolean =>
+  firstLineOf(content) !== firstLineOf(kept) && !startsLikeWholeFile(content, filePath);
+
+/** The note sent to the model after the lines of a write_file cut off before its file_path were kept. */
+export function describeKeptPart(part: PendingPart): string {
+  const ending = part.content.replace(/\r?\n$/, '').split(/\r?\n/).slice(-6).join('\n');
+  return `Your write_file call was cut off at the output limit (${part.maxTokens} tokens) before you gave its file_path, so nothing was written yet. Arzeno KEPT the ${part.lines} complete lines you wrote; they end with:\n\`\`\`\n${ending}\n\`\`\`\n`
+    + `Continue now: call write_file with the file_path of that file and, as content, only the NEXT part, starting right after those lines. The kept lines are written first, then your part. Do not repeat them. Keep each part well under the limit (at most ~${resolveFilePartLines(part.maxTokens)} lines per call), and write the remaining parts the same way until the file is complete.`;
+}
+
 export interface SalvagedWrite {
   /** The write_file call that saves the complete lines, run in place of the cut-off one. */
   call: ToolCall;
@@ -1491,14 +1565,18 @@ export interface SalvagedWrite {
 
 /**
  * Reads the arguments of a write_file call cut off part way (invalid JSON): its file_path, whether it appends,
- * and the content written so far up to the last complete line. Undefined when there is no path or no full line.
+ * and the content written so far up to the last complete line (no path when the cut came before it). Undefined
+ * when there is no content or no full line.
  */
-export function parsePartialWrite(raw: string): { filePath: string; append: boolean; content: string } | undefined {
+export function parsePartialWrite(raw: string): { filePath?: string; append: boolean; content: string } | undefined {
   const pathMatch = /"(?:file_path|path)"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw);
   const contentMatch = /"content"\s*:\s*"/.exec(raw);
-  if (!pathMatch || !contentMatch) return undefined;
-  let filePath: string;
-  try { filePath = JSON.parse(`"${pathMatch[1]}"`); } catch { return undefined; }
+  if (!contentMatch) return undefined;
+  // Some models write content before file_path (arguments in alphabetical order): a cut there has no path yet.
+  let filePath: string | undefined;
+  if (pathMatch) {
+    try { filePath = JSON.parse(`"${pathMatch[1]}"`); } catch { return undefined; }
+  }
   const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f' };
   let content = '';
   let closed = false;

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { ArzenoToolExecutor, htmlToText } from '../src/agent/arzeno/ArzenoToolExecutor';
+import { ArzenoToolExecutor, htmlToText, looksUnfinished, startsLikeWholeFile } from '../src/agent/arzeno/ArzenoToolExecutor';
 import { globToRegExp } from '../src/agent/arzeno/GlobMatcher';
 import { assessCommand } from '../src/agent/arzeno/ShellRunner';
 
@@ -146,11 +146,60 @@ describe('edit_file / write_file', () => {
     expect((await run('write_file', { file_path: 'README.md', content: 'something else entirely\n' })).success).toBe(true);
   });
 
+  it('replaces a file it wrote with a new version that starts like a whole file', async () => {
+    await run('write_file', { file_path: 'src/store.ts', content: 'import { readFile } from "fs";\nexport const a = 1;\n' });
+    const rewrite = 'import { DatabaseSync } from "node:sqlite";\nexport const b = 2;\n';
+    expect(executor.previewChange({ id: 'p', name: 'write_file', parameters: { file_path: 'src/store.ts', content: rewrite } })?.newContent).toBe(rewrite);
+    const result = await run('write_file', { file_path: 'src/store.ts', content: rewrite });
+    expect(result.output).toContain('has been overwritten');
+    expect(fs.readFileSync(path.join(root, 'src/store.ts'), 'utf8')).toBe(rewrite);
+  });
+
+  it('continues a file written for an earlier request only while it is unfinished', async () => {
+    const css = ':root { --a: 1; }\nbody { margin: 0; }\n';
+    await run('write_file', { file_path: 'styles.css', content: css });
+    const js = 'function main() {\n  const x = 1;\n';
+    await run('write_file', { file_path: 'app.js', content: js });
+    executor.beginTurn();
+    // A finished file is being rewritten…
+    await run('write_file', { file_path: 'styles.css', content: '* { box-sizing: border-box; }\n' });
+    expect(fs.readFileSync(path.join(root, 'styles.css'), 'utf8')).toBe('* { box-sizing: border-box; }\n');
+    // …an unfinished one (the run stopped mid-file, then "continue") gets its next part.
+    const next = await run('write_file', { file_path: 'app.js', content: '  return x;\n}\n' });
+    expect(next.output).toContain('added to the end as the next part');
+    expect(fs.readFileSync(path.join(root, 'app.js'), 'utf8')).toBe(`${js}  return x;\n}\n`);
+  });
+
   it('deletes files with an undoable change', async () => {
     const result = await run('delete_file', { file_path: 'README.md' });
     expect(result.success).toBe(true);
     expect(result.change).toMatchObject({ filePath: 'README.md', newContent: '', created: false });
     expect(fs.existsSync(path.join(root, 'README.md'))).toBe(false);
+  });
+});
+
+describe('whole files and next parts', () => {
+  it('tells the start of a whole file from a later part', () => {
+    expect(startsLikeWholeFile('import { x } from "y";\n')).toBe(true);
+    expect(startsLikeWholeFile('\n<!DOCTYPE html>\n<html>')).toBe(true);
+    expect(startsLikeWholeFile('#!/usr/bin/env node\n')).toBe(true);
+    expect(startsLikeWholeFile('from os import path\n')).toBe(true);
+    expect(startsLikeWholeFile("const fs = require('fs');\n")).toBe(true);
+    expect(startsLikeWholeFile('{\n  "name": "x"\n}', 'package.json')).toBe(true);
+    expect(startsLikeWholeFile('# Proiect\n', 'README.md')).toBe(true);
+    // Later parts: indented code, functions, sections.
+    expect(startsLikeWholeFile('    import os\n')).toBe(false);
+    expect(startsLikeWholeFile('export function next() {}\n')).toBe(false);
+    expect(startsLikeWholeFile('// ===== RNG =====\n')).toBe(false);
+    expect(startsLikeWholeFile('## Usage\n', 'README.md')).toBe(false);
+    expect(startsLikeWholeFile('{\n', 'app.js')).toBe(false);
+  });
+
+  it('sees a file that was cut off', () => {
+    expect(looksUnfinished('<!DOCTYPE html>\n<html><body>', 'index.html')).toBe(true);
+    expect(looksUnfinished('<!DOCTYPE html>\n<html></html>\n', 'index.html')).toBe(false);
+    expect(looksUnfinished('function a() {\n  if (x) {\n  }\n')).toBe(true);
+    expect(looksUnfinished('function a() {\n  return [1, 2];\n}\n')).toBe(false);
   });
 });
 
@@ -339,6 +388,45 @@ describe('background commands and the Stop button', () => {
       expect(manager.killOwned('conversation-a')).toBe(0);
     } finally {
       manager.killAll();
+    }
+  });
+
+  // A server started with `&` outlives the shell that started it; kill_shell must still reach it.
+  const waitFor = async (condition: () => boolean) => {
+    for (let i = 0; i < 100 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    return condition();
+  };
+  const groupAlive = (pid: number) => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+
+  it.skipIf(process.platform === 'win32')('stops what a shell left running in the background after it exited', async () => {
+    const { BackgroundShellManager } = await import('../src/agent/arzeno/ShellRunner');
+    const manager = new BackgroundShellManager();
+    const shell = manager.start('node -e "setTimeout(() => {}, 30000)" >/dev/null 2>&1 &', os.tmpdir(), 'conversation-a');
+    const pid = shell.child.pid!;
+    try {
+      expect(await waitFor(() => !shell.running)).toBe(true);
+      expect(groupAlive(pid)).toBe(true);
+      expect(manager.read(shell.id)).toContain('still running');
+      expect(manager.kill(shell.id)).toContain('they were stopped');
+      expect(await waitFor(() => !groupAlive(pid))).toBe(true);
+      expect(manager.kill(shell.id)).toContain('nothing it started is still running');
+    } finally {
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* already stopped */ }
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('lets the Stop button reach background processes of a shell that exited', async () => {
+    const { BackgroundShellManager } = await import('../src/agent/arzeno/ShellRunner');
+    const manager = new BackgroundShellManager();
+    const shell = manager.start('node -e "setTimeout(() => {}, 30000)" >/dev/null 2>&1 &', os.tmpdir(), 'conversation-a');
+    const pid = shell.child.pid!;
+    try {
+      expect(await waitFor(() => !shell.running)).toBe(true);
+      expect(manager.killOwned('conversation-a')).toBe(1);
+      expect(await waitFor(() => !groupAlive(pid))).toBe(true);
+      expect(manager.killOwned('conversation-a')).toBe(0);
+    } finally {
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* already stopped */ }
     }
   });
 });

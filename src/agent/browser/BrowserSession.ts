@@ -335,9 +335,9 @@ export class BrowserSession {
     return result;
   }
 
-  private async evaluate<T = any>(expression: string, awaitPromise = false): Promise<T> {
+  private async evaluate<T = any>(expression: string, awaitPromise = false, replMode = false): Promise<T> {
     const { connection, sessionId } = await this.active();
-    const response = await connection.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise, userGesture: true }, sessionId);
+    const response = await connection.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise, userGesture: true, ...(replMode ? { replMode: true } : {}) }, sessionId);
     if (response.exceptionDetails) {
       throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text || 'The script threw an error.');
     }
@@ -559,7 +559,9 @@ export class BrowserSession {
   }
 
   async runScript(expression: string): Promise<string> {
-    const value = await this.evaluate(expression, true);
+    // As in the DevTools console (REPL mode): a const or let declared by an earlier script can be declared again,
+    // instead of failing with "Identifier 'x' has already been declared", and top-level await works.
+    const value = await this.evaluate(expression, true, true);
     const text = value === undefined ? 'undefined' : typeof value === 'string' ? value : JSON.stringify(value, null, 2);
     return text.length > 20000 ? `${text.slice(0, 20000)}\n[Result truncated]` : text;
   }
