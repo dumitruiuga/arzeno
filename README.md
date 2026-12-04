@@ -1,8 +1,44 @@
-<p align="center"><img src="media/icon.png" width="112" alt="Arzeno"></p>
+<p align="center"><img src="docs/screenshots/hero.png" alt="Arzeno: an autonomous coding agent that reads, edits, runs and verifies your code"></p>
+
+<p align="center">
+  <a href="https://marketplace.visualstudio.com/items?itemName=arzeno.arzeno"><img alt="VS Code Marketplace" src="https://img.shields.io/visual-studio-marketplace/v/arzeno.arzeno?label=VS%20Code%20Marketplace&color=7c5cff"></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=arzeno.arzeno"><img alt="Installs" src="https://img.shields.io/visual-studio-marketplace/i/arzeno.arzeno?color=7c5cff"></a>
+  <a href="https://github.com/dumitruiuga/arzeno/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/dumitruiuga/arzeno?include_prereleases&color=7c5cff"></a>
+  <a href="https://github.com/dumitruiuga/arzeno/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/dumitruiuga/arzeno/total?color=7c5cff"></a>
+  <a href="#self-hosted-server-docker"><img alt="Docker" src="https://img.shields.io/badge/docker-ghcr.io-7c5cff?logo=docker&logoColor=white"></a>
+</p>
 
 # Arzeno
 
-**Arzeno** is an autonomous coding agent for **VS Code** and, as a desktop app, for **Windows, macOS and Linux**, built from one codebase. Arzeno reads and searches your code, edits files, runs your builds and tests, and asks before it changes anything. It works with any OpenAI-compatible provider, including local models (Ollama, LM Studio, llama.cpp, vLLM) that never leave your machine.
+**Arzeno** is an autonomous coding agent for **VS Code**, for **Windows, macOS and Linux** as a desktop app, and for **any browser** as a self-hosted server. Arzeno reads and searches your code, edits files, runs your builds and tests, drives a real browser to check the result, and asks before it changes anything. It works with any OpenAI-compatible provider, including local models (Ollama, LM Studio, llama.cpp, vLLM) that never leave your machine.
+
+## Get Arzeno
+
+| | | |
+|---|---|---|
+| **VS Code extension** | [**Install from the Marketplace**](https://marketplace.visualstudio.com/items?itemName=arzeno.arzeno) | `code --install-extension arzeno.arzeno` |
+| **Desktop app** | [**Download for Windows, macOS, Linux**](https://github.com/dumitruiuga/arzeno/releases/latest) | Installer, portable `.exe`, `.dmg`, `.AppImage`, `.deb` |
+| **Self-hosted** | [**Docker image**](#self-hosted-server-docker) | `docker pull ghcr.io/dumitruiuga/arzeno-server:latest` |
+
+All versions and release notes: [github.com/dumitruiuga/arzeno/releases](https://github.com/dumitruiuga/arzeno/releases).
+
+## See it work
+
+<p align="center"><img src="docs/screenshots/chat.png" alt="Arzeno builds a page: every change is shown as a diff you keep or undo"></p>
+<p align="center"><sub>The agent builds, opens the page in a real browser and checks it on a phone-sized screen. Every change is a diff you keep or undo.</sub></p>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/git.png" alt="Git panel with a commit message suggested by the model"><br><sub><b>Git, built in.</b> Review changes, let the model suggest the commit message, commit and push.</sub></td>
+    <td width="50%"><img src="docs/screenshots/browser.png" alt="The page the agent built, in the live browser view"><br><sub><b>A real browser.</b> The agent opens your app, clicks through it and reads console errors.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/files.png" alt="Code editor with the file tree"><br><sub><b>Files and editor.</b> Browse, edit and diff your project without leaving the chat.</sub></td>
+    <td width="50%"><img src="docs/screenshots/both.png" alt="Chat and editor side by side"><br><sub><b>Chat and code side by side.</b> Follow the agent while it works in your files.</sub></td>
+  </tr>
+</table>
+
+<sub>Screenshots: the self-hosted server in a browser, with a local llama.cpp model. The VS Code extension and the desktop app share the same interface.</sub>
 
 ## What Arzeno does
 
