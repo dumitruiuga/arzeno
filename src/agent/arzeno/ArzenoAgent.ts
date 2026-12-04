@@ -20,6 +20,13 @@ const READ_ONLY_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory', 'li
 /** Ask mode: reading and searching only. */
 const ASK_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory'];
 const MAX_IDENTICAL_CALLS = 3;
+/**
+ * A shell command may rightly run again after a change (npm test after an edit), so it counts as a repeat only
+ * when nothing changed since and it printed the same; the fourth such run is answered with the earlier output.
+ */
+const MAX_IDENTICAL_SHELL_CALLS = 4;
+/** Tools that change nothing: running them between two identical shell commands does not make the second one new. */
+const STATE_PRESERVING_TOOLS = new Set(['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'web_fetch', 'shell_output']);
 const FAILURE_REMINDER_THRESHOLD = 5;
 const MAX_CONSECUTIVE_FAILURES = 10;
 const MAX_REPEAT_STRIKES = 2;
@@ -117,7 +124,9 @@ export class ArzenoAgent {
   private modeLabel = 'agent';
   private stepsSinceTodoWrite = 0;
   /** Identical-call tracking: how often a call returned the same result, and which tool message holds it. */
-  private readonly callCounts = new Map<string, { count: number; lastResult: string; toolCallId: string }>();
+  private readonly callCounts = new Map<string, { count: number; lastResult: string; toolCallId: string; generation: number }>();
+  /** Goes up after every call that may change something (an edit, a new command…), so shell repeats can be told apart. */
+  private stateGeneration = 0;
   private consecutiveFailures = 0;
   /** Files saved from a write_file cut off at the output limit: incomplete until the model appends the rest. */
   private readonly salvagedFiles = new Set<string>();
@@ -898,7 +907,9 @@ ${text}`;
 
     const signature = `${call.name}:${JSON.stringify(call.parameters)}`;
     const previous = this.callCounts.get(signature);
-    if (previous && previous.count >= MAX_IDENTICAL_CALLS - 1 && !['shell_output', 'run_terminal'].includes(call.name)) {
+    const shell = call.name === 'run_terminal';
+    const repeatLimit = shell ? MAX_IDENTICAL_SHELL_CALLS : MAX_IDENTICAL_CALLS;
+    if (previous && previous.count >= repeatLimit - 1 && call.name !== 'shell_output' && (!shell || previous.generation === this.stateGeneration)) {
       if (!this.isResultVisible(previous.toolCallId)) {
         // The earlier result was cleared by compaction, so the model cannot "use the earlier result": let it run again.
         this.callCounts.delete(signature);
@@ -939,7 +950,15 @@ ${text}`;
     // A sub-agent report is different text every time, so for task an identical prompt counts as a repeat by itself
     // (otherwise a model that cannot get what it wants relaunches the same sub-agent until the step limit).
     const sameOutcome = !!record && (record.lastResult === resultText || call.name === 'task');
-    this.callCounts.set(signature, { count: sameOutcome ? record!.count + 1 : 1, lastResult: resultText, toolCallId: call.id });
+    // A shell command that printed the same as last time with nothing changed since changed nothing itself either.
+    const unchanged = STATE_PRESERVING_TOOLS.has(call.name) || (shell && sameOutcome && record!.generation === this.stateGeneration);
+    if (!unchanged) this.stateGeneration++;
+    this.callCounts.set(signature, {
+      count: sameOutcome && (!shell || unchanged) ? record!.count + 1 : 1,
+      lastResult: resultText,
+      toolCallId: call.id,
+      generation: this.stateGeneration
+    });
     this.consecutiveFailures = result.success ? 0 : this.consecutiveFailures + 1;
     this.stepsSinceTodoWrite = call.name === 'todo_write' ? 0 : this.stepsSinceTodoWrite + 1;
 

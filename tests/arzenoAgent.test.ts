@@ -172,6 +172,33 @@ describe('ArzenoAgent', () => {
     expect(String(lastTool?.content)).toMatch(/This exact glob call was already made/);
   });
 
+  it('stops a shell command repeated with nothing changed in between, but not one rerun after a change', async () => {
+    const shell = (id: string) => ({ id, name: 'run_terminal', parameters: { command: 'node -e "console.log(41+1)"', description: 'print' } });
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [shell('a')] },
+      { tool_calls: [shell('b')] },
+      { tool_calls: [shell('c')] },
+      { tool_calls: [shell('d')] },
+      { content: 'done' }
+    ]);
+    await new ArzenoAgent(root, baseSettings({ autoApproveTools: true }), [], [], { provider }).run('check', callbacks());
+    const results = calls[4].request.messages.filter((message) => message.role === 'tool').map((message) => String(message.content));
+    expect(results.slice(0, 3).every((text) => text.includes('42'))).toBe(true);
+    expect(results[3]).toMatch(/This exact run_terminal call was already made 3 times/);
+
+    const edited = scriptedProvider([
+      { tool_calls: [shell('a')] },
+      { tool_calls: [shell('b')] },
+      { tool_calls: [shell('c')] },
+      { tool_calls: [{ id: 'w', name: 'write_file', parameters: { file_path: 'note.txt', content: 'x\n' } }] },
+      { tool_calls: [shell('d')] },
+      { content: 'done' }
+    ]);
+    await new ArzenoAgent(root, baseSettings({ autoApproveTools: true, autoApplyEdits: true }), [], [], { provider: edited.provider }).run('check', callbacks());
+    const after = edited.calls[5].request.messages.filter((message) => message.role === 'tool').map((message) => String(message.content));
+    expect(after.some((text) => text.includes('This exact'))).toBe(false);
+  }, 30000);
+
   it('lets a call run again when its earlier result was removed from context (no guard deadlock)', async () => {
     fs.mkdirSync(path.join(root, 'many'));
     for (let index = 0; index < 200; index++) fs.writeFileSync(path.join(root, 'many', `generated_file_with_a_long_name_${index}.cs`), '');
