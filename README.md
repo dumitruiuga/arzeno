@@ -54,6 +54,8 @@ docker logs arzeno        # shows the one-time password for the first sign-in
 
 Open `http://<server>:8765` (by default the port is bound to `127.0.0.1`; see `docker-compose.yml`), enter the one-time password and choose your user name and password. For HTTPS, a reverse proxy, the projects volume, private Git repositories and the agent's browser, see [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md).
 
+> **Plain HTTP (for example `http://192.168.0.5:8765` on your home network):** the browser refuses the sign-in cookies unless you set `ARZENO_ALLOW_INSECURE_HTTP: "1"` and publish the port as `"8765:8765"`. Then recreate the container (`docker compose up -d`) and take the new one-time password from `docker logs arzeno`. Everything sent over plain HTTP, including the password, travels unencrypted, so use it only on a trusted network, and use HTTPS for anything reachable from the internet.
+
 A minimal `docker-compose.yml` for a server behind a reverse proxy (HTTPS on your own domain):
 
 ```yaml
@@ -68,8 +70,9 @@ services:
       PUID: "1000"                     # owner of the project files on the host (id -u)
       PGID: "1000"                     # their group (id -g)
       TZ: Europe/Bucharest
-      ARZENO_PUBLIC_URL: https://arzeno.example.com
-      ARZENO_TRUST_PROXY: "1"
+      #ARZENO_PUBLIC_URL: https://arzeno.example.com
+      #ARZENO_TRUST_PROXY: "1"
+      ARZENO_ALLOW_INSECURE_HTTP: "1"
     volumes:
       - ./projects:/projects           # one folder per project
       - arzeno-data:/data              # account, settings, conversations, encrypted API keys
