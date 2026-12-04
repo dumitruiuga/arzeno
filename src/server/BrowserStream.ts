@@ -10,6 +10,8 @@ export interface LiveBrowser {
   focusTab(targetId: string): Promise<void>;
   goTo(url: string, inNewTab?: boolean): Promise<void>;
   history(direction: 'back' | 'forward' | 'reload'): Promise<string>;
+  /** Keeps an idle browser open while someone watches (a headless browser is otherwise closed after a while). */
+  keepOpenWhile?(when: () => boolean): void;
 }
 
 export interface Watcher {
@@ -53,6 +55,7 @@ export class BrowserStream {
       return;
     }
     this.watchers.add(watcher);
+    this.browser().keepOpenWhile?.(() => this.watchers.size > 0);
     if (!this.unsubscribeView) this.unsubscribeView = this.browser().onViewChange(() => void this.follow());
     this.sendState();
     if (this.lastFrame && this.streaming) watcher.send(this.lastFrame);

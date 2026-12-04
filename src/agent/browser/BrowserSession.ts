@@ -42,10 +42,29 @@ const PROFILE_DIR = process.env.ARZENO_BROWSER_PROFILE || path.join(os.homedir()
 const MAX_CONSOLE = 300;
 const MAX_NETWORK = 400;
 
+/**
+ * Minutes without any use (no agent action, nobody watching the live view) after which the browser is closed:
+ * an open page that animates keeps a headless browser drawing in software (the server runs it with
+ * --disable-gpu), more than a whole CPU core for nobody. ARZENO_BROWSER_IDLE_MINUTES sets it (0: never); by default
+ * only a headless browser is closed, never a window the user can see.
+ */
+export function browserIdleMs(env: NodeJS.ProcessEnv = process.env): number {
+  const set = env.ARZENO_BROWSER_IDLE_MINUTES;
+  const minutes = set !== undefined && set.trim() !== '' ? Number(set) : env.ARZENO_BROWSER_HEADLESS ? 10 : 0;
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 0;
+}
+
 export class BrowserSession {
   private connection: CdpConnection | undefined;
   private process: ChildProcess | undefined;
   private connecting: Promise<CdpConnection> | undefined;
+  private idleTimer: NodeJS.Timeout | undefined;
+  /** While this says so (the live view is watched), an idle browser stays open. */
+  private keepOpen: () => boolean = () => false;
+  /** The page that was active when the browser was closed for being idle: reopened when it starts again. */
+  private reopenUrl: string | undefined;
+
+  constructor(private readonly idleMs = browserIdleMs()) {}
   private readonly tabs = new Map<string, Tab>();
   private activeTargetId: string | undefined;
   private pickWaiters = new Set<(value: string, sessionId?: string) => void>();
@@ -65,7 +84,33 @@ export class BrowserSession {
 
   // ===== Connection =====
 
+  /** Keeps an idle browser open while `when` says so (the live view keeps it while someone watches). */
+  keepOpenWhile(when: () => boolean): void {
+    this.keepOpen = when;
+  }
+
+  /** Every use goes through connect(): it restarts the countdown to closing an idle browser. */
+  touch(): void {
+    if (!this.idleMs) return;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => void this.closeIfIdle(), this.idleMs);
+    this.idleTimer.unref?.();
+  }
+
+  private async closeIfIdle(): Promise<void> {
+    this.idleTimer = undefined;
+    if (!this.isOpen()) return;
+    if (this.keepOpen()) {
+      this.touch();
+      return;
+    }
+    const active = this.activeTargetId ? this.tabs.get(this.activeTargetId) : undefined;
+    this.reopenUrl = active && /^(https?|file):/i.test(active.url) ? active.url : undefined;
+    await this.close();
+  }
+
   private async connect(): Promise<CdpConnection> {
+    this.touch();
     if (this.connection && !this.connection.closed) return this.connection;
     if (!this.connecting) {
       this.connecting = this.launchAndConnect().finally(() => { this.connecting = undefined; });
@@ -121,6 +166,13 @@ export class BrowserSession {
     for (const info of targetInfos || []) if (info.type === 'page') this.tabs.set(info.targetId, { targetId: info.targetId, url: info.url, title: info.title, console: [], network: new Map() });
     if (this.tabs.size === 0) await this.newTab('about:blank');
     else await this.activate([...this.tabs.keys()].pop()!);
+    // Closed for being idle: the page the agent was on comes back, so its next step finds it where it left it.
+    const reopen = this.reopenUrl;
+    this.reopenUrl = undefined;
+    if (reopen) {
+      const { sessionId } = await this.active();
+      await connection.send('Page.navigate', { url: reopen }, sessionId).catch(() => undefined);
+    }
     return connection;
   }
 

@@ -1,11 +1,11 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { browserActionHost, browserActionKind, describeBrowserCall, reservedPortOf, runBrowserAction } from '../src/agent/browser/BrowserTool';
 import { buildSystemPrompt } from '../src/agent/arzeno/ArzenoSystemPrompt';
 import { detectRuntimes, servePageAdvice } from '../src/agent/arzeno/Runtimes';
-import { jpegSize } from '../src/agent/browser/BrowserSession';
+import { BrowserSession, browserIdleMs, jpegSize } from '../src/agent/browser/BrowserSession';
 
 describe('browser tool approvals', () => {
   it('asks for a batch with the approval of its strongest step', () => {
@@ -28,6 +28,36 @@ describe('browser tool approvals', () => {
     // SOI, APP0 (length 16), SOF0 with height 600 and width 800.
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, ...new Array(14).fill(0), 0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x03, 0x20, 0x03]);
     expect(jpegSize(jpeg)).toEqual({ width: 800, height: 600 });
+  });
+});
+
+describe('an idle browser', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('is closed after 10 minutes only when headless, unless set otherwise', () => {
+    expect(browserIdleMs({ ARZENO_BROWSER_HEADLESS: '1' })).toBe(600_000);
+    expect(browserIdleMs({})).toBe(0);
+    expect(browserIdleMs({ ARZENO_BROWSER_HEADLESS: '1', ARZENO_BROWSER_IDLE_MINUTES: '0' })).toBe(0);
+    expect(browserIdleMs({ ARZENO_BROWSER_IDLE_MINUTES: '3' })).toBe(180_000);
+  });
+
+  it('closes after the idle time, not while the live view is watched, and each use restarts the countdown', async () => {
+    vi.useFakeTimers();
+    const session = new BrowserSession(1000);
+    const close = vi.fn(async () => undefined);
+    Object.assign(session, { isOpen: () => true, close });
+    let watched = true;
+    session.keepOpenWhile(() => watched);
+    session.touch();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(close).not.toHaveBeenCalled();
+    watched = false;
+    await vi.advanceTimersByTimeAsync(400); // 2900 ms: the countdown re-armed at 2000 would end at 3000
+    session.touch(); // used again just before the countdown ended
+    await vi.advanceTimersByTimeAsync(900);
+    expect(close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(close).toHaveBeenCalledTimes(1);
   });
 });
 
