@@ -164,6 +164,7 @@ export class ArzenoServer {
       { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/git\/status$/, handler: async (context) => sendJson(context.response, 200, await this.repos.status(this.projectFolder(context))) },
       { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/git\/committed$/, handler: async (context) => sendJson(context.response, 200, { content: await this.repos.committedContent(this.projectFolder(context), context.url.searchParams.get('path') || '') }) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/commit$/, handler: (context) => this.gitCommit(context) },
+      { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/suggest$/, handler: (context) => this.gitSuggest(context) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/(pull|push|init|fetch)$/, handler: (context) => this.gitAction(context) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/identity$/, handler: (context) => this.gitIdentity(context) },
       { method: 'GET', pattern: /^\/api\/git-credentials$/, handler: (context) => sendJson(context.response, 200, { credentials: this.git.list() }) },
@@ -386,6 +387,23 @@ export class ArzenoServer {
     if (body.push) output += `\n${await this.repos.push(folder)}`;
     log(`server: commit in ${context.params[0]}${body.push ? ' and push' : ''}`);
     sendJson(context.response, 200, { ok: true, output });
+  }
+
+  /** A commit message for the ticked files, written by the project's model from the file list and the diff. */
+  private async gitSuggest(context: Context): Promise<void> {
+    const folder = this.projectFolder(context);
+    const controller = this.hub.controllerFor(context.params[0]);
+    if (!controller.suggestCommitMessage) throw new HttpError(501, 'Commit message suggestions are not available here.');
+    const body = await readJsonBody<{ paths?: string[] }>(context.request);
+    const paths = Array.isArray(body.paths) ? body.paths.filter((item): item is string => typeof item === 'string').slice(0, 5000) : undefined;
+    const status = await this.repos.status(folder);
+    if (!status.repo) throw new HttpError(400, 'This folder is not a Git repository.');
+    const chosen = status.files.filter((file) => !paths || paths.includes(file.path));
+    if (chosen.length === 0) throw new HttpError(400, 'Tick the files to describe first.');
+    const list = chosen.map((file) => `${file.index}${file.worktree} ${file.path}`).join('\n');
+    const diff = await this.repos.diff(folder, chosen.map((file) => file.path));
+    const message = await controller.suggestCommitMessage(`Changed files (index and work tree letters):\n${list}\n\n${diff || '(No diff for these files: they are new or untracked. Describe them from their names.)'}`);
+    sendJson(context.response, 200, { message });
   }
 
   private async gitAction(context: Context): Promise<void> {

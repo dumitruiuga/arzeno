@@ -48,6 +48,8 @@ export interface ProjectController {
   sendProjects(): void;
   openConversation(conversationId: string): void;
   dispose(): void;
+  /** A commit message for the given changes, written by the project's model (optional: tests may leave it out). */
+  suggestCommitMessage?(changes: string): Promise<string>;
 }
 
 export const PROJECT_NAME_RULE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;

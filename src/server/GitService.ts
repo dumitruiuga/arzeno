@@ -90,6 +90,15 @@ export class GitService {
     return this.must(folder, ['commit', '-m', text]);
   }
 
+  /** The diff of the given files (or of every change) against the last commit, cut to a size a model can read. */
+  async diff(folder: string, paths?: string[], maxChars = 12_000): Promise<string> {
+    const args = ['diff', 'HEAD', '--no-color', '--no-ext-diff', '-U3'];
+    if (paths && paths.length) args.push('--', ...paths.map((item) => checkedPath(folder, item)));
+    const result = await this.run(folder, args);
+    if (result.code !== 0) return '';
+    return result.stdout.length > maxChars ? `${result.stdout.slice(0, maxChars)}\n… (cut)` : result.stdout;
+  }
+
   /** Updates what is known about the remote (ahead/behind), without touching the files. */
   async fetch(folder: string): Promise<string> {
     return this.must(folder, ['fetch', '--prune'], 60_000);

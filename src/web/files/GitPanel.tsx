@@ -33,6 +33,7 @@ export function GitPanel({ project, bus, visible, onOpenFile }: { project: strin
   const [status, setStatus] = useState<Status | undefined>();
   const [unchecked, setUnchecked] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState('');
+  const [suggesting, setSuggesting] = useState(false);
   const [busy, setBusy] = useState<string | undefined>();
   const [output, setOutput] = useState<{ ok: boolean; text: string } | undefined>();
   const [diff, setDiff] = useState<FileChange | undefined>();
@@ -103,6 +104,20 @@ export function GitPanel({ project, bus, visible, onOpenFile }: { project: strin
     return result;
   });
 
+  // Asks the project's model for a message that describes the ticked files; the text can still be edited before commit.
+  const suggest = async () => {
+    setSuggesting(true);
+    setOutput(undefined);
+    try {
+      const result = await api<{ message: string }>('POST', `${base}/suggest`, { paths: chosen.map((file) => file.path) });
+      setMessage(result.message);
+    } catch (failure: any) {
+      setOutput({ ok: false, text: failure?.message || String(failure) });
+    } finally {
+      setSuggesting(false);
+    }
+  };
+
   if (!status) return <div className="gx-panel aw-muted gx-pad">{text('loading')}</div>;
   if (!status.repo) {
     return <div className="gx-panel gx-pad">
@@ -159,6 +174,7 @@ export function GitPanel({ project, bus, visible, onOpenFile }: { project: strin
       <textarea value={message} onChange={(event) => setMessage(event.target.value)} placeholder={text('commitMessage')} rows={3}
         onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && message.trim() && chosen.length) void commit(false); }} />
       <div className="gx-commit-actions">
+        <button className="btn btn-small btn-quiet" title={text('gitSuggestHint')} disabled={chosen.length === 0 || suggesting || Boolean(busy)} onClick={() => void suggest()}>{suggesting ? text('gitBusy') : text('gitSuggest')}</button>
         <button className="btn btn-small btn-primary" disabled={!message.trim() || chosen.length === 0 || Boolean(busy) || needsIdentity} onClick={() => void commit(false)}>{busy === 'commit' ? text('gitBusy') : text('commit')}</button>
         <button className="btn btn-small" disabled={!message.trim() || chosen.length === 0 || Boolean(busy) || needsIdentity} onClick={() => void commit(true)}>{busy === 'commit-push' ? text('gitBusy') : text('commitPush')}</button>
       </div>

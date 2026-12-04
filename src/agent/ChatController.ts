@@ -1839,6 +1839,25 @@ export class ChatController {
       : new OpenAICompatibleProvider(provider.baseUrl, provider.model, provider.apiKey);
   }
 
+  /** A commit message for the given changes, written with the active model (the Git panel's Suggest button). */
+  async suggestCommitMessage(changes: string): Promise<string> {
+    const provider = ProviderFactory.createProvider(this.settings);
+    const response = await provider.invokeAsync({
+      messages: [
+        {
+          role: 'system',
+          content: 'Write a git commit message for the changes below. Use the imperative mood. The first line is a summary of at most 72 characters. If useful, add a blank line and a short body of plain sentences or bullets that explain why. Return only the message, with no quotes, no markdown fences and no preamble.'
+        },
+        { role: 'user', content: changes }
+      ],
+      temperature: Math.min(this.settings.temperature, 0.3),
+      max_tokens: 400
+    });
+    const message = response.content.replace(/^```[a-z]*\s*\n?|\n?```\s*$/gi, '').replace(/^["']|["']$/g, '').trim();
+    if (!message) throw new Error('The model returned an empty commit message.');
+    return message;
+  }
+
   private async enhancePrompt(content: string): Promise<void> {
     const prompt = String(content || '').trim();
     if (!prompt) return;
