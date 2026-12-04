@@ -1,4 +1,5 @@
 import { ToolDefinition } from '../../types';
+import { detectRuntimes, servePageAdvice } from '../arzeno/Runtimes';
 import { ToolResult } from '../arzeno/types';
 import { ElementTarget, getBrowser } from './BrowserSession';
 
@@ -155,7 +156,7 @@ export async function runBrowserAction(parameters: Record<string, any>, options:
   if (parameters.action === 'open' && parameters.url) {
     const port = reservedPortOf(String(parameters.url), options.reservedPorts);
     if (port) {
-      return { success: false, output: '', error: `Not opened: port ${port} on this machine is the Arzeno server you run in, not a server you started, so it would show Arzeno's own sign-in page. Serve your page on another port (for example python3 -m http.server 8000 in the project folder, then open localhost:8000/index.html), or open a static page as file:///absolute/path/index.html.` };
+      return { success: false, output: '', error: `Not opened: port ${port} on this machine is the Arzeno server you run in, not a server you started, so it would show Arzeno's own sign-in page. Instead, ${servePageAdvice(detectRuntimes())}.` };
     }
   }
   const result = await runOne(parameters);

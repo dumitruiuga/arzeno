@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { detectRuntimes, Runtimes, servePageAdvice } from './Runtimes';
 
 export interface SystemPromptContext {
   projectRoot: string;
@@ -20,6 +21,8 @@ export interface SystemPromptContext {
   filePartLines?: number;
   /** Ports the app's own server listens on, on this machine: never to be used or opened by the agent. */
   reservedPorts?: number[];
+  /** Which common commands are installed; looked up on PATH when not given. */
+  runtimes?: Runtimes;
   now?: Date;
 }
 
@@ -121,7 +124,8 @@ Use todo_write very frequently for any task with 3 or more steps, so you and the
 
   if (has('ask_user')) {
     sections.push(`# Asking the user
-When you are blocked on a decision that only the user can make (product behaviour, a destructive choice, an ambiguous requirement), use ask_user with 2-4 concrete options. Otherwise pick the conventional default, state the assumption, and continue.`);
+When you are blocked on a decision that only the user can make (product behaviour, a destructive choice, an ambiguous requirement), use ask_user with 2-4 concrete options. Otherwise pick the conventional default, state the assumption, and continue.
+A request too vague to build without guessing what the user wants is such a decision: for example "make me a dashboard" or "build an app for my shop" with no data, purpose, features or stack given, and nothing in the workspace that answers it. Before writing any code, ask one ask_user question about the choice that matters most (what it should show or do, where the data comes from, or the stack), with your recommended option first, marked (recommended); then build on the answer. Do not ask when the request or the workspace already settles it, and ask only once before you start.`);
   }
 
   // Only describe tools the model actually has: a prompt that mentions missing tools makes models announce
@@ -168,17 +172,21 @@ Never change git config. Never run destructive git commands (push --force, reset
   if (modeText) sections.push(modeText);
   if (context.specialistInstructions?.trim()) sections.push(`# Active specialist instructions\n${context.specialistInstructions.trim()}`);
 
+  const runtimes = context.runtimes || detectRuntimes();
+  const installed = has('run_terminal')
+    ? `Installed commands: ${runtimes.found.join(', ') || 'none of the usual ones'}${runtimes.missing.length ? `. Not installed: ${runtimes.missing.join(', ')}: do not call them or try to install system packages; use what is installed (for a quick script, node -e) or tell the user what is missing` : ''}.\n`
+    : '';
   sections.push(`<env>
 Working directory: ${context.projectRoot}
 Is directory a git repo: ${git.isRepo ? `Yes${git.branch ? ` (branch: ${git.branch})` : ''}` : 'No'}
 Platform: ${process.platform}
 OS Version: ${os.type()} ${os.release()} (${os.arch()})
-${has('run_terminal') ? `Shell used by run_terminal: ${context.shell}\n` : ''}Today's date: ${now.toISOString().slice(0, 10)}
+${has('run_terminal') ? `Shell used by run_terminal: ${context.shell}\n` : ''}${installed}Today's date: ${now.toISOString().slice(0, 10)}
 Host: ${context.hostName || 'VS Code'}${context.otherProjects?.length ? `
 Other open projects (read_file, glob, grep and list_directory work there with absolute paths; the user approves each project the first time): ${context.otherProjects.map((project) => `${project.name} (${project.path})`).join('; ')}` : ''}
 Paths outside the working directory: use absolute paths when the user asks for them; the user approves reading each folder once, and every change or command there.
 Model: ${context.model || 'unknown'}${context.reservedPorts?.length ? `
-Reserved ports: ${context.reservedPorts.join(', ')} on this machine ${context.reservedPorts.length > 1 ? 'are' : 'is'} the Arzeno server you run in, not something you started. Never start a server on ${context.reservedPorts.length > 1 ? 'them' : 'it'} or open ${context.reservedPorts.length > 1 ? 'them' : 'it'} in the browser: serve test pages on another port (for example python3 -m http.server 8000), or open a static page as file:///absolute/path/index.html.` : ''}
+Reserved ports: ${context.reservedPorts.join(', ')} on this machine ${context.reservedPorts.length > 1 ? 'are' : 'is'} the Arzeno server you run in, not something you started. Never start a server on ${context.reservedPorts.length > 1 ? 'them' : 'it'} or open ${context.reservedPorts.length > 1 ? 'them' : 'it'} in the browser: ${servePageAdvice(runtimes)}.` : ''}
 </env>${process.platform === 'win32' && has('run_terminal') ? `
 Windows note: run_terminal uses ${context.shell}. Use PowerShell syntax (Get-ChildItem, $env:VAR, ; as separator; && only works in PowerShell 7). Paths use backslashes but forward slashes also work for most tools.` : ''}`);
 

@@ -1,6 +1,10 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 import { browserActionHost, browserActionKind, describeBrowserCall, reservedPortOf, runBrowserAction } from '../src/agent/browser/BrowserTool';
 import { buildSystemPrompt } from '../src/agent/arzeno/ArzenoSystemPrompt';
+import { detectRuntimes, servePageAdvice } from '../src/agent/arzeno/Runtimes';
 import { jpegSize } from '../src/agent/browser/BrowserSession';
 
 describe('browser tool approvals', () => {
@@ -53,5 +57,43 @@ describe("the app's own server port", () => {
     const base = { projectRoot: process.cwd(), model: 'm', shell: 'bash', mode: 'agent', toolNames: ['run_terminal', 'browser'], skillsCatalog: '', projectInstructions: '' };
     expect(buildSystemPrompt({ ...base, reservedPorts: [8765] })).toContain('Reserved ports: 8765 on this machine is the Arzeno server you run in');
     expect(buildSystemPrompt(base)).not.toContain('Reserved ports');
+  });
+});
+
+describe('installed commands', () => {
+  const base = { projectRoot: process.cwd(), model: 'm', shell: 'bash', mode: 'agent', toolNames: ['run_terminal', 'browser', 'ask_user'], skillsCatalog: '', projectInstructions: '' };
+
+  it('finds commands on PATH without running them, and ignores the Windows Store python alias', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arzeno-path-'));
+    const store = path.join(dir, 'WindowsApps');
+    fs.mkdirSync(store);
+    fs.writeFileSync(path.join(dir, 'node'), '');
+    fs.writeFileSync(path.join(dir, 'git.EXE'), '');
+    fs.writeFileSync(path.join(store, 'python3.exe'), '');
+    if (process.platform === 'win32') {
+      // Windows looks for name + PATHEXT, so the extension-less "node" does not count.
+      const windows = detectRuntimes({ Path: `${dir};${store}`, PATHEXT: '.EXE;.CMD' }, 'win32');
+      expect(windows.found).toEqual(['git']);
+      expect(windows.missing).toContain('python3');
+    } else {
+      const linux = detectRuntimes({ PATH: `${dir}:${store}` }, 'linux');
+      expect(linux.found).toEqual(['node']);
+      expect(linux.missing).toContain('python3');
+    }
+  });
+
+  it('tells the model what is installed and suggests only a server it can start', () => {
+    const noPython = { found: ['node', 'npm', 'npx', 'git'], missing: ['python3', 'python', 'pip'] };
+    const prompt = buildSystemPrompt({ ...base, reservedPorts: [8765], runtimes: noPython });
+    expect(prompt).toContain('Installed commands: node, npm, npx, git. Not installed: python3, python, pip');
+    expect(prompt).not.toContain('python3 -m http.server');
+    expect(prompt).toContain('npx --yes http-server -p 8000');
+    expect(servePageAdvice({ found: ['python3'], missing: [] })).toContain('python3 -m http.server 8000');
+    expect(servePageAdvice({ found: [], missing: ['python3', 'npx'] })).toBe('open a static page as file:///absolute/path/index.html');
+  });
+
+  it('asks before building a request too vague to build without guessing', () => {
+    expect(buildSystemPrompt(base)).toContain('ask one ask_user question about the choice that matters most');
+    expect(buildSystemPrompt({ ...base, toolNames: ['run_terminal'] })).not.toContain('ask_user question');
   });
 });
