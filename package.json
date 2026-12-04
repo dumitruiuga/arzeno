@@ -43,8 +43,28 @@
     "vscode": "^1.85.0"
   },
   "categories": [
-    "Other",
+    "AI",
     "Chat"
+  ],
+  "keywords": [
+    "ai agent",
+    "coding agent",
+    "autonomous agent",
+    "ai coding",
+    "code assistant",
+    "llm",
+    "local llm",
+    "ollama",
+    "lm studio",
+    "openrouter",
+    "anthropic",
+    "openai",
+    "self-hosted",
+    "docker",
+    "refactor",
+    "terminal",
+    "mcp",
+    "agent skills"
   ],
   "main": "./out/extension/extension.js",
   "activationEvents": [
