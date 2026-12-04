@@ -54,12 +54,14 @@ describe('OpenAICompatibleProvider reasoning level', () => {
 describe('tool call progress while streaming', () => {
   it('names the tool and the file once its path is written', () => {
     expect(toolCallProgress([])).toBeUndefined();
-    expect(toolCallProgress([{ name: 'write_file', arguments: '{"file_pa' }])).toEqual({ name: 'write_file', tokens: 3 });
+    expect(toolCallProgress([{ name: 'write_file', arguments: '{"file_pa' }])).toEqual({ name: 'write_file', tokens: 3, arguments: '{"file_pa' });
     const args = '{"file_path":"src\\\\game\\\\index.html","content":"<!DOCTYPE html>' + 'x'.repeat(400);
-    expect(toolCallProgress([{ name: 'read_file', arguments: '{}' }, { name: 'write_file', arguments: args }])).toEqual({
+    expect(toolCallProgress([{ name: 'read_file', arguments: '{}' }, { id: 'call_1', name: 'write_file', arguments: args }])).toEqual({
       name: 'write_file',
       target: 'src\\game\\index.html',
-      tokens: Math.ceil(args.length / 4)
+      tokens: Math.ceil(args.length / 4),
+      id: 'call_1',
+      arguments: args
     });
   });
 });

@@ -317,26 +317,30 @@ export class ArzenoAgent {
           toolCalls = toolCalls.filter((call) => !call.invalidArguments);
           // A write_file cut off part way still holds minutes of good content: save the complete lines and have
           // the model append the rest, instead of throwing it all away and asking for the whole file again.
-          salvage = this.salvageCutWrite(cut, maxTokens);
+          const partCut = response.partCutAtLines;
+          salvage = this.salvageCutWrite(cut, maxTokens, partCut);
           if (salvage) toolCalls.push(salvage.call);
-          const kept = salvage ? undefined : this.keepPathlessPart(cut, maxTokens);
+          const kept = salvage ? undefined : this.keepPathlessPart(cut, maxTokens, partCut);
           const answered = !!(response.content || '').trim() || toolCalls.length > 0;
+          const stopped = partCut
+            ? `Stopped the reply after ${partCut} lines of one write_file part (asked for at most ~${resolveFilePartLines(maxTokens)} per call)`
+            : `The reply hit the output limit (${maxTokens} tokens)`;
           if (kept) {
             lengthRecoveries = 0;
             lengthNote = describeKeptPart(kept);
-            callbacks.onThinking?.(`The reply hit the output limit (${maxTokens} tokens) while writing a file, before the model gave its path; keeping the ${kept.lines} complete lines written so far and asking the model to continue that file.`);
+            callbacks.onThinking?.(`${stopped} while writing a file, before the model gave its path; keeping the ${kept.lines} complete lines written so far and asking the model to continue that file.`);
           } else if (salvage) {
             // Real progress, so it does not count towards giving up.
             lengthRecoveries = 0;
-            callbacks.onThinking?.(`The reply hit the output limit (${maxTokens} tokens) while writing ${salvage.filePath}; saving the ${salvage.lines} complete lines written so far and asking the model to continue the file from there.`);
+            callbacks.onThinking?.(`${stopped} while writing ${salvage.filePath}; saving the ${salvage.lines} complete lines written so far and asking the model to continue the file from there.`);
           } else if (lengthRecoveries >= MAX_LENGTH_RECOVERIES) {
             lengthGiveUp = `The model's reply was cut off at the output limit (${maxTokens} tokens) ${lengthRecoveries + 1} times in a row, so the run stopped. Lower the reasoning level in Settings (Reasoning: low or off), give the model a larger context window (the output limit is a quarter of it), or ask for the work in smaller steps.`;
             toolCalls = [];
           } else {
             lengthRecoveries++;
-            lengthNote = describeLengthCut(maxTokens, cut, answered, (response.reasoning || '').length);
+            lengthNote = describeLengthCut(maxTokens, cut, answered, (response.reasoning || '').length, partCut);
             callbacks.onThinking?.(cut.length > 0
-              ? `The reply hit the output limit (${maxTokens} tokens) while writing ${[...new Set(cut.map((call) => call.name))].join(', ')}; the cut-off call was not run. Asking the model to write it in smaller parts.`
+              ? `${stopped} while writing ${[...new Set(cut.map((call) => call.name))].join(', ')}; the cut-off call was not run. Asking the model to write it in smaller parts.`
               : answered
                 ? `The reply hit the output limit (${maxTokens} tokens); asking the model to continue.`
                 : `The reply hit the output limit (${maxTokens} tokens) while thinking, before any answer or tool call; asking again with reasoning turned off.`);
@@ -435,7 +439,7 @@ export class ArzenoAgent {
           const saved = runs.find((run) => run.call.id === salvage!.call.id);
           const note = saved?.result.success
             ? describeSalvagedWrite(salvage)
-            : describeLengthCut(salvage.maxTokens, [salvage.call], true, 0);
+            : describeLengthCut(salvage.maxTokens, [salvage.call], true, 0, salvage.partCut);
           if (saved?.result.success) this.salvagedFiles.add(salvage.filePath);
           this.pushUserNote(`<system-reminder>${note}</system-reminder>`);
         } else if (lengthNote) this.pushUserNote(`<system-reminder>${lengthNote}</system-reminder>`);
@@ -566,6 +570,10 @@ ${text}`;
     // thousands of tokens, or drafts whole files in its thinking, is stopped and asked again without reasoning,
     // instead of spending minutes until the output limit cuts it off with nothing to show.
     let guardTokens = tools.length > 0 && request.reasoning !== 'off' ? runawayReasoningLimit(request.max_tokens || 4000, request.reasoning) : 0;
+    // Part-size guard: a write_file part that runs well past the lines asked for per call is stopped and its
+    // complete lines saved, as at the output limit but minutes sooner (models ignore the part size and write the
+    // whole file until the limit cuts it off).
+    const partStopLines = tools.some((tool) => tool.name === 'write_file') ? partStopLinesFor(request.max_tokens || 4000) : 0;
     for (let attempt = 0; ; attempt++) {
       if (this.stopRequested) return undefined;
       const startedAt = Date.now();
@@ -576,6 +584,8 @@ ${text}`;
       let runaway: RunawayReasoning | undefined;
       let checkedAt = 0;
       let lastProgress: ToolCallProgress | undefined;
+      let partCheckedAt = 0;
+      let oversized: { id?: string; raw: string; lines: number; content: string; reasoning: string } | undefined;
       // The reasoning streamed so far: closed with a final update once the request ends, however it ends,
       // so the next request's reasoning starts a new thinking entry instead of overwriting this one.
       let streamedReasoning = '';
@@ -592,7 +602,20 @@ ${text}`;
             // Reported about every 100 tokens, or when the tool or its file changes.
             if (toolProgress && (toolProgress.name !== lastProgress?.name || toolProgress.target !== lastProgress?.target || toolProgress.tokens - (lastProgress?.tokens ?? 0) >= 100)) {
               lastProgress = toolProgress;
-              callbacks.onToolProgress?.(toolProgress);
+              // The raw arguments stay here: they can be tens of KB and the UI shows only the name, file and size.
+              callbacks.onToolProgress?.({ name: toolProgress.name, ...(toolProgress.target ? { target: toolProgress.target } : {}), tokens: toolProgress.tokens });
+            }
+            const raw = toolProgress?.name === 'write_file' ? toolProgress.arguments : undefined;
+            if (partStopLines && raw && !oversized) {
+              if (raw.length < partCheckedAt) partCheckedAt = 0; // a new call
+              if (raw.length - partCheckedAt >= 2000) {
+                partCheckedAt = raw.length;
+                const lines = countEscapedLines(raw);
+                if (lines > partStopLines) {
+                  oversized = { id: toolProgress!.id, raw, lines, content, reasoning: reasoning || '' };
+                  requestAbort.abort();
+                }
+              }
             }
             if (this.liveRequest) {
               if (reasoning) this.liveRequest.reasoning = reasoning;
@@ -623,6 +646,22 @@ ${text}`;
         this.liveRequest = undefined;
         const stoppedReasoning = streamedReasoning;
         endThinking();
+        if (oversized && !this.stopRequested && !this.abortController?.signal.aborted) {
+          // Handled like a reply cut off at the output limit: the run saves the complete lines and asks for the rest.
+          const response: ChatCompletionResponse = {
+            content: oversized.content,
+            tool_calls: [{ id: oversized.id || `call_${Date.now().toString(36)}`, name: 'write_file', parameters: {}, invalidArguments: true, rawArguments: oversized.raw }],
+            stop_reason: 'length',
+            ...(oversized.reasoning ? { reasoning: oversized.reasoning } : {}),
+            partCutAtLines: oversized.lines
+          };
+          response.metrics = this.estimateMetrics(request.messages, oversized.content + oversized.reasoning + oversized.raw, Date.now() - startedAt);
+          this.transcript.append('PART TOO LONG', { lines: oversized.lines, stopAt: partStopLines });
+          this.transcript.append('MODEL RESPONSE', response);
+          this.lastMetrics = response.metrics;
+          callbacks.onMetrics?.(response.metrics);
+          return response;
+        }
         if (runaway && !this.stopRequested && !this.abortController?.signal.aborted) {
           const reason = runaway === 'code'
             ? 'it was writing code in its thinking instead of in a tool call'
@@ -694,13 +733,15 @@ ${text}`;
    * rewrite (no append) of a file already saved this way is not salvaged: it is most likely the continuation
    * written without append: true, and saving it would replace the first part.
    */
-  private salvageCutWrite(cut: ToolCall[], maxTokens: number): SalvagedWrite | undefined {
+  private salvageCutWrite(cut: ToolCall[], maxTokens: number, partCut?: number): SalvagedWrite | undefined {
     for (const call of cut) {
-      if (call.name !== 'write_file' || !call.rawArguments) continue;
-      const partial = parsePartialWrite(call.rawArguments);
+      // A file written through the shell (cat > file << 'EOF') is saved the same way, as a write_file.
+      const viaTerminal = call.name === 'run_terminal';
+      if ((call.name !== 'write_file' && !viaTerminal) || !call.rawArguments) continue;
+      const partial = viaTerminal ? parsePartialHeredoc(call.rawArguments) : parsePartialWrite(call.rawArguments);
       if (!partial?.filePath) continue;
       // Lines kept from an earlier pathless cut belong in front of these, in the same file.
-      if (this.pendingPart && !partial.append && continuesPart(partial.content, this.pendingPart.content, partial.filePath)) {
+      if (!viaTerminal && this.pendingPart && !partial.append && continuesPart(partial.content, this.pendingPart.content, partial.filePath)) {
         partial.content = appendText(this.pendingPart.content, partial.content);
         this.pendingPart = undefined;
       }
@@ -711,7 +752,9 @@ ${text}`;
         append: partial.append,
         lines: partial.content.replace(/\r?\n$/, '').split(/\r?\n/).length,
         tail: partial.content,
-        maxTokens
+        maxTokens,
+        ...(partCut ? { partCut } : {}),
+        ...(viaTerminal ? { viaTerminal } : {})
       };
     }
     return undefined;
@@ -721,7 +764,7 @@ ${text}`;
    * Keeps the complete lines of a write_file cut off before its file_path, adding them to lines kept from an
    * earlier cut when this one continues them. Undefined when there is no such call or no complete line.
    */
-  private keepPathlessPart(cut: ToolCall[], maxTokens: number): PendingPart | undefined {
+  private keepPathlessPart(cut: ToolCall[], maxTokens: number, partCut?: number): PendingPart | undefined {
     for (const call of cut) {
       if (call.name !== 'write_file' || !call.rawArguments) continue;
       const partial = parsePartialWrite(call.rawArguments);
@@ -730,7 +773,7 @@ ${text}`;
       const content = earlier && continuesPart(partial.content, earlier.content)
         ? appendText(earlier.content, partial.content)
         : partial.content;
-      this.pendingPart = { content, append: partial.append || !!earlier?.append, lines: lineCount(content), maxTokens };
+      this.pendingPart = { content, append: partial.append || !!earlier?.append, lines: lineCount(content), maxTokens, ...(partCut ? { partCut } : {}) };
       return this.pendingPart;
     }
     return undefined;
@@ -1519,16 +1562,42 @@ const CODE_LINE = /^\s*(?:[{}\])]|<\/?[a-z][\w-]*[\s>]|(?:const|let|var|function
 /**
  * Whether streamed reasoning has run away: longer than `limitTokens`, or drafting code (many code-like lines) that
  * belongs in a tool call. Local models do this with large files: minutes of "thinking" that end at the output limit.
+ * Code is caught after 40 code-like lines: the drafted code is thrown away, so every line more is time lost.
  */
 export function detectRunawayReasoning(reasoning: string, limitTokens: number): RunawayReasoning | undefined {
   if (reasoning.length / 4 > limitTokens) return 'length';
-  if (reasoning.length < 6000) return undefined;
+  if (reasoning.length < 2500) return undefined;
   let codeLines = 0;
   for (const line of reasoning.split('\n')) {
-    if (CODE_LINE.test(line) && ++codeLines >= 80) return 'code';
+    if (CODE_LINE.test(line) && ++codeLines >= 40) return 'code';
   }
   return undefined;
 }
+
+/**
+ * Lines of one write_file part after which the reply is stopped and the part saved: half again the part size the
+ * model is asked for, so a part a little over it is still written whole.
+ */
+export function partStopLinesFor(maxTokens: number): number {
+  return Math.round(resolveFilePartLines(maxTokens) * 1.5);
+}
+
+/** Lines in the JSON-escaped arguments written so far (each newline of the content is the two characters \n). */
+export function countEscapedLines(raw: string): number {
+  let lines = 0;
+  for (let index = raw.indexOf('\\n'); index >= 0; index = raw.indexOf('\\n', index + 2)) {
+    // "\\n" is an escaped backslash followed by n, not a newline.
+    let slashes = 0;
+    for (let back = index - 1; back >= 0 && raw[back] === '\\'; back--) slashes++;
+    if (slashes % 2 === 0) lines++;
+  }
+  return lines;
+}
+
+/** How a write_file part ended before its arguments were complete, for the notes to the model. */
+const cutPhrase = (maxTokens: number, partCut?: number): string => partCut
+  ? `was stopped after ${partCut} lines, well past the ~${resolveFilePartLines(maxTokens)} lines one call may hold`
+  : `was cut off at the output limit (${maxTokens} tokens)`;
 
 /** The complete lines of a write_file cut off before its file_path, waiting for the next write_file. */
 export interface PendingPart {
@@ -1536,6 +1605,8 @@ export interface PendingPart {
   append: boolean;
   lines: number;
   maxTokens: number;
+  /** Set when Arzeno stopped the part for its size (lines written by then), not the output limit. */
+  partCut?: number;
 }
 
 const lineCount = (content: string): number => content.replace(/\r?\n$/, '').split(/\r?\n/).length;
@@ -1547,7 +1618,7 @@ const continuesPart = (content: string, kept: string, filePath = ''): boolean =>
 /** The note sent to the model after the lines of a write_file cut off before its file_path were kept. */
 export function describeKeptPart(part: PendingPart): string {
   const ending = part.content.replace(/\r?\n$/, '').split(/\r?\n/).slice(-6).join('\n');
-  return `Your write_file call was cut off at the output limit (${part.maxTokens} tokens) before you gave its file_path, so nothing was written yet. Arzeno KEPT the ${part.lines} complete lines you wrote; they end with:\n\`\`\`\n${ending}\n\`\`\`\n`
+  return `Your write_file call ${cutPhrase(part.maxTokens, part.partCut)} before you gave its file_path, so nothing was written yet. Arzeno KEPT the ${part.lines} complete lines you wrote; they end with:\n\`\`\`\n${ending}\n\`\`\`\n`
     + `Continue now: call write_file with the file_path of that file and, as content, only the NEXT part, starting right after those lines. The kept lines are written first, then your part. Do not repeat them. Keep each part well under the limit (at most ~${resolveFilePartLines(part.maxTokens)} lines per call), and write the remaining parts the same way until the file is complete.`;
 }
 
@@ -1561,6 +1632,64 @@ export interface SalvagedWrite {
   /** The saved part, for the note's "it ends with" lines. */
   tail: string;
   maxTokens: number;
+  /** Set when Arzeno stopped the part for its size (lines written by then), not the output limit. */
+  partCut?: number;
+  /** The cut-off call was run_terminal writing the file with cat and a heredoc. */
+  viaTerminal?: boolean;
+}
+
+/**
+ * Reads a JSON string value that may be cut off, from `start` (just after its opening quote): the decoded text
+ * and whether its closing quote was reached.
+ */
+function readPartialJsonString(raw: string, start: number): { text: string; closed: boolean } {
+  const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f' };
+  let text = '';
+  for (let index = start; index < raw.length; index++) {
+    const char = raw[index];
+    if (char === '"') return { text, closed: true };
+    if (char !== '\\') { text += char; continue; }
+    const next = raw[index + 1];
+    if (next === undefined) break;
+    if (next === 'u') {
+      const hex = raw.slice(index + 2, index + 6);
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) break;
+      text += String.fromCharCode(parseInt(hex, 16));
+      index += 5;
+      continue;
+    }
+    text += escapes[next] ?? next;
+    index++;
+  }
+  return { text, closed: false };
+}
+
+const HEREDOC_TO_FILE = /^cat\s*(>>?)\s*(['"]?)([^\s'"<>|;&]+)\2\s*<<-?\s*(['"]?)(\w+)\4$/;
+const HEREDOC_FROM_CAT = /^cat\s*<<-?\s*(['"]?)(\w+)\1\s*(>>?)\s*(['"]?)([^\s'"<>|;&]+)\4$/;
+
+/**
+ * Reads a run_terminal call cut off while writing a file with a heredoc (cat > file << 'EOF', cat >> file << EOF,
+ * cat << 'EOF' > file): the file, whether it appends, and the complete lines of the body. Undefined for any other
+ * command, or when no complete line was written.
+ */
+export function parsePartialHeredoc(raw: string): { filePath: string; append: boolean; content: string } | undefined {
+  const commandMatch = /"command"\s*:\s*"/.exec(raw);
+  if (!commandMatch) return undefined;
+  const { text } = readPartialJsonString(raw, commandMatch.index + commandMatch[0].length);
+  const newline = text.indexOf('\n');
+  if (newline < 0) return undefined;
+  const head = text.slice(0, newline).trim();
+  const toFile = HEREDOC_TO_FILE.exec(head);
+  const fromCat = toFile ? undefined : HEREDOC_FROM_CAT.exec(head);
+  if (!toFile && !fromCat) return undefined;
+  const [operator, filePath, delimiter] = toFile ? [toFile[1], toFile[3], toFile[5]] : [fromCat![3], fromCat![5], fromCat![2]];
+  const lines = text.slice(newline + 1).split('\n');
+  const end = lines.findIndex((line) => line.trim() === delimiter);
+  // Up to the delimiter when it was reached; otherwise only complete lines (the last one is cut mid-line).
+  const body = end >= 0 ? lines.slice(0, end) : lines.slice(0, -1);
+  const content = body.length > 0 ? `${body.join('\n')}\n` : '';
+  if (!content.trim()) return undefined;
+  return { filePath, append: operator === '>>', content };
 }
 
 /**
@@ -1577,25 +1706,9 @@ export function parsePartialWrite(raw: string): { filePath?: string; append: boo
   if (pathMatch) {
     try { filePath = JSON.parse(`"${pathMatch[1]}"`); } catch { return undefined; }
   }
-  const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f' };
-  let content = '';
-  let closed = false;
-  for (let index = contentMatch.index + contentMatch[0].length; index < raw.length; index++) {
-    const char = raw[index];
-    if (char === '"') { closed = true; break; }
-    if (char !== '\\') { content += char; continue; }
-    const next = raw[index + 1];
-    if (next === undefined) break;
-    if (next === 'u') {
-      const hex = raw.slice(index + 2, index + 6);
-      if (!/^[0-9a-fA-F]{4}$/.test(hex)) break;
-      content += String.fromCharCode(parseInt(hex, 16));
-      index += 5;
-      continue;
-    }
-    content += escapes[next] ?? next;
-    index++;
-  }
+  const value = readPartialJsonString(raw, contentMatch.index + contentMatch[0].length);
+  const closed = value.closed;
+  let content = value.text;
   // A cut-off string ends mid-line: keep only complete lines.
   if (!closed) {
     const lastNewline = content.lastIndexOf('\n');
@@ -1609,12 +1722,14 @@ export function parsePartialWrite(raw: string): { filePath?: string; append: boo
 export function describeSalvagedWrite(salvage: SalvagedWrite): string {
   const lines = salvage.tail.replace(/\r?\n$/, '').split(/\r?\n/);
   const ending = lines.slice(-6).join('\n');
-  return `Your write_file call for ${salvage.filePath} was cut off at the output limit (${salvage.maxTokens} tokens). The ${salvage.lines} complete lines you wrote before the cut were ${salvage.append ? 'appended to' : 'saved to'} ${salvage.filePath}, so the file is INCOMPLETE. The saved part ends with:\n\`\`\`\n${ending}\n\`\`\`\nContinue the file now: call write_file with file_path "${salvage.filePath}", append: true, and the next part, starting right after those lines. Do not rewrite or repeat what is already saved. Keep each part well under the limit (at most ~${resolveFilePartLines(salvage.maxTokens)} lines per call) and repeat until the file is complete.`;
+  const call = salvage.viaTerminal ? `run_terminal command writing ${salvage.filePath} with cat and a heredoc` : `write_file call for ${salvage.filePath}`;
+  const noShell = salvage.viaTerminal ? ' Do not write files through run_terminal (cat, echo, heredocs): a cut-off command is lost whole, while the complete lines of a write_file part are kept.' : '';
+  return `Your ${call} ${cutPhrase(salvage.maxTokens, salvage.partCut)}.${noShell} The ${salvage.lines} complete lines you wrote before the cut were ${salvage.append ? 'appended to' : 'saved to'} ${salvage.filePath}, so the file is INCOMPLETE. The saved part ends with:\n\`\`\`\n${ending}\n\`\`\`\nContinue the file now: call write_file with file_path "${salvage.filePath}", append: true, and the next part, starting right after those lines. Do not rewrite or repeat what is already saved. Keep each part well under the limit (at most ~${resolveFilePartLines(salvage.maxTokens)} lines per call) and repeat until the file is complete.`;
 }
 
 /** The note sent to the model after a reply was cut off at the output limit. */
-export function describeLengthCut(maxTokens: number, cutCalls: ToolCall[], answered: boolean, reasoningChars: number): string {
-  const limit = `Your previous reply was cut off at the output limit (${maxTokens} tokens).`;
+export function describeLengthCut(maxTokens: number, cutCalls: ToolCall[], answered: boolean, reasoningChars: number, partCut?: number): string {
+  const limit = `Your previous reply ${cutPhrase(maxTokens, partCut)}.`;
   if (cutCalls.length > 0) {
     const names = [...new Set(cutCalls.map((call) => call.name))].join(', ');
     return `${limit} The ${names} call you were writing was incomplete, so it was NOT executed and nothing was written. Keep each tool call well under that limit: write a large file in parts, the first with write_file and each next part with write_file and append: true (at most ~${resolveFilePartLines(maxTokens)} lines per call). Think briefly; do not draft the code in your reasoning first.`;

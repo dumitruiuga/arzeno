@@ -49,6 +49,9 @@ export interface ToolCallProgress {
   target?: string;
   /** Approximate tokens of arguments written so far. */
   tokens: number;
+  /** The call's id and raw arguments so far, for the agent (a part written past its size is stopped and saved); not sent to the UI. */
+  id?: string;
+  arguments?: string;
 }
 
 export interface ChatCompletionResponse {
@@ -57,6 +60,8 @@ export interface ChatCompletionResponse {
   stop_reason: string;
   reasoning?: string;
   metrics?: GenerationMetrics;
+  /** Set when Arzeno stopped the reply because a write_file part ran past the part size: the lines written by then. */
+  partCutAtLines?: number;
 }
 
 export interface GenerationMetrics {

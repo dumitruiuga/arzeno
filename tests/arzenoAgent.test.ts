@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { ArzenoAgent, approvalScope, detectRunawayReasoning, isAnnouncementOnly, parsePartialWrite, runawayReasoningLimit } from '../src/agent/arzeno/ArzenoAgent';
+import { ArzenoAgent, approvalScope, countEscapedLines, detectRunawayReasoning, isAnnouncementOnly, parsePartialHeredoc, parsePartialWrite, partStopLinesFor, runawayReasoningLimit } from '../src/agent/arzeno/ArzenoAgent';
 import { AgentCallbacks, ToolApprovalMeta } from '../src/agent/AgentEngine';
 import { AppSettings, ChatCompletionResponse, ChatRequest, resolveContextWindow, ToolDefinition } from '../src/types';
 import { resolveFilePartLines, resolveOutputTokenBudget } from '../src/agent/arzeno/types';
@@ -1190,6 +1190,97 @@ describe('salvaging a write_file cut off at the output limit', () => {
     await new ArzenoAgent(root, baseSettings({ autoApplyEdits: true, autoApproveTools: true }), [], [], { provider }).run('scrie', callbacks());
     expect(fs.readFileSync(path.join(root, 'g.js'), 'utf8')).toBe('part one\nline two\n');
     expect(lastMessageText(calls[2].request)).toContain('NOT executed');
+  });
+});
+
+describe('a write_file part far past the part size', () => {
+  it('counts the lines of escaped arguments and stops at half again the part size', () => {
+    expect(countEscapedLines('{"content":"a\\nb\\nc')).toBe(2);
+    // An escaped backslash followed by n is not a newline.
+    expect(countEscapedLines('{"content":"C:\\\\new\\nx')).toBe(1);
+    expect(partStopLinesFor(16384)).toBe(Math.round(resolveFilePartLines(16384) * 1.5));
+  });
+
+  it('stops the stream, saves the complete lines and asks for the rest in parts', async () => {
+    const requests: ChatRequest[] = [];
+    let stopAt = 0;
+    const provider = {
+      providerName: 'mock',
+      modelId: 'mock-model',
+      invokeAsync: vi.fn(async () => ({ content: 'unused', tool_calls: [], stop_reason: 'stop' })),
+      invokeStreamAsync: vi.fn(async (request: ChatRequest, _tools: ToolDefinition[], onContent: (content: string, metrics?: any, reasoning?: string, progress?: any) => void, signal?: AbortSignal) => {
+        requests.push({ ...request, messages: [...request.messages] });
+        if (requests.length === 1) {
+          stopAt = partStopLinesFor(request.max_tokens || 4000);
+          // The model writes the whole file in one call (content first, no path yet), far past the part size.
+          let args = '{"content":"<!DOCTYPE html>\\n';
+          for (let line = 1; line < stopAt * 3; line++) {
+            if (signal?.aborted) throw new Error('Request aborted.');
+            args += `<p>line ${line} of a long page with some text</p>\\n`;
+            onContent('', undefined, '', { id: 'w1', name: 'write_file', tokens: Math.ceil(args.length / 4), arguments: args });
+            if (line % 20 === 0) await Promise.resolve();
+          }
+          return { content: 'should not get here', tool_calls: [], stop_reason: 'stop' };
+        }
+        if (requests.length === 2) {
+          return { content: '', tool_calls: [{ id: 'w2', name: 'write_file', parameters: { content: '<p>the end</p>\n</html>\n', file_path: 'page.html' } }], stop_reason: 'tool_calls' };
+        }
+        return { content: 'Gata.', tool_calls: [], stop_reason: 'stop' };
+      }),
+      testConnectionAsync: vi.fn(async () => true),
+      listModelsAsync: vi.fn(async () => [])
+    };
+    const thoughts: string[] = [];
+    const cb = callbacks({ onThinking: (text) => { thoughts.push(text); } });
+    await new ArzenoAgent(root, baseSettings({ streamResponses: true, autoApplyEdits: true, autoApproveTools: true }), [], [], { provider: provider as any }).run('scrie pagina', cb);
+    const file = fs.readFileSync(path.join(root, 'page.html'), 'utf8').split('\n');
+    expect(file[0]).toBe('<!DOCTYPE html>');
+    // Stopped soon after the part size, not at the end of the call or the output limit.
+    expect(file.length).toBeGreaterThan(stopAt);
+    expect(file.length).toBeLessThan(stopAt + 120);
+    expect(file.slice(-3)).toEqual(['<p>the end</p>', '</html>', '']);
+    expect(thoughts.some((text) => text.startsWith('Stopped the reply after') && text.includes('keeping the'))).toBe(true);
+    expect(lastMessageText(requests[1])).toContain('was stopped after');
+    expect(lastMessageText(requests[1])).toContain('Arzeno KEPT the');
+    expect(cb.messages[cb.messages.length - 1]).toBe('Gata.');
+  });
+});
+
+describe('a file written through run_terminal with a heredoc, cut off', () => {
+  it('reads the file, the append flag and the complete lines of the heredoc', () => {
+    expect(parsePartialHeredoc(`{"command":"cat >> index.html << 'EOF'\\n  { name: \\"color\\" },\\n  { name: \\"marg`)).toEqual({ filePath: 'index.html', append: true, content: '  { name: "color" },\n' });
+    expect(parsePartialHeredoc('{"command":"cat << EOF > src/a.js\\nconst a = 1;\\nconst b')).toEqual({ filePath: 'src/a.js', append: false, content: 'const a = 1;\n' });
+    // Up to the delimiter when it was reached.
+    expect(parsePartialHeredoc(`{"command":"cat > a.txt <<'END'\\none\\nEND\\nnpm te`)).toEqual({ filePath: 'a.txt', append: false, content: 'one\n' });
+    expect(parsePartialHeredoc('{"command":"npm test -- --run && echo do')).toBeUndefined();
+    expect(parsePartialHeredoc(`{"command":"cat >> a.txt << 'EOF'\\nhalf a li`)).toBeUndefined();
+  });
+
+  it('saves the complete lines with write_file and asks for the rest with write_file', async () => {
+    const raw = `{"command":"cat >> index.html << 'EOF'\\n  { name: \\"color\\" },\\n  { name: \\"margin\\" },\\n  { name: \\"padd`;
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'w1', name: 'write_file', parameters: { file_path: 'index.html', content: '<!DOCTYPE html>\n<script>\nconst PROPS = [\n' } }] },
+      { stop_reason: 'length', tool_calls: [{ id: 't1', name: 'run_terminal', parameters: {}, invalidArguments: true, rawArguments: raw }] },
+      { tool_calls: [{ id: 'w2', name: 'write_file', parameters: { file_path: 'index.html', append: true, content: '  { name: "padding" },\n];\n</script>\n' } }] },
+      { content: 'Gata.' }
+    ]);
+    const thoughts: string[] = [];
+    const cb = callbacks({ onThinking: (text) => { thoughts.push(text); } });
+    await new ArzenoAgent(root, baseSettings({ autoApplyEdits: true, autoApproveTools: true }), [], [], { provider }).run('scrie datele', cb);
+    expect(fs.readFileSync(path.join(root, 'index.html'), 'utf8')).toBe('<!DOCTYPE html>\n<script>\nconst PROPS = [\n  { name: "color" },\n  { name: "margin" },\n  { name: "padding" },\n];\n</script>\n');
+    expect(thoughts.some((text) => text.includes('saving the 2 complete lines'))).toBe(true);
+    expect(lastMessageText(calls[2].request)).toContain('Do not write files through run_terminal');
+    expect(lastMessageText(calls[2].request)).toContain('append: true');
+    expect(cb.messages[cb.messages.length - 1]).toBe('Gata.');
+  });
+});
+
+describe('code drafted in the reasoning', () => {
+  it('is caught after 40 code lines', () => {
+    const code = (lines: number) => 'Plan.\n' + Array.from({ length: lines }, (_, i) => `  const value${i} = compute(${i}, 'some argument');`).join('\n');
+    const prose = '\nThen check the towers, the waves and the score before writing anything.'.repeat(40);
+    expect(detectRunawayReasoning(code(39) + prose, 12000)).toBeUndefined();
+    expect(detectRunawayReasoning(code(41) + prose, 12000)).toBe('code');
   });
 });
 

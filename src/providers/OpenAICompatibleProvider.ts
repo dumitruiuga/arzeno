@@ -17,11 +17,17 @@ export type ReasoningStyle = 'template' | 'openrouter' | 'none';
  * Progress of the tool call being streamed (the last one), so the UI can show "Writing index.html… 11K tokens"
  * instead of a bare "Thinking" while a model writes a large file into the arguments.
  */
-export function toolCallProgress(calls: Array<{ name: string; arguments: string } | undefined>): ToolCallProgress | undefined {
+export function toolCallProgress(calls: Array<{ id?: string; name: string; arguments: string } | undefined>): ToolCallProgress | undefined {
   const current = [...calls].reverse().find((call) => call?.name);
   if (!current) return undefined;
   const target = /"(?:file_path|path)"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(current.arguments)?.[1];
-  return { name: current.name, ...(target ? { target: target.replace(/\\(.)/g, '$1') } : {}), tokens: Math.ceil(current.arguments.length / 4) };
+  return {
+    name: current.name,
+    ...(target ? { target: target.replace(/\\(.)/g, '$1') } : {}),
+    tokens: Math.ceil(current.arguments.length / 4),
+    ...(current.id ? { id: current.id } : {}),
+    arguments: current.arguments
+  };
 }
 
 /**
