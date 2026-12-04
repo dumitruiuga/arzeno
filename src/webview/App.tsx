@@ -1154,6 +1154,8 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const decideAllModifiedFiles = (decision: 'kept' | 'undone') => {
     if (decision === 'undone') {
       pendingModifiedFiles.forEach((item) => onMessage({ type: 'undo-file-change', change: item.change }));
+    } else {
+      pendingModifiedFiles.forEach((item) => onMessage({ type: 'file-change-decision', change: item.change, decision: 'kept' }));
     }
     setTimeline((prev) => prev.map((item) => item.type === 'file-change' ? { ...item, decision } : item));
   };
@@ -1393,7 +1395,10 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
                 onMessage({ type: 'undo-file-change', change: item.change });
                 setTimeline((prev) => prev.map((entry) => entry.type === 'file-change' && entry.change.filePath === item.change.filePath ? { ...entry, decision: 'undone' } : entry));
               }}
-              onDecision={(decision) => setTimeline((prev) => prev.map((entry) => entry.type === 'file-change' && entry.change.filePath === item.change.filePath ? { ...entry, decision } : entry))}
+              onDecision={(decision) => {
+                onMessage({ type: 'file-change-decision', change: item.change, decision });
+                setTimeline((prev) => prev.map((entry) => entry.type === 'file-change' && entry.change.filePath === item.change.filePath ? { ...entry, decision } : entry));
+              }}
             />
           ) : (() => {
             const messageIndex = timeline.slice(0, index).filter((entry) => entry.type === 'message' && entry.role === 'user').length;

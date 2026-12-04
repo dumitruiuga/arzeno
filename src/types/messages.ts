@@ -45,7 +45,7 @@ export interface Conversation {
 export type ConversationEvent =
   | { type: 'message'; role: ConversationMessage['role']; content: string; streaming?: boolean; references?: PromptAttachment[]; metrics?: GenerationMetrics }
   | { type: 'tool'; tool: string; content: string }
-  | { type: 'file-change'; change: FileChange };
+  | { type: 'file-change'; change: FileChange; decision?: 'kept' | 'skipped' | 'undone' };
 
 /** What the About section shows: the running version, the newest release and what this host can do about it. */
 export interface UpdateInfo {
@@ -125,6 +125,7 @@ export type WebviewMessage =
   | { type: 'delete-conversation'; id: string }
   | { type: 'message-action'; action: 'delete' | 'fork'; role: 'user' | 'agent' | 'thinking'; content: string }
   | { type: 'undo-file-change'; change: FileChange }
+  | { type: 'file-change-decision'; change: FileChange; decision: 'kept' | 'skipped' | 'undone' }
   | { type: 'open-file'; filePath: string; line?: number }
   | { type: 'open-diff'; change: FileChange }
   | { type: 'stop-agent' }

@@ -976,6 +976,11 @@ export class ChatController {
 
       case 'undo-file-change':
         this.undoFileChange(message.change);
+        this.setFileChangeDecision(message.change, 'undone');
+        break;
+
+      case 'file-change-decision':
+        this.setFileChangeDecision(message.change, message.decision);
         break;
 
       case 'open-file':
@@ -991,6 +996,12 @@ export class ChatController {
   private undoFileChange(change: FileChange): void {
     const result = this.agent.undoChange(change);
     this.postMessage({ type: 'agent-message', role: 'agent', content: result.success ? result.output : `Undo failed: ${result.error}` });
+  }
+
+  /** Records the decision on every file-change event for this path (kept/skipped/undone) and persists it. */
+  private setFileChangeDecision(change: FileChange, decision: 'kept' | 'skipped' | 'undone'): void {
+    this.events = this.events.map((event) => event.type === 'file-change' && event.change.filePath === change.filePath ? { ...event, decision } : event);
+    this.persistConversation();
   }
 
   /** Resolves every approval, question and plan prompt that is still open (the run was stopped). */
