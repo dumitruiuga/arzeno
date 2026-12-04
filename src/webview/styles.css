@@ -487,9 +487,11 @@ kbd { padding: 1px 5px; border: 1px solid var(--border-strong); border-bottom-wi
 .composer-input { display: block; width: 100%; min-height: 40px; max-height: 50vh; padding: 10px 12px 4px; border: 0; outline: 0; resize: none; background: transparent; color: var(--text); font-size: 13px; line-height: 1.5; }
 .composer-input::placeholder { color: var(--text-3); }
 .composer-input:disabled { opacity: .6; }
-.composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px 6px; }
+.composer-bar { display: flex; align-items: flex-end; justify-content: space-between; gap: 6px; padding: 4px 6px 6px; }
 .composer-left, .composer-right { display: flex; align-items: center; gap: 2px; min-width: 0; }
-.composer-left { flex: 1 1 auto; }
+/* When the panel is narrow the left controls wrap onto a second row; the right group (with Send) never shrinks. */
+.composer-left { flex: 1 1 auto; flex-wrap: wrap; row-gap: 2px; }
+.composer-right { flex: none; }
 .composer-left .icon-btn, .composer-right .icon-btn { width: 28px; height: 28px; }
 .pill-select { position: relative; display: inline-flex; align-items: center; min-width: 0; height: 26px; margin-left: 2px; border-radius: var(--r-pill); color: var(--text-2); transition: background .15s, color .15s; }
 .pill-select:hover { background: var(--surface-2); color: var(--text); }
@@ -498,7 +500,7 @@ kbd { padding: 1px 5px; border: 1px solid var(--border-strong); border-bottom-wi
 .pill-select option { background: var(--bg); color: var(--text); }
 .pill-select .icon { position: absolute; right: 7px; pointer-events: none; opacity: .7; }
 .pill-select:not(.pill-model) { flex: 0 0 auto; }
-.pill-model { flex: 0 1 auto; max-width: 160px; }
+.pill-model { flex: 0 1 auto; min-width: 72px; max-width: 160px; }
 .pill-model select { width: 100%; }
 .approve-toggle { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 6px; border-radius: var(--r-pill); color: var(--text-3); transition: background .15s, color .15s; }
 .approve-toggle:hover { background: var(--surface-2); color: var(--text-2); }
@@ -507,7 +509,7 @@ kbd { padding: 1px 5px; border: 1px solid var(--border-strong); border-bottom-wi
 .approve-toggle-on { color: var(--yellow); }
 .approve-toggle-on .approve-switch { background: color-mix(in srgb, var(--yellow) 55%, transparent); }
 .approve-toggle-on .approve-switch span { background: #fff; transform: translateX(10px); }
-.send-button, .stop-button { display: grid; place-items: center; width: 30px; height: 30px; margin-left: 2px; border-radius: 50%; transition: transform .18s var(--spring), background .2s, opacity .2s, box-shadow .2s; }
+.send-button, .stop-button { display: grid; place-items: center; flex: none; width: 30px; height: 30px; min-width: 30px; aspect-ratio: 1; padding: 0; margin-left: 2px; border-radius: 50%; transition: transform .18s var(--spring), background .2s, opacity .2s, box-shadow .2s; }
 .send-button { background: var(--brand-gradient); color: #fff; box-shadow: 0 6px 16px -6px var(--brand-a); }
 .send-button:hover:not(:disabled) { transform: translateY(-1px) scale(1.04); box-shadow: 0 8px 20px -6px var(--brand-a); }
 .send-button:active:not(:disabled) { transform: scale(.92); }
