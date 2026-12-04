@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { LANGUAGE_OPTIONS, useI18n } from './i18n';
-import { guessVisionFromName, InstalledItem, StoreItem, AppSettings, ProviderConfig, McpServerConfig, PermissionRule, ProviderType, UpdateInfo } from '../types';
+import { guessVisionFromName, InstalledItem, StoreItem, AppSettings, ProviderConfig, McpServerConfig, PermissionRule, ProviderType, ReasoningMode, UpdateInfo } from '../types';
 
 type SettingsData = AppSettings;
 
@@ -61,6 +61,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
       streamResponses: true
       ,temperature: 0.2
       ,repeatPenalty: 1.1,
+      reasoning: 'auto',
       autoApproveTools: false
       ,permissionRules: []
       ,mcpServers: []
@@ -746,6 +747,22 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
             value={settings.repeatPenalty}
             onChange={(e) => setSettings((prev) => ({ ...prev, repeatPenalty: Number(e.target.value) }))}
           />
+        </label>
+
+        <label className="text-xs block">
+          {t('settings.reasoning')}
+          <select
+            className="settings-field"
+            value={settings.reasoning || 'auto'}
+            onChange={(e) => setSettings((prev) => ({ ...prev, reasoning: e.target.value as ReasoningMode }))}
+          >
+            <option value="auto">{t('settings.reasoningAuto')}</option>
+            <option value="off">{t('settings.reasoningOff')}</option>
+            <option value="low">{t('settings.reasoningLow')}</option>
+            <option value="medium">{t('settings.reasoningMedium')}</option>
+            <option value="high">{t('settings.reasoningHigh')}</option>
+          </select>
+          <small className="setting-hint setting-hint-block">{t('settings.reasoningHint')} {t('settings.reasoningNote')}</small>
         </label>
 
         <label className="text-xs flex items-center space-x-2 cursor-pointer">

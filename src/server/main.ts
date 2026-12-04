@@ -106,7 +106,7 @@ async function main(): Promise<void> {
 
   const storage = new ServerStorage(config.dataDir, config.secretKeyFile);
   const auth = new AuthService(config.dataDir, { accessTokenMinutes: config.accessTokenMinutes, sessionDays: config.sessionDays });
-  const hub = new ProjectHub({ projectsRoot: config.projectsRoot, storage, ownForAgent: own, watchPolling: /^(1|true|yes|on)$/i.test(process.env.ARZENO_WATCH_POLLING || '') });
+  const hub = new ProjectHub({ projectsRoot: config.projectsRoot, storage, ownForAgent: own, serverPort: config.port, watchPolling: /^(1|true|yes|on)$/i.test(process.env.ARZENO_WATCH_POLLING || '') });
   const maxUploadMb = Number(process.env.ARZENO_MAX_UPLOAD_MB) > 0 ? Number(process.env.ARZENO_MAX_UPLOAD_MB) : 100;
   const files = new FileService({ ownForAgent: own, maxUploadBytes: maxUploadMb * 1024 * 1024, trashRoot: path.join(config.projectsRoot, '.arzeno-trash') });
   const megabytes = (name: string, fallback: number) => (Number(process.env[name]) > 0 ? Number(process.env[name]) : fallback) * 1024 * 1024;

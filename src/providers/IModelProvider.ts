@@ -1,10 +1,10 @@
-import { ChatRequest, ChatCompletionResponse, GenerationMetrics, ProviderModel, ToolDefinition } from '../types';
+import { ChatRequest, ChatCompletionResponse, GenerationMetrics, ProviderModel, ToolCallProgress, ToolDefinition } from '../types';
 
 export interface IModelProvider {
   providerName: string;
   modelId: string;
   invokeAsync(request: ChatRequest, tools?: ToolDefinition[], signal?: AbortSignal): Promise<ChatCompletionResponse>;
-  invokeStreamAsync?(request: ChatRequest, tools: ToolDefinition[], onContent: (content: string, metrics?: GenerationMetrics, reasoning?: string) => void, signal?: AbortSignal): Promise<ChatCompletionResponse>;
+  invokeStreamAsync?(request: ChatRequest, tools: ToolDefinition[], onContent: (content: string, metrics?: GenerationMetrics, reasoning?: string, toolProgress?: ToolCallProgress) => void, signal?: AbortSignal): Promise<ChatCompletionResponse>;
   testConnectionAsync(): Promise<boolean>;
   listModelsAsync(): Promise<ProviderModel[]>;
   embedAsync?(input: string | string[], model?: string): Promise<number[][]>;

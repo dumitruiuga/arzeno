@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { ArzenoAgent, approvalScope, isAnnouncementOnly } from '../src/agent/arzeno/ArzenoAgent';
+import { ArzenoAgent, approvalScope, detectRunawayReasoning, isAnnouncementOnly, parsePartialWrite, runawayReasoningLimit } from '../src/agent/arzeno/ArzenoAgent';
 import { AgentCallbacks, ToolApprovalMeta } from '../src/agent/AgentEngine';
-import { AppSettings, ChatCompletionResponse, ChatRequest, ToolDefinition } from '../src/types';
+import { AppSettings, ChatCompletionResponse, ChatRequest, resolveContextWindow, ToolDefinition } from '../src/types';
+import { resolveFilePartLines, resolveOutputTokenBudget } from '../src/agent/arzeno/types';
 
 type Step = Partial<ChatCompletionResponse> | ((request: ChatRequest, tools: ToolDefinition[]) => Partial<ChatCompletionResponse>);
 
@@ -39,6 +40,7 @@ const baseSettings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
   streamResponses: false,
   temperature: 0.2,
   repeatPenalty: 1.1,
+  reasoning: 'auto',
   autoApproveTools: false,
   mcpServers: [],
   permissionRules: [],
@@ -77,7 +79,17 @@ describe('ArzenoAgent', () => {
     expect(system).toContain(`Working directory: ${root}`);
     expect(system).toContain('Always use tabs in this repo.');
     expect(system).toContain('# Task management');
+    const settings = baseSettings();
+    const partLines = resolveFilePartLines(resolveOutputTokenBudget(resolveContextWindow(settings).tokens));
+    expect(system).toContain(`in parts of at most ~${partLines} lines`);
     expect(calls[0].tools.map((tool) => tool.name)).toEqual(expect.arrayContaining(['read_file', 'edit_file', 'glob', 'grep', 'run_terminal', 'todo_write', 'task', 'ask_user']));
+  });
+
+  it('sizes the parts of a large file from the output budget', () => {
+    expect(resolveFilePartLines(16384)).toBe(650);
+    expect(resolveFilePartLines(8192)).toBe(350);
+    expect(resolveFilePartLines(2048)).toBe(150);
+    expect(resolveFilePartLines(32768)).toBe(1000);
   });
 
   it('runs read-only calls without prompting, records tool results, and edits after approval', async () => {
@@ -947,3 +959,206 @@ describe('the Stop button', () => {
     expect(Date.now() - started).toBeLessThan(1500);
   });
 });
+
+describe('replies cut off at the output limit', () => {
+  const lastText = (request: ChatRequest) => {
+    const last = request.messages[request.messages.length - 1];
+    return Array.isArray(last.content) ? last.content.map((part) => part.text || '').join('\n') : String(last.content);
+  };
+
+  it('does not run a tool call whose arguments were cut off, and asks for the file in parts', async () => {
+    const { provider, calls } = scriptedProvider([
+      { stop_reason: 'length', tool_calls: [{ id: 'w1', name: 'write_file', parameters: {}, invalidArguments: true }] },
+      { content: 'Am scris fișierul pe bucăți.' }
+    ]);
+    const cb = callbacks();
+    await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('scrie index.html', cb);
+    expect(calls.length).toBe(2);
+    expect(cb.logs.some(([tool]) => tool === 'write_file')).toBe(false);
+    const note = lastText(calls[1].request);
+    expect(note).toContain('cut off at the output limit');
+    expect(note).toContain('NOT executed');
+    expect(note).toContain('append: true');
+    expect(cb.messages[cb.messages.length - 1]).toBe('Am scris fișierul pe bucăți.');
+  });
+
+  it('asks again without reasoning when the whole limit went to thinking', async () => {
+    const { provider, calls } = scriptedProvider([
+      { stop_reason: 'length', content: '', reasoning: 'x'.repeat(40000) },
+      { content: 'Gata.' }
+    ]);
+    const cb = callbacks();
+    await new ArzenoAgent(root, baseSettings({ reasoning: 'medium' }), [], [], { provider }).run('fă jocul', cb);
+    expect(calls[0].request.reasoning).toBe('medium');
+    expect(calls[1].request.reasoning).toBe('off');
+    expect(lastText(calls[1].request)).toContain('spent it all on reasoning');
+    expect(cb.messages[cb.messages.length - 1]).toBe('Gata.');
+  });
+
+  it('runs the complete calls of a cut-off reply and still sends the note', async () => {
+    const { provider, calls } = scriptedProvider([
+      { stop_reason: 'length', tool_calls: [
+        { id: 'r1', name: 'read_file', parameters: { file_path: 'src/a.ts' } },
+        { id: 'w1', name: 'write_file', parameters: {}, invalidArguments: true }
+      ] },
+      { content: 'Done.' }
+    ]);
+    const cb = callbacks();
+    await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('read and write', cb);
+    expect(cb.logs.some(([tool]) => tool === 'read_file')).toBe(true);
+    expect(cb.logs.some(([tool]) => tool === 'write_file')).toBe(false);
+    const all = calls[1].request.messages.map((message) => typeof message.content === 'string' ? message.content : '').join('\n');
+    expect(all).toContain('The write_file call you were writing was incomplete');
+  });
+
+  it('stops with an explanation after repeated cut-offs instead of ending silently', async () => {
+    const cut = { stop_reason: 'length', content: '' };
+    const { provider, calls } = scriptedProvider([cut, cut, cut, cut, { content: 'unused' }]);
+    const cb = callbacks();
+    await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('fă jocul', cb);
+    expect(calls.length).toBe(4);
+    expect(cb.messages[cb.messages.length - 1]).toContain('cut off at the output limit');
+    expect(cb.messages[cb.messages.length - 1]).toContain('Reasoning');
+  });
+
+  it('says so when the model returns two empty replies', async () => {
+    const { provider } = scriptedProvider([{ content: '' }, { content: '' }]);
+    const cb = callbacks();
+    await new ArzenoAgent(root, baseSettings(), [], [], { provider }).run('fă ceva', cb);
+    expect(cb.messages[cb.messages.length - 1]).toContain('empty reply twice');
+  });
+});
+
+describe('runaway reasoning', () => {
+  it('detects long reasoning and code drafted in the thinking, not ordinary planning', () => {
+    expect(detectRunawayReasoning('word '.repeat(2000), 4000)).toBeUndefined();
+    expect(detectRunawayReasoning('x'.repeat(16004), 4000)).toBe('length');
+    const code = Array.from({ length: 250 }, (_, i) => `  const value${i} = compute(${i});`).join('\n');
+    expect(detectRunawayReasoning(`Plan first.\n${code}`, 12000)).toBe('code');
+    const prose = Array.from({ length: 200 }, (_, i) => `Step ${i}: think about the tower placement and enemy waves`).join('\n');
+    expect(detectRunawayReasoning(prose, 12000)).toBeUndefined();
+  });
+
+  it('scales the limit with the reasoning level', () => {
+    expect(runawayReasoningLimit(16000, 'low')).toBe(4800);
+    expect(runawayReasoningLimit(16000)).toBe(8000);
+    expect(runawayReasoningLimit(16000, 'high')).toBe(12000);
+    expect(runawayReasoningLimit(2048)).toBe(3000);
+  });
+
+  it('stops a streamed reply that drafts code in its thinking and retries with reasoning off', async () => {
+    const requests: ChatRequest[] = [];
+    const code = Array.from({ length: 150 }, (_, i) => `class Tower${i} { fire() { return ${i}; } }`).join('\n');
+    const provider = {
+      providerName: 'mock',
+      modelId: 'mock-model',
+      invokeAsync: vi.fn(async () => ({ content: 'unused', tool_calls: [], stop_reason: 'stop' })),
+      invokeStreamAsync: vi.fn(async (request: ChatRequest, _tools: ToolDefinition[], onContent: (content: string, metrics?: any, reasoning?: string) => void, signal?: AbortSignal) => {
+        requests.push({ ...request, messages: [...request.messages] });
+        if (requests.length === 1) {
+          // Streams the reasoning in chunks; the guard aborts the request part way.
+          let reasoning = '';
+          for (const line of code.split('\n')) {
+            if (signal?.aborted) throw new Error('Request aborted.');
+            reasoning += `${line}\n`;
+            onContent('', undefined, reasoning);
+            await Promise.resolve();
+          }
+          return { content: 'should not get here', tool_calls: [], stop_reason: 'stop' };
+        }
+        onContent('Gata.');
+        return { content: 'Gata.', tool_calls: [], stop_reason: 'stop' };
+      }),
+      testConnectionAsync: vi.fn(async () => true),
+      listModelsAsync: vi.fn(async () => [])
+    };
+    const thoughts: string[] = [];
+    const updates: Array<{ text: string; streaming?: boolean }> = [];
+    const cb = callbacks({ onThinking: (text, streaming) => { thoughts.push(text); updates.push({ text, streaming }); } });
+    await new ArzenoAgent(root, baseSettings({ streamResponses: true }), [], [], { provider: provider as any }).run('fă jocul', cb);
+    // The stopped reasoning is closed (a final update with its text) before the note, so it is kept and shown.
+    const stopNote = updates.findIndex((update) => update.text.startsWith("Stopped the model's reasoning"));
+    const lastStreamed = updates.filter((update) => update.streaming).pop();
+    expect(lastStreamed?.text).toContain('class Tower');
+    expect(updates[stopNote - 1]).toEqual({ text: lastStreamed!.text, streaming: false });
+    expect(requests.length).toBe(2);
+    expect(requests[0].reasoning).toBe('auto');
+    expect(requests[1].reasoning).toBe('off');
+    const note = String(requests[1].messages[requests[1].messages.length - 1].content);
+    expect(note).toContain('writing code in its thinking');
+    expect(thoughts.some((text) => text.startsWith('Stopped the model’s reasoning') || text.startsWith("Stopped the model's reasoning"))).toBe(true);
+    expect(cb.messages[cb.messages.length - 1]).toBe('Gata.');
+  });
+});
+
+describe('tool call progress', () => {
+  it('forwards what the model is writing, throttled, and clears it when the reply ends', async () => {
+    const seen: Array<{ name: string; target?: string; tokens: number } | undefined> = [];
+    const provider = {
+      providerName: 'mock',
+      modelId: 'mock-model',
+      invokeAsync: vi.fn(async () => ({ content: 'unused', tool_calls: [], stop_reason: 'stop' })),
+      invokeStreamAsync: vi.fn(async (_request: ChatRequest, _tools: ToolDefinition[], onContent: (content: string, metrics?: any, reasoning?: string, progress?: any) => void) => {
+        for (let tokens = 10; tokens <= 1000; tokens += 10) onContent('', undefined, '', { name: 'write_file', target: 'index.html', tokens });
+        onContent('Gata.');
+        return { content: 'Gata.', tool_calls: [], stop_reason: 'stop' };
+      }),
+      testConnectionAsync: vi.fn(async () => true),
+      listModelsAsync: vi.fn(async () => [])
+    };
+    await new ArzenoAgent(root, baseSettings({ streamResponses: true }), [], [], { provider: provider as any }).run('scrie', callbacks({ onToolProgress: (progress) => { seen.push(progress); } }));
+    expect(seen[0]).toEqual({ name: 'write_file', target: 'index.html', tokens: 10 });
+    expect(seen.length).toBeLessThan(15);
+    expect(seen[seen.length - 1]).toBeUndefined();
+  });
+});
+
+describe('salvaging a write_file cut off at the output limit', () => {
+  it('reads the path, the append flag and the complete lines of cut-off arguments', () => {
+    expect(parsePartialWrite('{"file_path":"index.html","content":"<html>\\n<body>\\n<canv')).toEqual({ filePath: 'index.html', append: false, content: '<html>\n<body>\n' });
+    expect(parsePartialWrite('{"file_path":"a.js","append":true,"content":"const s = \\"x\\";\\n\\u00e9t\\u00e9\\nlet y')).toEqual({ filePath: 'a.js', append: true, content: 'const s = "x";\nété\n' });
+    // Cut inside an escape: what came before it is kept up to the last full line.
+    expect(parsePartialWrite('{"file_path":"a.js","content":"one\\ntwo\\')).toEqual({ filePath: 'a.js', append: false, content: 'one\n' });
+    // No complete line, no path, or no content yet: nothing to save.
+    expect(parsePartialWrite('{"file_path":"a.js","content":"half a line')).toBeUndefined();
+    expect(parsePartialWrite('{"content":"a\\nb\\n')).toBeUndefined();
+    expect(parsePartialWrite('{"file_path":"a.js"')).toBeUndefined();
+  });
+
+  it('saves the complete lines, asks the model to append the rest, and appends the next part', async () => {
+    const raw = '{"file_path":"game.html","content":"<!DOCTYPE html>\\n<html>\\n<script>\\nclass Game {\\n  constructor() {\\n    this.gold = 2';
+    const { provider, calls } = scriptedProvider([
+      { stop_reason: 'length', tool_calls: [{ id: 'w1', name: 'write_file', parameters: {}, invalidArguments: true, rawArguments: raw }] },
+      { tool_calls: [{ id: 'w2', name: 'write_file', parameters: { file_path: 'game.html', append: true, content: '    this.gold = 200;\n  }\n}\n</script>\n</html>\n' } }] },
+      { content: 'Gata.' }
+    ]);
+    const thoughts: string[] = [];
+    const cb = callbacks({ onThinking: (text) => { thoughts.push(text); } });
+    await new ArzenoAgent(root, baseSettings({ autoApplyEdits: true, autoApproveTools: true }), [], [], { provider }).run('scrie jocul', cb);
+    const file = fs.readFileSync(path.join(root, 'game.html'), 'utf8');
+    expect(file).toBe('<!DOCTYPE html>\n<html>\n<script>\nclass Game {\n  constructor() {\n    this.gold = 200;\n  }\n}\n</script>\n</html>\n');
+    expect(thoughts.some((text) => text.includes('saving the 5 complete lines'))).toBe(true);
+    const all = calls[1].request.messages.map((message) => typeof message.content === 'string' ? message.content : '').join('\n');
+    expect(all).toContain('the file is INCOMPLETE');
+    expect(all).toContain('append: true');
+    expect(all).toContain('  constructor() {');
+    expect(cb.messages[cb.messages.length - 1]).toBe('Gata.');
+  });
+
+  it('does not replace a salvaged file with a cut-off continuation written without append', async () => {
+    const first = '{"file_path":"g.js","content":"part one\\nline two\\nline thr';
+    const second = '{"file_path":"g.js","content":"continuation\\nmore\\nand mo';
+    const { provider, calls } = scriptedProvider([
+      { stop_reason: 'length', tool_calls: [{ id: 'w1', name: 'write_file', parameters: {}, invalidArguments: true, rawArguments: first }] },
+      { stop_reason: 'length', tool_calls: [{ id: 'w2', name: 'write_file', parameters: {}, invalidArguments: true, rawArguments: second }] },
+      { content: 'Stop.' }
+    ]);
+    await new ArzenoAgent(root, baseSettings({ autoApplyEdits: true, autoApproveTools: true }), [], [], { provider }).run('scrie', callbacks());
+    expect(fs.readFileSync(path.join(root, 'g.js'), 'utf8')).toBe('part one\nline two\n');
+    expect(lastMessageText(calls[2].request)).toContain('NOT executed');
+  });
+});
+
+function lastMessageText(request: ChatRequest): string {
+  return request.messages.map((message) => typeof message.content === 'string' ? message.content : '').join('\n');
+}

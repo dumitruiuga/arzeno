@@ -9,6 +9,8 @@ const ro: Translation = {
   'status.idle': 'Pregătit',
   'status.working': 'Se lucrează…',
   'status.error': 'Eroare',
+  'status.writingFile': 'Scrie {file}',
+  'status.writingTool': 'Pregătește {tool}',
 
   // Header
   'search.title': 'Caută în spațiul de lucru',
@@ -35,6 +37,8 @@ const ro: Translation = {
   'reference.attachedReferences': 'Referințe atașate',
   'reference.viewPastedText': 'Vizualizează textul lipit',
   'thinking': 'Se gândește',
+  'thinking.tokens': '{count} tokeni',
+  'thinking.open': 'Click pentru a citi tot raționamentul',
 
   // Context stats
   'ctx.k': '{k}K ctx',
@@ -228,6 +232,16 @@ const ro: Translation = {
   'settings.timeout': 'Timp limită (secunde)',
   'settings.temperature': 'Temperatură',
   'settings.repeatPenalty': 'Pedepsire pentru repetiție',
+  'settings.reasoning': 'Raționament',
+  'settings.reasoningHint': 'Cât gândește modelul înainte să răspundă. Mai mult raționament ajută la probleme grele, dar e mai lent, iar modelele locale pot consuma pe el toată limita de ieșire.',
+  'settings.reasoningAuto': 'Implicit (serverul decide)',
+  'settings.reasoningOff': 'Oprit',
+  'settings.reasoningLow': 'Redus',
+  'settings.reasoningMedium': 'Mediu',
+  'settings.reasoningHigh': 'Ridicat',
+  'settings.reasoningRecommended': 'Recomandat',
+  'settings.reasoningSlow': 'mult mai lent',
+  'settings.reasoningNote': 'Se trimite serverelor locale (llama.cpp, vLLM) și la OpenRouter; modelele fără comutator de raționament îl ignoră.',
   'settings.autoApplyEdits': 'Aplică automat modificările',
   'settings.streamResponses': 'Răspunsuri streaming',
   'settings.save': 'Salvează setările',

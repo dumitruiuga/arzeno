@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { browserActionHost, browserActionKind, describeBrowserCall } from '../src/agent/browser/BrowserTool';
+import { browserActionHost, browserActionKind, describeBrowserCall, reservedPortOf, runBrowserAction } from '../src/agent/browser/BrowserTool';
+import { buildSystemPrompt } from '../src/agent/arzeno/ArzenoSystemPrompt';
 import { jpegSize } from '../src/agent/browser/BrowserSession';
 
 describe('browser tool approvals', () => {
@@ -23,5 +24,34 @@ describe('browser tool approvals', () => {
     // SOI, APP0 (length 16), SOF0 with height 600 and width 800.
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, ...new Array(14).fill(0), 0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x03, 0x20, 0x03]);
     expect(jpegSize(jpeg)).toEqual({ width: 800, height: 600 });
+  });
+});
+
+describe("the app's own server port", () => {
+  it('finds the reserved port in local URLs, with or without a scheme', () => {
+    expect(reservedPortOf('localhost:8765/index.html', [8765])).toBe(8765);
+    expect(reservedPortOf('http://127.0.0.1:8765/', [8765])).toBe(8765);
+    expect(reservedPortOf('http://[::1]:8765', [8765])).toBe(8765);
+    expect(reservedPortOf('http://localhost:8000/index.html', [8765])).toBeUndefined();
+    expect(reservedPortOf('https://example.com:8765/', [8765])).toBeUndefined();
+    expect(reservedPortOf('file:///projects/game/index.html', [8765])).toBeUndefined();
+    expect(reservedPortOf('http://localhost/', [80])).toBe(80);
+    expect(reservedPortOf('localhost:8765', [])).toBeUndefined();
+  });
+
+  it('does not open it, also inside a batch, and tells the model what to do instead', async () => {
+    const result = await runBrowserAction({ action: 'open', url: 'localhost:8765/index.html' }, { reservedPorts: [8765] });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Arzeno server you run in');
+    expect(result.error).toContain('file:///');
+    const batch = await runBrowserAction({ action: 'batch', steps: [{ action: 'open', url: 'http://localhost:8765' }] }, { reservedPorts: [8765] });
+    expect(batch.success).toBe(false);
+    expect(batch.error).toContain('Arzeno server you run in');
+  });
+
+  it('names it in the system prompt only when the host has one', () => {
+    const base = { projectRoot: process.cwd(), model: 'm', shell: 'bash', mode: 'agent', toolNames: ['run_terminal', 'browser'], skillsCatalog: '', projectInstructions: '' };
+    expect(buildSystemPrompt({ ...base, reservedPorts: [8765] })).toContain('Reserved ports: 8765 on this machine is the Arzeno server you run in');
+    expect(buildSystemPrompt(base)).not.toContain('Reserved ports');
   });
 });

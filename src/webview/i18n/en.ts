@@ -11,6 +11,8 @@ const en: Translation = {
   'status.idle': 'Ready',
   'status.working': 'Working…',
   'status.error': 'Error',
+  'status.writingFile': 'Writing {file}',
+  'status.writingTool': 'Preparing {tool}',
 
   // Header
   'search.title': 'Search workspace',
@@ -37,6 +39,8 @@ const en: Translation = {
   'reference.attachedReferences': 'Attached references',
   'reference.viewPastedText': 'View pasted text',
   'thinking': 'Thinking',
+  'thinking.tokens': '{count} tokens',
+  'thinking.open': 'Click to read the whole reasoning',
 
   // Context stats
   'ctx.k': '{k}K ctx',
@@ -185,6 +189,16 @@ const en: Translation = {
   'settings.timeout': 'Timeout (seconds)',
   'settings.temperature': 'Temperature',
   'settings.repeatPenalty': 'Repeat penalty',
+  'settings.reasoning': 'Reasoning',
+  'settings.reasoningHint': 'How much the model thinks before it answers. More thinking can help hard problems, but it is slower and local models can spend the whole output limit on it.',
+  'settings.reasoningAuto': 'Server default',
+  'settings.reasoningOff': 'Off',
+  'settings.reasoningLow': 'Low',
+  'settings.reasoningMedium': 'Medium',
+  'settings.reasoningHigh': 'High',
+  'settings.reasoningRecommended': 'Recommended',
+  'settings.reasoningSlow': 'much slower',
+  'settings.reasoningNote': 'Sent to local servers (llama.cpp, vLLM) and OpenRouter; models without a reasoning switch ignore it.',
   'settings.autoApplyEdits': 'Auto-apply edits',
   'settings.streamResponses': 'Stream model responses',
   'settings.save': 'Save Settings',

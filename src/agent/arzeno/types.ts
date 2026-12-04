@@ -1,5 +1,5 @@
 import { IModelProvider } from '../../providers/IModelProvider';
-import { ChatMode, FileChange, GenerationMetrics, ToolCall, ToolDefinition } from '../../types';
+import { ChatMode, FileChange, GenerationMetrics, ToolCall, ToolCallProgress, ToolDefinition } from '../../types';
 
 /** Result of one tool call, as returned to the model and shown in the chat. */
 export interface ToolResult {
@@ -17,6 +17,8 @@ export interface AgentCallbacks {
   onAgentMessage?: (content: string, streaming?: boolean, metrics?: GenerationMetrics) => void;
   onMetrics?: (metrics: GenerationMetrics) => void;
   onThinking?: (content: string, streaming?: boolean) => void;
+  /** The tool call the model is still writing (streaming), or undefined once the reply is complete. */
+  onToolProgress?: (progress: ToolCallProgress | undefined) => void;
   onToolLog?: (tool: string, content: string, filePath?: string) => void;
   onFileChange?: (change: FileChange) => void;
   onStatus?: (status: 'thinking' | 'tool' | 'idle' | 'error') => void;
@@ -60,9 +62,21 @@ export interface ArzenoAgentOptions {
   otherProjects?: () => Array<{ name: string; path: string }>;
   /** Owner of the background commands it starts: a sub-agent gets its parent's, so Stop ends them all. */
   shellOwner?: string;
+  /** Ports the app's own server listens on (the web server): the agent must not start servers on them or open them. */
+  reservedPorts?: number[];
 }
 
 /** Output budget for one model reply: a quarter of the context window, between 2K and 32K tokens. */
 export function resolveOutputTokenBudget(contextTokens: number): number {
   return Math.min(Math.max(2048, Math.floor(contextTokens * 0.25)), 32768);
+}
+
+/**
+ * The most lines the model is asked to write in one write_file call when it writes a large file in parts:
+ * about 40% of its output budget at ~10 tokens a line (the rest is left for its reasoning and for long
+ * lines), rounded to 50, between 150 and 1000 (a larger part loses more when it is cut off, and makes a
+ * diff too long to review). 650 lines for a 16K budget (a 64K context).
+ */
+export function resolveFilePartLines(outputTokens: number): number {
+  return Math.min(1000, Math.max(150, Math.round((outputTokens * 0.4) / 10 / 50) * 50));
 }

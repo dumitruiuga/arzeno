@@ -1,4 +1,4 @@
-import { FileChange, GenerationMetrics, PromptAttachment, WorkspaceFileEntry } from './chat';
+import { FileChange, GenerationMetrics, PromptAttachment, ToolCallProgress, WorkspaceFileEntry } from './chat';
 import { AppSettings, ChatMode, ProviderConfig, ProviderModel } from './settings';
 
 export type StoreItemKind = 'skill' | 'agent';
@@ -68,6 +68,7 @@ export interface UpdateInfo {
 export type ExtensionMessage =
   | { type: 'agent-message'; role: 'user' | 'agent' | 'thinking'; content: string; streaming?: boolean; metrics?: GenerationMetrics }
   | { type: 'generation-metrics'; metrics: GenerationMetrics }
+  | { type: 'tool-progress'; progress?: ToolCallProgress }
   | { type: 'agent-status'; status: AgentStatus }
   | { type: 'tool-log'; tool: string; content: string }
   | { type: 'approval-request'; id: string; fileName: string; oldContent: string; newContent: string; toolName?: string; description?: string; hasPreview?: boolean; created?: boolean; parameters?: Record<string, unknown>; scopeKey?: string; scopeLabel?: string }

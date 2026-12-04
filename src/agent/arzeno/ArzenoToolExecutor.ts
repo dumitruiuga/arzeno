@@ -73,6 +73,8 @@ export interface ArzenoToolExecutorOptions {
   otherProjects?: () => ProjectRef[];
   /** Tags the background commands this agent starts (its conversation), so Stop can end exactly those. */
   shellOwner?: string;
+  /** Ports of the app's own server: the browser tool does not open them. */
+  reservedPorts?: number[];
 }
 
 export interface ProjectRef { name: string; path: string }
@@ -100,6 +102,8 @@ export class ArzenoToolExecutor {
   private readonly readState = new Map<string, ReadRecord>();
   private readonly backgroundShells: BackgroundShellManager;
   private todos: TodoItem[] = [];
+  /** Files this agent wrote with write_file: a write to one of them that starts differently is its next part. */
+  private readonly writtenFiles = new Set<string>();
 
   constructor(projectRoot: string, _settings: AppSettings | undefined, private readonly options: ArzenoToolExecutorOptions = {}) {
     this.root = path.resolve(projectRoot);
@@ -143,7 +147,7 @@ export class ArzenoToolExecutor {
           if (isImageFile(this.pathParam(p)) || isDocumentFile(this.pathParam(p))) return await this.readMediaFile(this.pathParam(p), p.offset ?? p.start_line, p.limit);
           return this.readFile(this.pathParam(p), p.offset ?? p.start_line, p.limit ?? (Number.isInteger(p.end_line) && Number.isInteger(p.start_line) ? p.end_line - p.start_line + 1 : p.end_line));
         case 'write_file':
-          return this.writeFile(this.pathParam(p), p.content);
+          return this.writeFile(this.pathParam(p), p.content, p.append === true);
         case 'edit_file':
           return this.editFile(this.pathParam(p), [{ old_string: p.old_string, new_string: p.new_string, replace_all: p.replace_all === true }]);
         case 'multi_replace_string_in_file':
@@ -165,7 +169,7 @@ export class ArzenoToolExecutor {
         case 'web_fetch':
           return await this.webFetch(p.url, p.prompt, signal);
         case 'browser':
-          return await runBrowserAction(p);
+          return await runBrowserAction(p, { reservedPorts: this.options.reservedPorts });
         case 'delete_file':
           return this.deleteFile(this.pathParam(p));
         case 'write_temp_file':
@@ -409,7 +413,7 @@ export class ArzenoToolExecutor {
     }
   }
 
-  writeFile(filePath: string, content: unknown): ToolResult {
+  writeFile(filePath: string, content: unknown, append = false): ToolResult {
     if (typeof content !== 'string') return { success: false, output: '', error: 'content must be a string.' };
     const absolutePath = this.resolve(filePath);
     this.assertWritable(absolutePath);
@@ -421,18 +425,44 @@ export class ArzenoToolExecutor {
       if (staleness) return { success: false, output: '', error: staleness, filePath };
       oldContent = fs.readFileSync(absolutePath, 'utf8');
     }
-    const firstNewFolder = fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-    fs.writeFileSync(absolutePath, content, 'utf8');
-    if (!existed) claimForAgent(absolutePath, firstNewFolder);
-    this.rememberRead(absolutePath);
     const relative = this.relative(absolutePath);
-    const change: FileChange = { filePath: relative, oldContent, newContent: content, created: !existed };
+    const continued = existed && !append && this.isNextPart(absolutePath, oldContent, content);
+    if ((append || continued) && endsWithPart(oldContent, content)) {
+      // The same part sent again (a retry after a cut or an error): adding it twice would duplicate code.
+      return { success: true, output: `${relative} already ends with this content; nothing was added. It has ${lineTotal(oldContent)} lines and ends with:\n${lastLines(oldContent, 4)}`, filePath: relative };
+    }
+    const newContent = append || continued ? appendText(oldContent, content) : content;
+    const firstNewFolder = fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+    fs.writeFileSync(absolutePath, newContent, 'utf8');
+    if (!existed) claimForAgent(absolutePath, firstNewFolder);
+    this.writtenFiles.add(absolutePath);
+    this.rememberRead(absolutePath);
+    const change: FileChange = { filePath: relative, oldContent, newContent, created: !existed };
+    const lineCount = newContent.split(/\r?\n/).length;
+    const added = content.split(/\r?\n/).length;
     return {
       success: true,
-      output: existed ? `The file ${relative} has been overwritten (${content.split(/\r?\n/).length} lines).` : `File created successfully at: ${relative}`,
+      output: continued
+        ? `${relative} already had ${lineTotal(oldContent)} lines you wrote, starting with "${firstLine(oldContent).slice(0, 80)}", and this content starts differently ("${firstLine(content).slice(0, 80)}"), so it was added to the end as the next part (${added} lines): the file now has ${lineCount} lines and ends with:\n${lastLines(newContent, 6)}\n`
+          + `Write the next part the same way. To replace the whole file instead, write a complete version that starts like the file does, or delete the file first.`
+        : append
+          ? `Appended ${added} lines to ${relative}; it now has ${lineCount} lines and ends with:\n${lastLines(newContent, 6)}`
+          : existed ? `The file ${relative} has been overwritten (${lineCount} lines).` : `File created successfully at: ${relative}`,
       filePath: relative,
       change
     };
+  }
+
+  /**
+   * A model writing a large file in parts often leaves out append: true (some never write that argument at
+   * all), and each part would then replace the one before. A write_file to a file this agent wrote, whose
+   * content does not start like the file does, is taken as the file's next part and added to its end. A
+   * rewrite that starts like the file (a whole new version) replaces it as usual.
+   */
+  private isNextPart(absolutePath: string, oldContent: string, content: string): boolean {
+    if (!this.writtenFiles.has(absolutePath)) return false;
+    const oldStart = firstLine(oldContent);
+    return !!oldStart && oldStart !== firstLine(content);
   }
 
   /**
@@ -448,7 +478,8 @@ export class ArzenoToolExecutor {
       const oldContent = exists ? fs.readFileSync(absolutePath, 'utf8') : '';
       switch (toolCall.name) {
         case 'write_file':
-          return typeof p.content === 'string' ? { filePath: relative, oldContent, newContent: p.content, created: !exists } : undefined;
+          if (typeof p.content !== 'string') return undefined;
+          return { filePath: relative, oldContent, newContent: p.append === true || (exists && this.isNextPart(absolutePath, oldContent, p.content)) ? appendText(oldContent, p.content) : p.content, created: !exists };
         case 'delete_file':
           return exists ? { filePath: relative, oldContent, newContent: '', created: false } : undefined;
         case 'edit_file':
@@ -975,6 +1006,38 @@ export function countOccurrences(haystack: string, needle: string): number {
     index = haystack.indexOf(needle, index + needle.length);
   }
   return count;
+}
+
+/** Appends a part to a file, starting it on a new line when the file does not end with one. */
+export function appendText(existing: string, part: string): string {
+  if (!existing) return part;
+  return existing.endsWith('\n') || part.startsWith('\n') ? existing + part : `${existing}\n${part}`;
+}
+
+/** How many lines a file has, not counting the empty one after a final newline. */
+function lineTotal(content: string): number {
+  return content.replace(/\r?\n$/, '').split(/\r?\n/).length;
+}
+
+/**
+ * Whether the file already ends with this part (whitespace at the ends ignored), so adding it would repeat it.
+ * Only a part of a few lines counts: a short one, such as a closing brace, can rightly be added again.
+ */
+function endsWithPart(existing: string, part: string): boolean {
+  const tail = part.trim();
+  return tail.length >= 80 && tail.split(/\r?\n/).length >= 3 && existing.trimEnd().endsWith(tail);
+}
+
+/** The first line that is not blank, trimmed. */
+function firstLine(content: string): string {
+  return content.split(/\r?\n/).find((line) => line.trim())?.trim() || '';
+}
+
+/** The last lines of a file, numbered like cat -n. */
+export function lastLines(content: string, count: number): string {
+  const lines = content.replace(/\r?\n$/, '').split(/\r?\n/);
+  const start = Math.max(0, lines.length - count);
+  return lines.slice(start).map((line, index) => `${String(start + index + 1).padStart(6)}\t${line}`).join('\n');
 }
 
 function snippetAround(content: string, characterIndex: number, contextLines = 4): string {

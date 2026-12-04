@@ -126,8 +126,38 @@ function elementTarget(parameters: Record<string, any>, allowText: boolean): Ele
 
 const hasPoint = (parameters: Record<string, any>) => Number.isFinite(Number(parameters.x)) && Number.isFinite(Number(parameters.y)) && parameters.x !== undefined && parameters.y !== undefined;
 
-export async function runBrowserAction(parameters: Record<string, any>): Promise<ToolResult> {
-  if (parameters.action === 'batch') return runBatch(Array.isArray(parameters.steps) ? parameters.steps : []);
+export interface BrowserActionOptions {
+  /** Ports of the app's own server on this machine: opening them would show the agent the app itself. */
+  reservedPorts?: number[];
+}
+
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1']);
+
+/**
+ * The reserved port a URL points at on this machine, if any: the app's own server, which the model sometimes
+ * opens by mistake (it starts a test server on the same port, that fails, and it opens the URL anyway).
+ */
+export function reservedPortOf(url: string, reservedPorts: number[] = []): number | undefined {
+  if (reservedPorts.length === 0) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? url : `http://${url}`);
+  } catch {
+    return undefined;
+  }
+  if (!/^(https?|wss?):$/.test(parsed.protocol) || !LOCAL_HOSTS.has(parsed.hostname.toLowerCase())) return undefined;
+  const port = Number(parsed.port || (/^(https|wss):$/.test(parsed.protocol) ? 443 : 80));
+  return reservedPorts.includes(port) ? port : undefined;
+}
+
+export async function runBrowserAction(parameters: Record<string, any>, options: BrowserActionOptions = {}): Promise<ToolResult> {
+  if (parameters.action === 'batch') return runBatch(Array.isArray(parameters.steps) ? parameters.steps : [], options);
+  if (parameters.action === 'open' && parameters.url) {
+    const port = reservedPortOf(String(parameters.url), options.reservedPorts);
+    if (port) {
+      return { success: false, output: '', error: `Not opened: port ${port} on this machine is the Arzeno server you run in, not a server you started, so it would show Arzeno's own sign-in page. Serve your page on another port (for example python3 -m http.server 8000 in the project folder, then open localhost:8000/index.html), or open a static page as file:///absolute/path/index.html.` };
+    }
+  }
   const result = await runOne(parameters);
   if (result.success && parameters.screenshot === true && parameters.action !== 'screenshot' && parameters.action !== 'zoom') {
     try {
@@ -139,13 +169,13 @@ export async function runBrowserAction(parameters: Record<string, any>): Promise
 }
 
 /** Runs steps in order and stops at the first failure; the output lists what each step did. */
-async function runBatch(steps: Array<Record<string, any>>): Promise<ToolResult> {
+async function runBatch(steps: Array<Record<string, any>>, options: BrowserActionOptions): Promise<ToolResult> {
   if (steps.length === 0) return { success: false, output: '', error: 'batch needs steps: [{action, ...}, ...].' };
   if (steps.some((step) => step?.action === 'batch')) return { success: false, output: '', error: 'A batch cannot contain another batch.' };
   const parts: string[] = [];
   const images: NonNullable<ToolResult['images']> = [];
   for (const [index, step] of steps.slice(0, 25).entries()) {
-    const result = await runBrowserAction(step || {});
+    const result = await runBrowserAction(step || {}, options);
     images.push(...(result.images || []));
     if (!result.success) {
       parts.push(`${index + 1}. ${step?.action}: FAILED — ${result.error}`);

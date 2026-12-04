@@ -17,13 +17,13 @@ export class ProviderFactory {
 
     switch (config.type) {
       case 'OpenAI':
-        return new OpenAICompatibleProvider(config.baseUrl || 'https://api.openai.com/v1', config.model, config.apiKey, settings.timeoutSeconds);
+        return new OpenAICompatibleProvider(config.baseUrl || 'https://api.openai.com/v1', config.model, config.apiKey, settings.timeoutSeconds, 'none');
       case 'Anthropic':
-        return new OpenAICompatibleProvider(config.baseUrl || 'https://api.anthropic.com/v1', config.model, config.apiKey, settings.timeoutSeconds);
+        return new OpenAICompatibleProvider(config.baseUrl || 'https://api.anthropic.com/v1', config.model, config.apiKey, settings.timeoutSeconds, 'none');
       case 'OpenRouter':
         return new OpenRouterProvider(config.baseUrl, config.model, config.apiKey, settings.timeoutSeconds);
       case 'GoogleGemini':
-        return new OpenAICompatibleProvider(config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta/openai', config.model, config.apiKey, settings.timeoutSeconds);
+        return new OpenAICompatibleProvider(config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta/openai', config.model, config.apiKey, settings.timeoutSeconds, 'none');
       case 'OpenAICompatible':
       default:
         return new OpenAICompatibleProvider(config.baseUrl || 'http://localhost:11434/v1', config.model, config.apiKey, settings.timeoutSeconds);

@@ -1,10 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { SkillStore } from '../SkillStore';
-import { AgentCallbacks, ArzenoAgentOptions, resolveOutputTokenBudget, ToolApprovalMeta, ToolResult } from './types';
+import { AgentCallbacks, ArzenoAgentOptions, resolveFilePartLines, resolveOutputTokenBudget, ToolApprovalMeta, ToolResult } from './types';
 import { IModelProvider } from '../../providers/IModelProvider';
 import { ProviderFactory } from '../../providers/ProviderFactory';
-import { AppSettings, ChatCompletionResponse, ChatMessage, ChatMode, ConversationEvent, ConversationMessage, FileChange, GenerationMetrics, PromptAttachment, ToolCall, ToolDefinition, resolveContextWindow, resolveModelVision } from '../../types';
+import { AppSettings, ChatCompletionResponse, ChatMessage, ChatMode, ChatRequest, ToolCallProgress, ConversationEvent, ConversationMessage, FileChange, GenerationMetrics, PromptAttachment, ToolCall, ToolDefinition, resolveContextWindow, resolveModelVision } from '../../types';
 import { prepareImagesForModel, toolImagesMessage } from './ImageContext';
 import { browserActionHost, browserActionKind, describeBrowserCall } from '../browser/BrowserTool';
 import { estimateTokens } from '../../utils/TokenCounter';
@@ -34,6 +34,8 @@ export const SUBAGENT_MESSAGE_TOOL = 'subagent_message';
 const EXPLORE_MAX_STEPS = 30;
 /** Reminders sent when the model only announces its next step instead of calling a tool. */
 const MAX_ANNOUNCEMENT_NUDGES = 2;
+/** Replies cut off at the output limit (finish_reason "length") that are retried before the run stops with an explanation. */
+const MAX_LENGTH_RECOVERIES = 3;
 const CLEARED_MARKER = '[Cleared to save context]';
 const CLEARED_TOOL_RESULT = `${CLEARED_MARKER} This older tool result is no longer needed: it belongs to an earlier, finished request or was superseded by a newer identical call.`;
 const MAX_REPEATED_READS = 8;
@@ -84,6 +86,7 @@ export class ArzenoAgent {
   private readonly otherProjects?: () => Array<{ name: string; path: string }>;
   /** The conversation's tag on background commands (sub-agents share it). */
   private readonly shellOwner: string;
+  private readonly reservedPorts: number[];
   /** Resolved by stop(): a parent waiting for its sub-agents stops waiting at once. */
   private readonly stopWaiters = new Set<() => void>();
   private readonly subagentType?: SubagentType;
@@ -116,6 +119,8 @@ export class ArzenoAgent {
   /** Identical-call tracking: how often a call returned the same result, and which tool message holds it. */
   private readonly callCounts = new Map<string, { count: number; lastResult: string; toolCallId: string }>();
   private consecutiveFailures = 0;
+  /** Files saved from a write_file cut off at the output limit: incomplete until the model appends the rest. */
+  private readonly salvagedFiles = new Set<string>();
   private completedTurns = 0;
   private lastKnownConversationLength = -1;
   private lastMetrics?: GenerationMetrics;
@@ -139,6 +144,7 @@ export class ArzenoAgent {
     this.otherProjects = options.otherProjects;
     this.shellOwner = options.shellOwner || options.conversationId || `agent-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     this.subagentType = options.subagentType;
+    this.reservedPorts = options.reservedPorts || [];
     this.provider = options.provider || ProviderFactory.createProvider(settings);
     const builtInNames = new Set(ARZENO_TOOL_SCHEMAS.map((tool) => tool.name));
     this.additionalTools = (options.additionalTools || []).filter((tool) => !builtInNames.has(tool.name));
@@ -148,7 +154,8 @@ export class ArzenoAgent {
       backgroundShells: sharedBackgroundShells,
       summarize: (content, prompt, signal) => this.summarizeWebContent(content, prompt, signal),
       otherProjects: options.otherProjects,
-      shellOwner: this.shellOwner
+      shellOwner: this.shellOwner,
+      reservedPorts: this.reservedPorts
     });
     this.history = this.restoreHistory(conversation, events);
     this.userJournal = this.history
@@ -244,7 +251,9 @@ export class ArzenoAgent {
           specialistInstructions,
           subagentType: this.subagentType,
           hostName: this.hostName,
-          otherProjects: this.otherProjects?.()
+          otherProjects: this.otherProjects?.(),
+          filePartLines: resolveFilePartLines(resolveOutputTokenBudget(this.resolveContextBudget())),
+          reservedPorts: this.reservedPorts
         });
         return { tools: modeTools, toolNames: names, systemPrompt: prompt };
       };
@@ -255,6 +264,9 @@ export class ArzenoAgent {
       const maxSteps = this.subagentType === 'explore' ? EXPLORE_MAX_STEPS : this.subagentType ? SUBAGENT_MAX_STEPS : Math.max(1, this.settings.maxIterations || 160);
       let emptyResponseNudges = 0;
       let announcementNudges = 0;
+      let lengthRecoveries = 0;
+      // Set after a reply was lost to long reasoning: the next request asks the model not to think.
+      let nextReasoning: ChatRequest['reasoning'];
       // Set when the run is stuck (step limit, repeated identical calls, or a streak of failures): the next
       // request is sent without tools so the model must answer with what it already gathered, instead of the
       // run ending with nothing but an error.
@@ -278,14 +290,51 @@ export class ArzenoAgent {
         }
 
         callbacks.onStatus?.('thinking');
-        const response = await this.requestModel(systemPrompt, finalStep ? [] : tools, callbacks);
+        const response = await this.requestModel(systemPrompt, finalStep ? [] : tools, callbacks, nextReasoning);
+        nextReasoning = undefined;
         if (!response) {
           if (!this.stopRequested) return;
           break;
         }
         this.checkToolsReachedModel(response, finalStep ? [] : tools, callbacks);
 
-        const toolCalls = finalStep ? [] : this.normalizeToolCalls(response, toolNames);
+        let toolCalls = finalStep ? [] : this.normalizeToolCalls(response, toolNames);
+        // The reply hit the output limit (max_tokens): a tool call it was writing is cut off and must not run with
+        // half its arguments, and a reply that spent the whole limit thinking has nothing to show. Without this the
+        // run either ran write_file with empty parameters or ended silently after minutes of thinking.
+        let lengthNote = '';
+        let lengthGiveUp = '';
+        let salvage: SalvagedWrite | undefined;
+        if (response.stop_reason === 'length' && !finalStep) {
+          const maxTokens = resolveOutputTokenBudget(this.resolveContextBudget());
+          const cut = toolCalls.filter((call) => call.invalidArguments);
+          toolCalls = toolCalls.filter((call) => !call.invalidArguments);
+          // A write_file cut off part way still holds minutes of good content: save the complete lines and have
+          // the model append the rest, instead of throwing it all away and asking for the whole file again.
+          salvage = this.salvageCutWrite(cut, maxTokens);
+          if (salvage) toolCalls.push(salvage.call);
+          const answered = !!(response.content || '').trim() || toolCalls.length > 0;
+          if (salvage) {
+            // Real progress, so it does not count towards giving up.
+            lengthRecoveries = 0;
+            callbacks.onThinking?.(`The reply hit the output limit (${maxTokens} tokens) while writing ${salvage.filePath}; saving the ${salvage.lines} complete lines written so far and asking the model to continue the file from there.`);
+          } else if (lengthRecoveries >= MAX_LENGTH_RECOVERIES) {
+            lengthGiveUp = `The model's reply was cut off at the output limit (${maxTokens} tokens) ${lengthRecoveries + 1} times in a row, so the run stopped. Lower the reasoning level in Settings (Reasoning: low or off), give the model a larger context window (the output limit is a quarter of it), or ask for the work in smaller steps.`;
+            toolCalls = [];
+          } else {
+            lengthRecoveries++;
+            lengthNote = describeLengthCut(maxTokens, cut, answered, (response.reasoning || '').length);
+            callbacks.onThinking?.(cut.length > 0
+              ? `The reply hit the output limit (${maxTokens} tokens) while writing ${[...new Set(cut.map((call) => call.name))].join(', ')}; the cut-off call was not run. Asking the model to write it in smaller parts.`
+              : answered
+                ? `The reply hit the output limit (${maxTokens} tokens); asking the model to continue.`
+                : `The reply hit the output limit (${maxTokens} tokens) while thinking, before any answer or tool call; asking again with reasoning turned off.`);
+            // The whole limit went to thinking: the next request asks the model not to think.
+            if (!answered && cut.length === 0) nextReasoning = 'off';
+          }
+        } else if (toolCalls.length > 0) {
+          lengthRecoveries = 0;
+        }
         const content = (response.content || '').trim();
         if (content || toolCalls.length > 0) {
           this.history.push({
@@ -296,6 +345,19 @@ export class ArzenoAgent {
         }
         const streamed = this.settings.streamResponses && !!this.provider.invokeStreamAsync && !this.subagentType;
         if (content) callbacks.onAgentMessage?.(response.content, streamed ? false : undefined, response.metrics);
+
+        if (lengthGiveUp) {
+          const last = this.history[this.history.length - 1];
+          if (content && last?.role === 'assistant') last.content = `${String(last.content)}\n\n${lengthGiveUp}`;
+          else this.history.push({ role: 'assistant', content: lengthGiveUp });
+          callbacks.onAgentMessage?.(lengthGiveUp);
+          finishedNormally = true;
+          break;
+        }
+        if (lengthNote && toolCalls.length === 0) {
+          this.pushUserNote(`<system-reminder>${lengthNote}</system-reminder>`);
+          continue;
+        }
 
         if (toolCalls.length === 0) {
           if (!content && emptyResponseNudges < 1 && !finalStep) {
@@ -329,6 +391,11 @@ export class ArzenoAgent {
             const fallback = `The run was ended because the model got stuck (${forcedAnswerReason.replace(/\.$/, '')}) and it did not produce a final answer. See the tool results above; you can ask it to continue.`;
             this.history.push({ role: 'assistant', content: fallback });
             callbacks.onAgentMessage?.(fallback);
+          } else if (!content) {
+            // Ending without a word looked like "done" to the user although nothing was done.
+            const fallback = 'The model returned an empty reply twice (no text and no tool call), so the run stopped. Nothing more was done; you can ask it to continue.';
+            this.history.push({ role: 'assistant', content: fallback });
+            callbacks.onAgentMessage?.(fallback);
           }
           finishedNormally = true;
           break;
@@ -352,6 +419,14 @@ export class ArzenoAgent {
           callbacks.onModeChange?.(mode);
         }
         this.appendReminders(runs);
+        if (salvage) {
+          const saved = runs.find((run) => run.call.id === salvage!.call.id);
+          const note = saved?.result.success
+            ? describeSalvagedWrite(salvage)
+            : describeLengthCut(salvage.maxTokens, [salvage.call], true, 0);
+          if (saved?.result.success) this.salvagedFiles.add(salvage.filePath);
+          this.pushUserNote(`<system-reminder>${note}</system-reminder>`);
+        } else if (lengthNote) this.pushUserNote(`<system-reminder>${lengthNote}</system-reminder>`);
         if (this.pendingForcedAnswer && !forcedAnswerReason) {
           forcedAnswerReason = this.pendingForcedAnswer;
           callbacks.onThinking?.('The model keeps re-reading files it already read; asking it to answer with what it has gathered.');
@@ -465,34 +540,67 @@ ${text}`;
 
   // ===== Model calls =====
 
-  private async requestModel(systemPrompt: string, tools: ToolDefinition[], callbacks: AgentCallbacks): Promise<ChatCompletionResponse | undefined> {
+  private async requestModel(systemPrompt: string, tools: ToolDefinition[], callbacks: AgentCallbacks, reasoningOverride?: ChatRequest['reasoning']): Promise<ChatCompletionResponse | undefined> {
     const contextBudget = this.resolveContextBudget();
-    const request = {
+    const request: ChatRequest & { messages: ChatMessage[] } = {
       messages: [{ role: 'system' as const, content: systemPrompt }, ...prepareImagesForModel(this.history, resolveModelVision(this.settings))] as ChatMessage[],
       temperature: this.settings.temperature,
       repeat_penalty: this.settings.repeatPenalty,
-      max_tokens: resolveOutputTokenBudget(contextBudget)
+      max_tokens: resolveOutputTokenBudget(contextBudget),
+      reasoning: reasoningOverride || this.settings.reasoning || 'auto'
     };
     let contextRetryDone = false;
+    // Runaway-reasoning guard (streaming only, where the reasoning is seen as it grows): a model that thinks for
+    // thousands of tokens, or drafts whole files in its thinking, is stopped and asked again without reasoning,
+    // instead of spending minutes until the output limit cuts it off with nothing to show.
+    let guardTokens = tools.length > 0 && request.reasoning !== 'off' ? runawayReasoningLimit(request.max_tokens || 4000, request.reasoning) : 0;
     for (let attempt = 0; ; attempt++) {
       if (this.stopRequested) return undefined;
       const startedAt = Date.now();
       this.liveRequest = { startedAt, reply: '', reasoning: '', status: attempt > 0 ? `retry ${attempt + 1}` : '' };
+      const requestAbort = new AbortController();
+      const forwardAbort = () => requestAbort.abort();
+      this.abortController?.signal.addEventListener('abort', forwardAbort, { once: true });
+      let runaway: RunawayReasoning | undefined;
+      let checkedAt = 0;
+      let lastProgress: ToolCallProgress | undefined;
+      // The reasoning streamed so far: closed with a final update once the request ends, however it ends,
+      // so the next request's reasoning starts a new thinking entry instead of overwriting this one.
+      let streamedReasoning = '';
+      const endThinking = () => {
+        if (streamedReasoning) callbacks.onThinking?.(streamedReasoning, false);
+        streamedReasoning = '';
+      };
       try {
         this.transcript.append('MODEL REQUEST', { request, tools: tools.map((tool) => tool.name) });
         const stream = this.settings.streamResponses && !!this.provider.invokeStreamAsync && !this.subagentType;
         const response = stream
-          ? await this.provider.invokeStreamAsync!(request, tools, (content, metrics, reasoning) => {
+          ? await this.provider.invokeStreamAsync!(request, tools, (content, metrics, reasoning, toolProgress) => {
             if (metrics) callbacks.onMetrics?.(metrics);
+            // Reported about every 100 tokens, or when the tool or its file changes.
+            if (toolProgress && (toolProgress.name !== lastProgress?.name || toolProgress.target !== lastProgress?.target || toolProgress.tokens - (lastProgress?.tokens ?? 0) >= 100)) {
+              lastProgress = toolProgress;
+              callbacks.onToolProgress?.(toolProgress);
+            }
             if (this.liveRequest) {
               if (reasoning) this.liveRequest.reasoning = reasoning;
               if (content) this.liveRequest.reply = content;
             }
-            if (reasoning) callbacks.onThinking?.(reasoning, true);
+            if (reasoning) {
+              streamedReasoning = reasoning;
+              callbacks.onThinking?.(reasoning, true);
+            }
             if (content) callbacks.onAgentMessage?.(content, true);
-          }, this.abortController?.signal)
-          : await this.provider.invokeAsync(request, tools, this.abortController?.signal);
+            // Checked every ~2000 characters, not on every token: the reasoning can grow to hundreds of KB.
+            if (guardTokens && !runaway && reasoning && !content && reasoning.length - checkedAt >= 2000) {
+              checkedAt = reasoning.length;
+              runaway = detectRunawayReasoning(reasoning, guardTokens);
+              if (runaway) requestAbort.abort();
+            }
+          }, requestAbort.signal)
+          : await this.provider.invokeAsync(request, tools, requestAbort.signal);
         this.liveRequest = undefined;
+        endThinking();
         this.transcript.append('MODEL RESPONSE', response);
         response.metrics ??= this.estimateMetrics(request.messages, response.content || '', Date.now() - startedAt);
         this.lastMetrics = response.metrics;
@@ -501,6 +609,20 @@ ${text}`;
         return response;
       } catch (error: any) {
         this.liveRequest = undefined;
+        const stoppedReasoning = streamedReasoning;
+        endThinking();
+        if (runaway && !this.stopRequested && !this.abortController?.signal.aborted) {
+          const reason = runaway === 'code'
+            ? 'it was writing code in its thinking instead of in a tool call'
+            : `it thought for more than ~${guardTokens} tokens without answering or calling a tool`;
+          this.transcript.append('RUNAWAY REASONING', { reason: runaway, reasoningChars: checkedAt, reasoning: stoppedReasoning.slice(-20000) });
+          callbacks.onThinking?.(`Stopped the model's reasoning: ${reason}. Asking again with reasoning turned off.`);
+          this.pushUserNote(`<system-reminder>Your previous reply was stopped because ${reason}; that reasoning was discarded and nothing was done. Think only briefly. Do not draft code or file contents in your reasoning: write them directly as the arguments of the tool call (write_file, edit_file). For a large file, write the first part with write_file, then each next part with write_file and append: true, one part per call.</system-reminder>`);
+          request.messages = [{ role: 'system', content: systemPrompt }, ...prepareImagesForModel(this.history, resolveModelVision(this.settings))] as ChatMessage[];
+          request.reasoning = 'off';
+          guardTokens = 0;
+          continue;
+        }
         this.transcript.append('MODEL ERROR', error instanceof Error ? { message: error.message } : error);
         if (this.stopRequested || this.abortController?.signal.aborted) return undefined;
         const message = error?.message || String(error);
@@ -519,6 +641,13 @@ ${text}`;
           callbacks.onStatus?.('error');
           return undefined;
         }
+        // A chat template that does not accept the reasoning level (llama.cpp: "Unknown reasoning_effort: none"):
+        // retry once with the server's default instead of failing the run.
+        if (request.reasoning && request.reasoning !== 'auto' && /reasoning_effort|enable_thinking|chat_template_kwargs|\breasoning\b/i.test(message)) {
+          callbacks.onThinking?.(`The server did not accept the reasoning level "${request.reasoning}" (${message.slice(0, 160)}); retrying with the server's default.`);
+          request.reasoning = 'auto';
+          continue;
+        }
         const isRateLimit = /\b429\b|rate limit|too many requests|overloaded|\b529\b|\b503\b/i.test(message);
         if (attempt >= MAX_PROVIDER_RETRIES) {
           callbacks.onError?.(`Provider error after ${attempt + 1} attempts: ${message}`);
@@ -528,6 +657,9 @@ ${text}`;
         const delay = Math.min(30000, (isRateLimit ? 4000 : 1000) * 2 ** attempt);
         callbacks.onThinking?.(`Provider error (${message.slice(0, 200)}). Retrying in ${Math.round(delay / 1000)}s (attempt ${attempt + 2}/${MAX_PROVIDER_RETRIES + 1})...`);
         await this.sleep(delay);
+      } finally {
+        this.abortController?.signal.removeEventListener('abort', forwardAbort);
+        if (lastProgress) callbacks.onToolProgress?.(undefined);
       }
     }
   }
@@ -543,6 +675,29 @@ ${text}`;
       const timer = setTimeout(resolve, ms);
       this.abortController?.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
     });
+  }
+
+  /**
+   * The write_file call among `cut` whose complete lines can be saved, as a call to run in its place. A cut-off
+   * rewrite (no append) of a file already saved this way is not salvaged: it is most likely the continuation
+   * written without append: true, and saving it would replace the first part.
+   */
+  private salvageCutWrite(cut: ToolCall[], maxTokens: number): SalvagedWrite | undefined {
+    for (const call of cut) {
+      if (call.name !== 'write_file' || !call.rawArguments) continue;
+      const partial = parsePartialWrite(call.rawArguments);
+      if (!partial) continue;
+      if (!partial.append && this.salvagedFiles.has(partial.filePath)) continue;
+      return {
+        call: { id: call.id, name: 'write_file', parameters: { file_path: partial.filePath, ...(partial.append ? { append: true } : {}), content: partial.content } },
+        filePath: partial.filePath,
+        append: partial.append,
+        lines: partial.content.replace(/\r?\n$/, '').split(/\r?\n/).length,
+        tail: partial.content,
+        maxTokens
+      };
+    }
+    return undefined;
   }
 
   private normalizeToolCalls(response: ChatCompletionResponse, allowedNames: string[]): ToolCall[] {
@@ -573,7 +728,7 @@ ${text}`;
       const signature = `${name}:${JSON.stringify(parameters)}`;
       if (!name || seen.has(signature)) continue;
       seen.add(signature);
-      normalized.push({ id: call.id || `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`, name, parameters });
+      normalized.push({ id: call.id || `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`, name, parameters, ...(call.invalidArguments ? { invalidArguments: true, rawArguments: call.rawArguments } : {}) });
     }
     return normalized;
   }
@@ -883,6 +1038,7 @@ ${text}`;
       hostName: this.hostName,
       otherProjects: this.otherProjects,
       shellOwner: this.shellOwner,
+      reservedPorts: this.reservedPorts,
       subagentType: type,
       additionalTools: type === 'general-purpose' ? this.additionalTools : [],
       additionalToolExecutor: this.additionalToolExecutor
@@ -1206,7 +1362,9 @@ ${source}
         projectInstructions: loadProjectInstructions(this.projectRoot),
         subagentType: this.subagentType,
         hostName: this.hostName,
-        otherProjects: this.otherProjects?.()
+        otherProjects: this.otherProjects?.(),
+        filePartLines: resolveFilePartLines(resolveOutputTokenBudget(this.resolveContextBudget())),
+        reservedPorts: this.reservedPorts
       }), tools);
     }
     return this.fixedContext!;
@@ -1291,6 +1449,104 @@ function subagentLabel(call: ToolCall): string {
  * True when a short reply ends by announcing an action ("Let me check...", "I'll run...", "Voi explora...",
  * "O să verific...") rather than answering. Questions and long or structured answers are never matched.
  */
+export type RunawayReasoning = 'length' | 'code';
+
+/**
+ * Reasoning tokens after which a streamed reply that has not answered yet is stopped: a share of the output limit
+ * that grows with the chosen level (low 30%, default and medium 50%, high 75%), never under 3000 tokens.
+ */
+export function runawayReasoningLimit(maxTokens: number, level: ChatRequest['reasoning'] = 'auto'): number {
+  const share = level === 'low' ? 0.3 : level === 'high' ? 0.75 : 0.5;
+  const cap = level === 'low' ? 6000 : level === 'high' ? 24000 : 12000;
+  return Math.max(3000, Math.min(cap, Math.floor(maxTokens * share)));
+}
+
+const CODE_LINE = /^\s*(?:[{}\])]|<\/?[a-z][\w-]*[\s>]|(?:const|let|var|function|class|return|if|for|while|import|export|def|async|this\.)\b|.*[;{}]\s*$)/;
+
+/**
+ * Whether streamed reasoning has run away: longer than `limitTokens`, or drafting code (many code-like lines) that
+ * belongs in a tool call. Local models do this with large files: minutes of "thinking" that end at the output limit.
+ */
+export function detectRunawayReasoning(reasoning: string, limitTokens: number): RunawayReasoning | undefined {
+  if (reasoning.length / 4 > limitTokens) return 'length';
+  if (reasoning.length < 6000) return undefined;
+  let codeLines = 0;
+  for (const line of reasoning.split('\n')) {
+    if (CODE_LINE.test(line) && ++codeLines >= 80) return 'code';
+  }
+  return undefined;
+}
+
+export interface SalvagedWrite {
+  /** The write_file call that saves the complete lines, run in place of the cut-off one. */
+  call: ToolCall;
+  filePath: string;
+  append: boolean;
+  /** Complete lines saved from the cut-off call. */
+  lines: number;
+  /** The saved part, for the note's "it ends with" lines. */
+  tail: string;
+  maxTokens: number;
+}
+
+/**
+ * Reads the arguments of a write_file call cut off part way (invalid JSON): its file_path, whether it appends,
+ * and the content written so far up to the last complete line. Undefined when there is no path or no full line.
+ */
+export function parsePartialWrite(raw: string): { filePath: string; append: boolean; content: string } | undefined {
+  const pathMatch = /"(?:file_path|path)"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw);
+  const contentMatch = /"content"\s*:\s*"/.exec(raw);
+  if (!pathMatch || !contentMatch) return undefined;
+  let filePath: string;
+  try { filePath = JSON.parse(`"${pathMatch[1]}"`); } catch { return undefined; }
+  const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f' };
+  let content = '';
+  let closed = false;
+  for (let index = contentMatch.index + contentMatch[0].length; index < raw.length; index++) {
+    const char = raw[index];
+    if (char === '"') { closed = true; break; }
+    if (char !== '\\') { content += char; continue; }
+    const next = raw[index + 1];
+    if (next === undefined) break;
+    if (next === 'u') {
+      const hex = raw.slice(index + 2, index + 6);
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) break;
+      content += String.fromCharCode(parseInt(hex, 16));
+      index += 5;
+      continue;
+    }
+    content += escapes[next] ?? next;
+    index++;
+  }
+  // A cut-off string ends mid-line: keep only complete lines.
+  if (!closed) {
+    const lastNewline = content.lastIndexOf('\n');
+    content = lastNewline >= 0 ? content.slice(0, lastNewline + 1) : '';
+  }
+  if (!content.trim()) return undefined;
+  return { filePath, append: /"append"\s*:\s*true/.test(raw), content };
+}
+
+/** The note sent to the model after the complete lines of its cut-off write_file were saved. */
+export function describeSalvagedWrite(salvage: SalvagedWrite): string {
+  const lines = salvage.tail.replace(/\r?\n$/, '').split(/\r?\n/);
+  const ending = lines.slice(-6).join('\n');
+  return `Your write_file call for ${salvage.filePath} was cut off at the output limit (${salvage.maxTokens} tokens). The ${salvage.lines} complete lines you wrote before the cut were ${salvage.append ? 'appended to' : 'saved to'} ${salvage.filePath}, so the file is INCOMPLETE. The saved part ends with:\n\`\`\`\n${ending}\n\`\`\`\nContinue the file now: call write_file with file_path "${salvage.filePath}", append: true, and the next part, starting right after those lines. Do not rewrite or repeat what is already saved. Keep each part well under the limit (at most ~${resolveFilePartLines(salvage.maxTokens)} lines per call) and repeat until the file is complete.`;
+}
+
+/** The note sent to the model after a reply was cut off at the output limit. */
+export function describeLengthCut(maxTokens: number, cutCalls: ToolCall[], answered: boolean, reasoningChars: number): string {
+  const limit = `Your previous reply was cut off at the output limit (${maxTokens} tokens).`;
+  if (cutCalls.length > 0) {
+    const names = [...new Set(cutCalls.map((call) => call.name))].join(', ');
+    return `${limit} The ${names} call you were writing was incomplete, so it was NOT executed and nothing was written. Keep each tool call well under that limit: write a large file in parts, the first with write_file and each next part with write_file and append: true (at most ~${resolveFilePartLines(maxTokens)} lines per call). Think briefly; do not draft the code in your reasoning first.`;
+  }
+  if (!answered) {
+    return `${limit} You spent it all on reasoning${reasoningChars > 0 ? ` (~${Math.round(reasoningChars / 4)} tokens)` : ''} and produced no answer and no tool call, so nothing was done. Do not plan everything or draft code in your reasoning: take the next concrete step now by calling a tool. Write large files in parts (write_file for the first part, then write_file with append: true for each next one).`;
+  }
+  return `${limit} Continue exactly where you stopped, without repeating what you already wrote. If you were about to write a file, call the tool now and keep each call well under the limit.`;
+}
+
 export function isAnnouncementOnly(content: string): boolean {
   const text = content.trim();
   if (!text || text.length > 600 || /\?\s*$/.test(text)) return false;
@@ -1364,7 +1620,7 @@ function describeCall(call: ToolCall): string {
   const p = call.parameters;
   switch (call.name) {
     case 'run_terminal': return `${p.description ? `${p.description}\n` : ''}$ ${p.command}${p.cwd && p.cwd !== '.' ? `\n(cwd: ${p.cwd})` : ''}${p.run_in_background ? '\n(background)' : ''}`;
-    case 'write_file': return `Write ${p.file_path} (${String(p.content || '').split(/\r?\n/).length} lines)`;
+    case 'write_file': return `${p.append === true ? 'Append to' : 'Write'} ${p.file_path} (${String(p.content || '').split(/\r?\n/).length} lines)`;
     case 'edit_file': return `Edit ${p.file_path}${p.replace_all ? ' (replace all)' : ''}`;
     case 'multi_replace_string_in_file': return `Apply ${Array.isArray(p.edits) ? p.edits.length : 0} edits to ${p.file_path}`;
     case 'delete_file': return `Delete ${p.file_path}`;

@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { SettingsPanel } from './SettingsPanel';
+import { ReasoningPicker } from './ReasoningPicker';
 import { DiffViewer } from './DiffViewer';
 import { ToolChip, ToolChipTone, copyText } from './ToolChip';
 import { diffStats } from './diff';
@@ -13,7 +14,7 @@ import {
   IconPlus, IconPuzzle, IconQuestion, IconRefresh, IconSearch, IconSettings, IconShield, IconSparkles, IconStop, IconSun, IconTerminal,
   IconTrash, IconUndo, IconX
 } from './Icons';
-import { AppSettings, BackgroundShellInfo, ChatMode, Conversation, CustomAgentInfo, ExtensionMessage, FileChange, GenerationMetrics, InstalledItem, PromptAttachment, StoreItem, UpdateInfo, WebviewMessage, WorkspaceFileEntry } from '../types';
+import { AppSettings, BackgroundShellInfo, ChatMode, Conversation, CustomAgentInfo, ExtensionMessage, FileChange, GenerationMetrics, InstalledItem, PromptAttachment, StoreItem, ToolCallProgress, UpdateInfo, WebviewMessage, WorkspaceFileEntry } from '../types';
 import { useI18n, applyThemeToRoot } from './i18n';
 import { DesktopInspector, DesktopProject, DesktopSidebar } from './DesktopChrome';
 import { BackgroundTasksPanel, FloatingWindow, PopOut, ShellOutput, TaskAgent } from './BackgroundTasks';
@@ -196,11 +197,14 @@ const MessageContent: React.FC<{ content: string; references?: PromptAttachment[
 const ThinkingContent: React.FC<{ content: string; live: boolean }> = ({ content, live }) => {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  // How long the reasoning is (estimated at ~4 characters a token), so a long one reads as something to open.
+  const tokens = Math.ceil(content.length / 4);
   return <div className={`thinking${open ? ' thinking-open' : ''}${live ? ' thinking-live' : ''}`}>
     <button type="button" className="thinking-toggle" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
       <IconSparkles size={13} />
       <span className={live ? 'shimmer-text' : ''}>{t('thinking')}</span>
       <span className="thinking-preview">{content.replace(/\s+/g, ' ').slice(0, 120)}</span>
+      {tokens >= 50 && <span className="thinking-size" title={t('thinking.open')}>{t('thinking.tokens', { count: formatTokens(tokens) })}</span>}
       <IconChevronRight size={13} className="thinking-chevron" />
     </button>
     {open && <div className="thinking-body"><MessageContent content={content} onOpenReference={() => undefined} /></div>}
@@ -413,7 +417,7 @@ const AgentBody: React.FC<{ node: AgentNode; onOpenFile: OpenPath; renderMarkdow
   </div>;
 };
 
-const WorkingIndicator: React.FC<{ status: string; startedAt?: number; metrics?: GenerationMetrics }> = ({ status, startedAt, metrics }) => {
+const WorkingIndicator: React.FC<{ status: string; startedAt?: number; metrics?: GenerationMetrics; toolProgress?: ToolCallProgress }> = ({ status, startedAt, metrics, toolProgress }) => {
   const { t } = useI18n();
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
@@ -421,10 +425,18 @@ const WorkingIndicator: React.FC<{ status: string; startedAt?: number; metrics?:
     return () => window.clearInterval(timer);
   }, []);
   const elapsed = startedAt ? now - startedAt : metrics?.durationMs;
-  return <div className="working-indicator" role="status" aria-live="polite">
+  // While the model writes a tool call (a whole file can take minutes), say what it is writing instead of "Thinking".
+  const label = toolProgress
+    ? toolProgress.target
+      ? t('status.writingFile', { file: toolProgress.target.split(/[\\/]/).pop() || toolProgress.target })
+      : t('status.writingTool', { tool: toolProgress.name })
+    : status === 'tool' ? t('status.tool') : t('status.thinking');
+  return <div className="working-indicator" role="status" aria-live="polite" title={toolProgress?.target}>
     <span className="working-orb" aria-hidden="true"><span /><span /><span /></span>
-    <span className="shimmer-text">{status === 'tool' ? t('status.tool') : t('status.thinking')}</span>
-    {elapsed !== undefined && elapsed > 0 && <span className="working-meta">{formatDuration(elapsed)}{metrics && metrics.tokens > 0 ? ` · ${formatTokens(metrics.tokens)} tok` : ''}</span>}
+    <span className="shimmer-text">{label}</span>
+    {toolProgress
+      ? <span className="working-meta">{elapsed !== undefined && elapsed > 0 ? `${formatDuration(elapsed)} · ` : ''}{formatTokens(toolProgress.tokens)} tok</span>
+      : elapsed !== undefined && elapsed > 0 && <span className="working-meta">{formatDuration(elapsed)}{metrics && metrics.tokens > 0 ? ` · ${formatTokens(metrics.tokens)} tok` : ''}</span>}
   </div>;
 };
 
@@ -537,6 +549,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [completionNotice, setCompletionNotice] = useState(false);
   const previousStatus = useRef(status);
   const [liveMetrics, setLiveMetrics] = useState<GenerationMetrics>();
+  const [toolProgress, setToolProgress] = useState<ToolCallProgress>();
   const liveStartedAt = useRef<number>();
 
   const { t, theme, setTheme } = useI18n();
@@ -735,6 +748,17 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
                 }
               }
             }
+            if (msg.role === 'thinking' && !msg.streaming) {
+              // A final update closes the thinking entry still streaming: in place when it carries the same text
+              // (the request ended), otherwise that entry is closed and the note is added after it.
+              const open = withoutStaleThinking.map((item) => item.type === 'message' && item.role === 'thinking' && !!item.streaming).lastIndexOf(true);
+              const openItem = open >= 0 ? withoutStaleThinking[open] : undefined;
+              if (openItem?.type === 'message' && openItem.content === msg.content) {
+                return [...withoutStaleThinking.slice(0, open), { ...openItem, streaming: false }, ...withoutStaleThinking.slice(open + 1)];
+              }
+              const closed = withoutStaleThinking.map((item) => item.type === 'message' && item.role === 'thinking' && item.streaming ? { ...item, streaming: false } : item);
+              return [...closed, { type: 'message', role: 'thinking', content: msg.content, streaming: false }];
+            }
             if (msg.streaming) {
               for (let index = withoutStaleThinking.length - 1; index >= 0; index--) {
                 const item = withoutStaleThinking[index];
@@ -749,6 +773,9 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
         case 'generation-metrics':
           liveStartedAt.current = Date.now() - msg.metrics.durationMs;
           setLiveMetrics(msg.metrics);
+          break;
+        case 'tool-progress':
+          setToolProgress(msg.progress);
           break;
         case 'tool-log':
           setTimeline((prev) => {
@@ -781,6 +808,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           if (msg.status === 'error') setCompletionNotice(false);
           previousStatus.current = msg.status;
           setStatus(msg.status);
+          if (msg.status !== 'thinking') setToolProgress(undefined);
           if (msg.status === 'thinking' || msg.status === 'tool') {
             setError('');
           }
@@ -1474,7 +1502,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           />
         )}
 
-        {isAgentWorking && !pendingEdit && !pendingQuestion && !pendingPlan && <WorkingIndicator status={status} startedAt={workingMessage?.conversationId === activeConversationId ? workingMessage?.startedAt : undefined} metrics={liveMetrics} />}
+        {isAgentWorking && !pendingEdit && !pendingQuestion && !pendingPlan && <WorkingIndicator status={status} startedAt={workingMessage?.conversationId === activeConversationId ? workingMessage?.startedAt : undefined} metrics={liveMetrics} toolProgress={toolProgress} />}
         {error && <div className="error-card" role="alert"><IconAlert size={15} /><span>{error}</span><IconButton label={t('tool.close')} onClick={() => setError('')}><IconX size={13} /></IconButton></div>}
         {completionNotice && !isAgentWorking && <div className="completion-notice" role="status"><IconCheck size={13} strokeWidth={2.4} />{t('composer.completed')}</div>}
         <div className="conversation-end" aria-hidden="true" />
@@ -1650,6 +1678,15 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
                 </select>
                 <IconChevronDown size={12} />
               </label>
+              <ReasoningPicker
+                value={settings?.reasoning || 'auto'}
+                disabled={!settings}
+                onChange={(reasoning) => {
+                  if (!settings) return;
+                  onMessage({ type: 'settings-change', settings: { ...settings, reasoning } });
+                  setSettings({ ...settings, reasoning });
+                }}
+              />
             </div>
             <div className="composer-right">
               <button

@@ -27,6 +27,10 @@ export interface ToolCall {
   id: string;
   name: string;
   parameters: Record<string, any>;
+  /** Set when the arguments the model wrote were not valid JSON (for example cut off at the output limit). */
+  invalidArguments?: boolean;
+  /** The raw argument text when it was not valid JSON, so a write cut off at the output limit can be salvaged. */
+  rawArguments?: string;
 }
 
 export interface ChatRequest {
@@ -34,6 +38,17 @@ export interface ChatRequest {
   temperature?: number;
   repeat_penalty?: number;
   max_tokens?: number;
+  /** Reasoning level for this request; omitted or 'auto' leaves the server's default. */
+  reasoning?: 'auto' | 'off' | 'low' | 'medium' | 'high';
+}
+
+/** A tool call the model is still writing (streaming): which tool, for which file, and how much of it so far. */
+export interface ToolCallProgress {
+  name: string;
+  /** file_path (or path) from the arguments written so far, once it is complete. */
+  target?: string;
+  /** Approximate tokens of arguments written so far. */
+  tokens: number;
 }
 
 export interface ChatCompletionResponse {

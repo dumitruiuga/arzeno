@@ -106,6 +106,46 @@ describe('edit_file / write_file', () => {
     expect((await run('write_file', { file_path: '.env', content: 'SECRET=1' })).error).toMatch(/protected/);
   });
 
+  it('appends parts to a file with append: true, on a new line', async () => {
+    expect((await run('write_file', { file_path: 'big.js', append: true, content: 'line 1\nline 2' })).success).toBe(true);
+    const second = await run('write_file', { file_path: 'big.js', append: true, content: 'line 3\n' });
+    expect(second.success).toBe(true);
+    expect(fs.readFileSync(path.join(root, 'big.js'), 'utf8')).toBe('line 1\nline 2\nline 3\n');
+    expect(second.output).toContain('it now has');
+    expect(second.output).toMatch(/3\tline 3/);
+    expect(second.change?.oldContent).toBe('line 1\nline 2');
+  });
+
+  it('adds a part written without append to the end of a file it wrote, once', async () => {
+    const page = '<!DOCTYPE html>\n<html>\n<script>\n';
+    expect((await run('write_file', { file_path: 'index.html', content: page })).success).toBe(true);
+    // The next part, written without append (some models never write that argument): added, not a replacement.
+    const part = '// ===== RNG =====\nfunction mulberry32(seed) {\n  return () => seed++ / 4294967296;\n}\n';
+    const preview = executor.previewChange({ id: 'p', name: 'write_file', parameters: { file_path: 'index.html', content: part } });
+    expect(preview?.newContent).toBe(page + part);
+    const second = await run('write_file', { file_path: 'index.html', content: part });
+    expect(second.success).toBe(true);
+    expect(second.output).toContain('added to the end as the next part');
+    expect(second.output).toContain('starting with "<!DOCTYPE html>"');
+    expect(second.change?.oldContent).toBe(page);
+    expect(fs.readFileSync(path.join(root, 'index.html'), 'utf8')).toBe(page + part);
+    // The same part sent again is not added twice.
+    const again = await run('write_file', { file_path: 'index.html', content: part });
+    expect(again.output).toContain('nothing was added');
+    expect(fs.readFileSync(path.join(root, 'index.html'), 'utf8')).toBe(page + part);
+    // A short part, such as a closing tag, can be added even if the file already ends with it.
+    await run('write_file', { file_path: 'index.html', append: true, content: '}\n' });
+    await run('write_file', { file_path: 'index.html', append: true, content: '}\n' });
+    expect(fs.readFileSync(path.join(root, 'index.html'), 'utf8')).toBe(`${page + part}}\n}\n`);
+  });
+
+  it('lets a whole new version of a file it wrote replace it, and leaves files it did not write alone', async () => {
+    expect((await run('write_file', { file_path: 'index.html', content: '<!DOCTYPE html>\n<p>one</p>\n' })).success).toBe(true);
+    expect((await run('write_file', { file_path: 'index.html', content: '<!DOCTYPE html>\n<p>two</p>\n' })).success).toBe(true);
+    await run('read_file', { file_path: 'README.md' });
+    expect((await run('write_file', { file_path: 'README.md', content: 'something else entirely\n' })).success).toBe(true);
+  });
+
   it('deletes files with an undoable change', async () => {
     const result = await run('delete_file', { file_path: 'README.md' });
     expect(result.success).toBe(true);

@@ -64,6 +64,8 @@ export interface HostAdapter {
   installUpdate?(): Promise<string>;
   /** Path shown to the user and the model for a file (workspace-relative when inside it). */
   relativePath(absolutePath: string): string;
+  /** Ports this app's own server listens on, on the machine where the agent runs: the agent must not use them. */
+  reservedPorts?(): number[];
 
   /** Sends a message to the chat UI (dropped when the UI is not showing). */
   postMessage(message: ExtensionMessage): void;

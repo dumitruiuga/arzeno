@@ -37,6 +37,8 @@ export interface ProjectHubOptions {
   watchFiles?: boolean;
   /** The agent's browser, for the live view (tests give a fake). */
   browser?: () => LiveBrowser;
+  /** The port the server itself listens on: the agent is told not to start servers on it, nor open it. */
+  serverPort?: number;
 }
 
 /** The part of ChatController the hub uses. */
@@ -274,6 +276,11 @@ export class ProjectHub {
 
   allClients(): UiClient[] {
     return [...this.clients];
+  }
+
+  /** The server's own port, which the agent must leave alone. */
+  serverPort(): number | undefined {
+    return this.options.serverPort;
   }
 
   hasClients(project: string): boolean {

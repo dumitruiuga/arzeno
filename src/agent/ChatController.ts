@@ -6,6 +6,7 @@ import { ToolApprovalMeta } from './arzeno/types';
 import { AppSettings, ChatMode, Conversation, ConversationEvent, ConversationMessage, ExtensionMessage, resolveContextWindow, resolveModelVision, FileChange, ProviderModel, PromptAttachment, ProviderConfig, WebviewMessage, WorkspaceFileEntry } from '../types';
 import { deleteStoredConversations, SettingsStore, storeActiveConversation } from '../settings';
 import { readStoredProjects, searchConversations, summarizeProjects } from './ConversationSearch';
+import { applyThinkingEvent } from './thinkingEvents';
 import { OpenAICompatibleProvider } from '../providers/OpenAICompatibleProvider';
 import { OpenRouterProvider } from '../providers/OpenRouterProvider';
 import { log } from '../utils/Logger';
@@ -205,6 +206,7 @@ export class ChatController {
       additionalToolExecutor: mcpTools.length > 0 ? (toolCall) => this.mcpBridge.executeTool(toolCall) : undefined,
       conversationId,
       hostName: HOST_NAMES[this.host.kind],
+      reservedPorts: this.host.reservedPorts?.(),
       otherProjects: () => (this.host.listProjects?.() || []).filter((project) => !project.active).map(({ name, path: projectPath }) => ({ name, path: projectPath }))
     });
   }
@@ -727,9 +729,19 @@ export class ChatController {
             if (this.activeConversationId === conversationIdAtStart) this.postMessage({ type: 'generation-metrics', metrics });
           },
           onThinking: (content, streaming) => {
-            if (this.activeConversationId !== conversationIdAtStart) return;
+            // Saved with the conversation's events (never its messages: the model's history skips them), so the
+            // reasoning is still there after a reload. A run in the background saves only the finished entries.
+            if (this.activeConversationId !== conversationIdAtStart) {
+              if (!streaming) this.saveToConversation(conversationIdAtStart, (messages, events) => ({ messages, events: this.retainConversationEvents(applyThinkingEvent(events, content, false)) }));
+              return;
+            }
             this.postMessage({ type: 'agent-message', role: 'thinking', content, streaming });
+            this.events = this.retainConversationEvents(applyThinkingEvent(this.events, content, !!streaming));
+            this.persistConversation(!streaming);
             this.sendContextInfo();
+          },
+          onToolProgress: (progress) => {
+            if (this.activeConversationId === conversationIdAtStart) this.postMessage({ type: 'tool-progress', progress });
           },
           onToolLog: (tool, content, filePath) => {
             if (this.activeConversationId !== conversationIdAtStart) {
@@ -1286,9 +1298,13 @@ export class ChatController {
     }
     const lastEvent = this.events[this.events.length - 1];
     const event = { type: 'message' as const, role: message.role, content: message.content, references: message.references, metrics: message.metrics };
-    this.events = lastEvent?.type === 'message' && message.role === 'agent' && lastEvent.role === 'agent'
-      ? [...this.events.slice(0, -1), event]
-      : this.retainConversationEvents([...this.events, event]);
+    // The streamed reply this final one replaces may no longer be the last event: thinking entries are saved too.
+    const streamed = message.role === 'agent' ? this.openAgentEventIndex() : -1;
+    this.events = streamed >= 0
+      ? [...this.events.slice(0, streamed), event, ...this.events.slice(streamed + 1)]
+      : lastEvent?.type === 'message' && message.role === 'agent' && lastEvent.role === 'agent'
+        ? [...this.events.slice(0, -1), event]
+        : this.retainConversationEvents([...this.events, event]);
     this.persistConversation();
     this.sendConversationList();
   }
@@ -1314,7 +1330,7 @@ export class ChatController {
     this.conversation = record.messages;
     let messageCount = 0;
     this.events = this.events.filter((event) => {
-      if (event.type === 'message') messageCount++;
+      if (event.type === 'message' && event.role !== 'thinking') messageCount++;
       return messageCount <= index + 1;
     });
     this.agent = this.createAgent();
@@ -1331,12 +1347,25 @@ export class ChatController {
       this.conversation = this.retainConversationMessages([...this.conversation, message]);
     }
     const lastEvent = this.events[this.events.length - 1];
-    if (lastEvent?.type === 'message' && lastEvent.role === 'agent') {
+    const streamed = this.openAgentEventIndex();
+    if (streamed >= 0) {
+      this.events = [...this.events.slice(0, streamed), { type: 'message' as const, role: message.role, content: message.content, streaming: true, metrics: message.metrics }, ...this.events.slice(streamed + 1)];
+    } else if (lastEvent?.type === 'message' && lastEvent.role === 'agent') {
       this.events = [...this.events.slice(0, -1), { type: 'message' as const, role: message.role, content: message.content, streaming: true, metrics: message.metrics }];
     } else {
       this.events = this.retainConversationEvents([...this.events, { type: 'message' as const, role: message.role, content: message.content, streaming: true, metrics: message.metrics }]);
     }
     this.persistConversation(false);
+  }
+
+  /** The agent reply still streaming, when only thinking entries follow it (a tool call ends it, as in the webview), or -1. */
+  private openAgentEventIndex(): number {
+    for (let index = this.events.length - 1; index >= 0; index--) {
+      const event = this.events[index];
+      if (event.type === 'message' && event.role === 'thinking') continue;
+      return event.type === 'message' && event.role === 'agent' && event.streaming ? index : -1;
+    }
+    return -1;
   }
 
   private retainConversationMessages(messages: ConversationMessage[]): ConversationMessage[] {

@@ -2,9 +2,27 @@ import * as http from 'http';
 import * as https from 'https';
 import axios from 'axios';
 import packageJson from '../../package.json';
-import { ChatMessage, ChatRequest, ChatCompletionResponse, GenerationMetrics, ProviderModel } from '../types';
+import { ChatMessage, ChatRequest, ChatCompletionResponse, GenerationMetrics, ProviderModel, ToolCallProgress } from '../types';
 import { ToolDefinition } from '../types';
 import { IModelProvider } from './IModelProvider';
+
+/**
+ * How a server is told the reasoning level. 'template': chat_template_kwargs, which llama.cpp and vLLM pass to the
+ * model's chat template (enable_thinking for Qwen3, GLM and similar, reasoning_effort for gpt-oss); variables a
+ * template does not use are ignored. 'openrouter': its reasoning parameter. 'none': the provider gets nothing.
+ */
+export type ReasoningStyle = 'template' | 'openrouter' | 'none';
+
+/**
+ * Progress of the tool call being streamed (the last one), so the UI can show "Writing index.html… 11K tokens"
+ * instead of a bare "Thinking" while a model writes a large file into the arguments.
+ */
+export function toolCallProgress(calls: Array<{ name: string; arguments: string } | undefined>): ToolCallProgress | undefined {
+  const current = [...calls].reverse().find((call) => call?.name);
+  if (!current) return undefined;
+  const target = /"(?:file_path|path)"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(current.arguments)?.[1];
+  return { name: current.name, ...(target ? { target: target.replace(/\\(.)/g, '$1') } : {}), tokens: Math.ceil(current.arguments.length / 4) };
+}
 
 /**
  * Model servers close idle connections quickly (llama.cpp: Keep-Alive timeout=5s) and Node keeps them for about as
@@ -28,13 +46,29 @@ export class OpenAICompatibleProvider implements IModelProvider {
   private baseUrl: string;
   private apiKey?: string;
   private timeoutMs: number;
+  private reasoningStyle: ReasoningStyle;
 
-  constructor(baseUrl: string, model: string, apiKey?: string, timeoutSeconds = 120) {
+  constructor(baseUrl: string, model: string, apiKey?: string, timeoutSeconds = 120, reasoningStyle: ReasoningStyle = 'template') {
     this.providerName = 'OpenAICompatible';
     this.modelId = model;
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.apiKey = apiKey;
     this.timeoutMs = Math.max(1, timeoutSeconds) * 1000;
+    this.reasoningStyle = reasoningStyle;
+  }
+
+  /** Adds the reasoning level to a request payload; 'auto' (the default) sends nothing. */
+  applyReasoning(payload: Record<string, any>, reasoning: ChatRequest['reasoning']): void {
+    if (!reasoning || reasoning === 'auto') return;
+    if (this.reasoningStyle === 'template') {
+      // 'none' is the lowest effort level in templates that take one (Inkling, OpenAI's own scale); a template that
+      // rejects it makes the request fail, and the agent then retries without the reasoning level.
+      payload.chat_template_kwargs = reasoning === 'off'
+        ? { enable_thinking: false, reasoning_effort: 'none' }
+        : { enable_thinking: true, reasoning_effort: reasoning };
+    } else if (this.reasoningStyle === 'openrouter') {
+      payload.reasoning = reasoning === 'off' ? { enabled: false } : { effort: reasoning };
+    }
   }
 
   /**
@@ -68,6 +102,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
       if (this.shouldSendRepeatPenalty() && request.repeat_penalty) {
         payload.repeat_penalty = request.repeat_penalty;
       }
+      this.applyReasoning(payload, request.reasoning);
 
       if (tools.length > 0) {
         payload.tools = tools.map((tool) => ({
@@ -166,7 +201,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
   async invokeStreamAsync(
     request: ChatRequest,
     tools: ToolDefinition[] = [],
-    onContent: (content: string, metrics?: GenerationMetrics, reasoning?: string) => void,
+    onContent: (content: string, metrics?: GenerationMetrics, reasoning?: string, toolProgress?: ToolCallProgress) => void,
     signal?: AbortSignal
   ): Promise<ChatCompletionResponse> {
     const startedAt = Date.now();
@@ -189,6 +224,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
     if (this.shouldSendRepeatPenalty() && request.repeat_penalty) {
       payload.repeat_penalty = request.repeat_penalty;
     }
+    this.applyReasoning(payload, request.reasoning);
     if (tools.length > 0) {
       payload.tools = tools.map((tool) => ({
         type: 'function',
@@ -246,7 +282,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
             current.arguments += toolCall.function?.arguments || '';
             toolCalls[toolCall.index] = current;
           }
-          onContent(content, this.createMetrics(usage, request.messages, content + reasoning + toolCalls.map((call) => call.arguments).join(''), Date.now() - startedAt), reasoning);
+          onContent(content, this.createMetrics(usage, request.messages, content + reasoning + toolCalls.map((call) => call.arguments).join(''), Date.now() - startedAt), reasoning, toolCallProgress(toolCalls));
         } catch {
           // Ignore incomplete or non-JSON SSE lines.
         }
@@ -264,13 +300,17 @@ export class OpenAICompatibleProvider implements IModelProvider {
         const parsedText = this.extractTextToolCalls(content);
         const parsedToolCalls = toolCalls.filter((call) => call.name).map((call) => {
           let parameters: Record<string, any> = {};
+          let invalidArguments = false;
           try {
             parameters = JSON.parse(call.arguments || '{}') as Record<string, any>;
-          } catch { }
+          } catch {
+            invalidArguments = true;
+          }
           return {
             id: call.id || `call_${Math.random().toString(36).slice(2)}`,
             name: call.name,
-            parameters
+            parameters,
+            ...(invalidArguments ? { invalidArguments, rawArguments: call.arguments } : {})
           };
         });
         resolve({
@@ -524,15 +564,23 @@ export class OpenAICompatibleProvider implements IModelProvider {
     return { id: id.trim(), contextLength, vision: this.visionFrom(model) };
   }
 
-  private extractToolCalls(toolCalls: any[] | undefined): Array<{ id: string; name: string; parameters: Record<string, any> }> {
+  private extractToolCalls(toolCalls: any[] | undefined): Array<{ id: string; name: string; parameters: Record<string, any>; invalidArguments?: boolean; rawArguments?: string }> {
     if (!toolCalls) {
       return [];
     }
-    return toolCalls.map((tc) => ({
-      id: tc.id || `call_${Math.random().toString(36).slice(2)}`,
-      name: this.normalizeToolName(tc.function?.name),
-      parameters: this.parseArguments(tc.function?.arguments || '{}')
-    })).filter((toolCall) => toolCall.name);
+    return toolCalls.map((tc) => {
+      const raw = tc.function?.arguments;
+      let invalidArguments = false;
+      if (typeof raw === 'string' && raw.trim()) {
+        try { JSON.parse(raw); } catch { invalidArguments = true; }
+      }
+      return {
+        id: tc.id || `call_${Math.random().toString(36).slice(2)}`,
+        name: this.normalizeToolName(tc.function?.name),
+        parameters: typeof raw === 'object' && raw ? raw : this.parseArguments(raw || '{}'),
+        ...(invalidArguments ? { invalidArguments, rawArguments: raw as string } : {})
+      };
+    }).filter((toolCall) => toolCall.name);
   }
 
   private extractTextToolCalls(content: string): { content: string; tool_calls: Array<{ id: string; name: string; parameters: Record<string, any> }> } {

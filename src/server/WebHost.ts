@@ -35,6 +35,11 @@ export class WebHost implements HostAdapter {
     return this.folder;
   }
 
+  reservedPorts(): number[] {
+    const port = this.hub.serverPort();
+    return port ? [port] : [];
+  }
+
   relativePath(absolutePath: string): string {
     const relative = path.relative(this.folder, absolutePath);
     return relative && !relative.startsWith('..') && !path.isAbsolute(relative) ? relative.replace(/\\/g, '/') : absolutePath;

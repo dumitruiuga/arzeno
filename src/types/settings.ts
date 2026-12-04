@@ -35,6 +35,15 @@ export interface PermissionRule {
   decision: 'allow' | 'deny' | 'ask';
 }
 
+/**
+ * How much the model may think before it answers. 'auto' sends nothing and leaves the server's default;
+ * 'off' asks the model not to think; 'low' / 'medium' / 'high' set the reasoning effort. Applied where the server
+ * understands it: chat_template_kwargs on local servers (llama.cpp, vLLM: enable_thinking for Qwen3 and similar
+ * templates, reasoning_effort for gpt-oss) and the reasoning parameter on OpenRouter.
+ */
+export type ReasoningMode = 'auto' | 'off' | 'low' | 'medium' | 'high';
+export const REASONING_MODES: ReasoningMode[] = ['auto', 'off', 'low', 'medium', 'high'];
+
 export interface AppSettings {
   activeProviderId: string;
   providers: ProviderConfig[];
@@ -46,6 +55,7 @@ export interface AppSettings {
   streamResponses: boolean;
   temperature: number;
   repeatPenalty: number;
+  reasoning: ReasoningMode;
   autoApproveTools: boolean;
   mcpServers: McpServerConfig[];
   permissionRules: PermissionRule[];
@@ -99,6 +109,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   streamResponses: true,
   temperature: 0.2,
   repeatPenalty: 1.1,
+  reasoning: 'auto',
   autoApproveTools: false,
   mcpServers: [],
   permissionRules: []
