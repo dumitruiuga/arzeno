@@ -143,6 +143,9 @@ export class DesktopHost implements HostAdapter {
 
   async inputText(title: string, prompt: string): Promise<string | undefined> {
     // Electron has no native text-input dialog: open a small modal window that posts the answer back via IPC.
+    const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    const safeTitle = escape(title);
+    const safePrompt = escape(prompt);
     return new Promise((resolve) => {
       const channel = `desktop-input-answer-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       closeInputWindow();
@@ -155,7 +158,7 @@ export class DesktopHost implements HostAdapter {
         autoHideMenuBar: true,
         webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload.js') }
       });
-      const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title>
+      const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${safeTitle}</title>
 <style>
 body { margin: 0; font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #151517; color: #e6e6e9; }
 header { padding: 14px 18px; border-bottom: 1px solid #2a2a2e; font-weight: 600; }
@@ -171,8 +174,8 @@ button.primary:hover { background: #3a7bc8; }
 button.cancel { color: #8a8a93; }
 button.cancel:hover { background: #252528; }
 </style></head><body>
-<header>${title}</header>
-<main><label>${prompt}</label><input id="answer" autofocus></main>
+<header>${safeTitle}</header>
+<main><label>${safePrompt}</label><input id="answer" autofocus></main>
 <footer><button class="cancel" id="cancel">Cancel</button><button class="primary" id="ok">OK</button></footer>
 <script>
 const answer = document.getElementById('answer');

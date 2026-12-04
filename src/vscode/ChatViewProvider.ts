@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { randomBytes } from 'crypto';
 import { ChatController } from '../agent/ChatController';
 import { WebviewMessage } from '../types';
 import { log } from '../utils/Logger';
@@ -36,7 +37,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private html(webview: vscode.Webview, scriptUri: vscode.Uri): string {
-    const nonce = Array.from({ length: 32 }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'.charAt(Math.floor(Math.random() * 62))).join('');
+    const nonce = randomBytes(32).toString('base64');
     return `<!DOCTYPE html>
 <html lang="en">
 <head>

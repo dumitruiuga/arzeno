@@ -103,7 +103,13 @@ export class SettingsStore {
       if (!value) continue;
       const secretKey = `arzeno.provider-api-key.${providerId}`;
       const existing = await this.storage.secrets.get(secretKey);
-      if (!existing) await this.storage.secrets.store(secretKey, value);
+      if (!existing) {
+        try {
+          await this.storage.secrets.store(secretKey, value);
+        } catch {
+          // Encryption unavailable: keep the key in memory only; it will not persist.
+        }
+      }
     }
 
     const rawSettings = this.storage.get<Partial<AppSettings>>(SETTINGS_KEY);

@@ -47,8 +47,10 @@ export class DesktopStorage implements HostStorage {
       }
     },
     store: async (key: string, value: string): Promise<void> => {
-      // Never write a key in plain text: without OS encryption it is kept for this session only.
-      if (!safeStorage.isEncryptionAvailable()) return;
+      // Never write a key in plain text: without OS encryption the key is kept for this session only.
+      if (!safeStorage.isEncryptionAvailable()) {
+        throw new Error('OS encryption is unavailable: the API key will not persist across restarts.');
+      }
       this.secretValues[key] = safeStorage.encryptString(value).toString('base64');
       writeJson(this.secretsPath, this.secretValues);
     },
