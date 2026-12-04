@@ -37,7 +37,8 @@
     "publish:mac": "node scripts/publish.js mac",
     "publish:linux": "node scripts/publish.js linux",
     "publish:all": "node scripts/publish.js all",
-    "publish:all:prod": "node scripts/publish.js all --prod"
+    "publish:all:prod": "node scripts/publish.js all --prod",
+    "release": "node scripts/release.js"
   },
   "engines": {
     "vscode": "^1.85.0"
