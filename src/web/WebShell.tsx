@@ -50,7 +50,7 @@ export function TopBar({ project, connection, username, view, onView, canSplit }
     <header className="aw-topbar">
       <a className="aw-brand" href="/">Arzeno</a>
       {project && <span className="aw-project-title" title={project}>{project}</span>}
-      {connection && connection !== 'open' && <span className="aw-status">{text(connection === 'connecting' ? 'connecting' : 'reconnecting')}</span>}
+      {connection && connection !== 'open' && connection !== 'failed' && <span className="aw-status">{text(connection === 'connecting' ? 'connecting' : 'reconnecting')}</span>}
       <span className="aw-grow" />
       {view && onView && <div className="aw-views" role="tablist">
         {(['chat', 'files', 'browser', ...(canSplit ? ['split'] : [])] as View[]).map((item) => <button key={item} role="tab" aria-selected={view === item} className={view === item ? 'aw-view-on' : ''} onClick={() => onView(item)}>
@@ -77,7 +77,9 @@ export function TopBar({ project, connection, username, view, onView, canSplit }
  * server's own overlays: in-page dialogs, toasts, the diff window and the new-project dialog.
  */
 export function WebShell({ project, username, onSignedOut }: { project: string; username?: string; onSignedOut: () => void }) {
+  const text = useTexts();
   const [connection, setConnection] = useState<ConnectionState>('connecting');
+  const [connectionError, setConnectionError] = useState<boolean>(false);
   const [dialogs, setDialogs] = useState<PendingDialog[]>([]);
   const [toasts, setToasts] = useState<Array<{ id: number; level: string; message: string }>>([]);
   const [diff, setDiff] = useState<FileChange | undefined>();
@@ -129,6 +131,7 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
     onChat: (message) => window.dispatchEvent(new MessageEvent('message', { data: message })),
     onState: setConnection,
     onSignedOut,
+    onFailed: () => setConnectionError(true),
     onServer: (message) => {
       switch (message.type) {
         case 'hello':
@@ -222,6 +225,11 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
 
   return <div className="aw-shell">
     <TopBar project={project} connection={connection} username={user} view={shown} onView={setView} canSplit={canSplit} />
+    {connectionError && <div className="aw-connection-error" role="alert">
+      <strong>{text('wsFailed')}</strong>
+      <p>{text('wsFailedHint')}</p>
+      <button className="btn btn-small" onClick={() => { setConnectionError(false); bridge.start(); }}>{text('retry')}</button>
+    </div>}
     <div className={`aw-work aw-show-${shown === 'chat' || shown === 'split' ? shown : 'files'}`}>
       <div className="aw-files">
         <div className="aw-pane" style={{ display: pane === 'files' ? 'flex' : 'none' }}>

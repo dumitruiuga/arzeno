@@ -41,14 +41,30 @@ export function clientAddress(request: http.IncomingMessage, trustProxy: boolean
   return forwarded || request.socket.remoteAddress || 'unknown';
 }
 
+/** The scheme the request arrived on: X-Forwarded-Proto when a trusted proxy set it, else the socket's own. */
+function requestScheme(request: http.IncomingMessage): string {
+  const forwarded = String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (forwarded === 'https' || forwarded === 'http') return forwarded;
+  return (request.socket as any).encrypted ? 'https' : 'http';
+}
+
+/**
+ * The origins this server accepts for changes and WebSocket upgrades.
+ * The scheme and Host of the request are always accepted, so the same server works from the public domain and from a
+ * local IP or port; ARZENO_PUBLIC_URL is added on top, for when the page is reached through a name the Host does not
+ * carry (a proxy that rewrites it, or a port the browser does not send).
+ */
+export function expectedOrigins(request: http.IncomingMessage, config: Pick<ServerConfig, 'publicUrl' | 'trustProxy'>): string[] {
+  const origins: string[] = [];
+  const host = String(request.headers.host || '').trim().toLowerCase();
+  if (host) origins.push(`${requestScheme(request)}://${host}`);
+  if (config.publicUrl && !origins.includes(config.publicUrl.toLowerCase())) origins.push(config.publicUrl.toLowerCase());
+  return origins;
+}
+
 /** The origin this server is reached at: ARZENO_PUBLIC_URL, or the scheme and Host of the request. */
 export function expectedOrigin(request: http.IncomingMessage, config: Pick<ServerConfig, 'publicUrl' | 'trustProxy'>): string | undefined {
-  if (config.publicUrl) return config.publicUrl.toLowerCase();
-  const host = String(request.headers.host || '').trim().toLowerCase();
-  if (!host) return undefined;
-  const forwardedProto = config.trustProxy ? String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() : '';
-  const proto = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : (request.socket as any).encrypted ? 'https' : 'http';
-  return `${proto}://${host}`;
+  return expectedOrigins(request, config)[0];
 }
 
 /**
@@ -57,8 +73,7 @@ export function expectedOrigin(request: http.IncomingMessage, config: Pick<Serve
  */
 export function originAllowed(request: http.IncomingMessage, config: Pick<ServerConfig, 'publicUrl' | 'trustProxy'>): boolean {
   const origin = String(request.headers.origin || '').trim().toLowerCase();
-  const expected = expectedOrigin(request, config);
-  return Boolean(origin && expected && origin === expected);
+  return Boolean(origin && expectedOrigins(request, config).includes(origin));
 }
 
 export function securityHeaders(response: http.ServerResponse, https: boolean): void {

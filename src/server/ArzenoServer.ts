@@ -564,6 +564,12 @@ export class ArzenoServer {
 
   private upgrade(request: http.IncomingMessage, socket: Duplex, head: Buffer): void {
     const refuse = (status: number, text: string) => {
+      logError(`server: WebSocket upgrade refused ${status} ${text}`, {
+        origin: request.headers.origin,
+        host: request.headers.host,
+        address: clientAddress(request, this.config.trustProxy),
+        url: request.url
+      });
       socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       socket.destroy();
     };

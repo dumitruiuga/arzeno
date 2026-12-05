@@ -19,6 +19,10 @@
 .aw-error { margin: 0; padding: 8px 10px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); }
 .aw-warning, .aw-insecure { margin: 0; padding: 8px 10px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--yellow) 14%, transparent); color: var(--yellow); }
 .aw-insecure { border-radius: 0; padding: 4px 12px; font-size: 11.5px; text-align: center; }
+.aw-connection-error { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--red) 10%, var(--surface)); }
+.aw-connection-error strong { color: var(--red); font-size: 14px; }
+.aw-connection-error p { margin: 0; font-size: 12.5px; color: var(--text-2); }
+.aw-connection-error .btn { align-self: flex-start; }
 
 /* Top bar */
 .aw-topbar { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; height: 40px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--border); background: var(--surface); }

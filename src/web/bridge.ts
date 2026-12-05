@@ -1,7 +1,7 @@
 import { refreshSession } from './api';
 import type { ServerToUi, UiToServer } from '../server/protocol';
 
-export type ConnectionState = 'connecting' | 'open' | 'reconnecting';
+export type ConnectionState = 'connecting' | 'open' | 'reconnecting' | 'failed';
 
 export interface BridgeHandlers {
   /** A chat message for the shared UI (App listens for window "message" events, as in VS Code and the desktop app). */
@@ -10,6 +10,8 @@ export interface BridgeHandlers {
   onState(state: ConnectionState): void;
   /** The session ended and could not be renewed. */
   onSignedOut(): void;
+  /** The WebSocket could not connect after several attempts (proxy, origin, network). */
+  onFailed?(): void;
 }
 
 const MAX_QUEUED = 200;
@@ -29,6 +31,7 @@ export class Bridge {
   constructor(private readonly project: string, private readonly handlers: BridgeHandlers) {}
 
   start(): void {
+    this.attempts = 0;
     this.connect();
   }
 
@@ -86,6 +89,12 @@ export class Bridge {
         }
       }
       this.attempts++;
+      // After several failed attempts, give up and show an error (proxy, origin, network).
+      if (this.attempts >= 8) {
+        this.handlers.onState('failed');
+        this.handlers.onFailed?.();
+        return;
+      }
       this.handlers.onState('reconnecting');
       setTimeout(() => this.connect(), Math.min(15_000, 500 * 2 ** Math.min(this.attempts, 5)));
     };
