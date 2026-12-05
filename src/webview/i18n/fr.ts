@@ -163,6 +163,8 @@ const fr: Translation = {
   'settings.reasoningLow': 'Faible',
   'settings.reasoningMedium': 'Moyen',
   'settings.reasoningHigh': 'Élevé',
+  'settings.reasoningXhigh': 'Très élevé',
+  'settings.reasoningModelLevels': 'Seuls les niveaux acceptés par ce modèle, selon son serveur, sont affichés.',
   'settings.reasoningRecommended': 'Recommandé',
   'settings.reasoningSlow': 'beaucoup plus lent',
   'settings.reasoningNote': 'Envoyé aux serveurs locaux (llama.cpp, vLLM) et à OpenRouter ; les modèles sans réglage de raisonnement l\'ignorent.',

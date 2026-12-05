@@ -13,6 +13,64 @@ import { IModelProvider } from './IModelProvider';
  */
 export type ReasoningStyle = 'template' | 'openrouter' | 'none';
 
+/** Reasoning efforts from lowest to highest, for picking the closest one a template accepts. */
+const EFFORT_ORDER = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * The efforts a model's chat template accepts, learned from its error, by server and model. Templates differ:
+ * gpt-oss takes low/medium/high, Inkling none..high, Qwen 4 "xhigh, high, low and off" (no medium, no none).
+ */
+const learnedEfforts = new Map<string, string[]>();
+
+/** Servers and models whose /props were already read (found or not), so each is asked once. */
+const effortsProbed = new Set<string>();
+
+/**
+ * The efforts a llama.cpp server's chat template accepts, from its /props: the template's own check
+ * (`reasoning_effort not in ('xhigh', 'high', 'low', 'off')`), else chat_template_caps.reasoning_effort_levels.
+ */
+export function effortsFromProps(props: any): string[] | undefined {
+  const template = typeof props?.chat_template === 'string' ? props.chat_template : '';
+  const check = /reasoning_effort\s+not\s+in\s*[([]([^)\]]*)[)\]]/.exec(template);
+  if (check) {
+    const efforts = [...check[1].matchAll(/['"]([\w-]+)['"]/g)].map((match) => match[1].toLowerCase());
+    if (efforts.length > 0) return efforts;
+  }
+  const levels = props?.chat_template_caps?.reasoning_effort_levels;
+  if (Array.isArray(levels) && levels.length > 0) {
+    const efforts = levels.map((level: unknown) => String(level).toLowerCase());
+    // Thinking turned off is sent as effort "off" to a template that has it.
+    return /['"]off['"]/.test(template) && !efforts.includes('off') ? [...efforts, 'off'] : efforts;
+  }
+  return undefined;
+}
+
+/** The list in a template's error such as "Unexpected reasoning effort medium. Supported efforts are xhigh, high, low and off." */
+export function parseSupportedEfforts(message: string): string[] | undefined {
+  const match = /supported (?:reasoning )?efforts? (?:are|:)\s*([^.\n"\\]+)/i.exec(message);
+  if (!match) return undefined;
+  const efforts = match[1].split(/\s*,\s*|\s+and\s+|\s+or\s+/).map((item) => item.trim().toLowerCase()).filter((item) => /^[a-z][\w-]*$/.test(item));
+  return efforts.length > 0 ? efforts : undefined;
+}
+
+/**
+ * The accepted effort closest to the one asked for: "off" maps to off, none or minimal; any other level to the
+ * nearest by EFFORT_ORDER, the higher one on a tie (medium becomes high where only low and high exist). Where
+ * thinking cannot be turned off, "off" becomes the lowest level.
+ */
+export function pickEffort(requested: string, supported: string[]): string {
+  if (supported.includes(requested)) return requested;
+  const rank = (effort: string) => EFFORT_ORDER.indexOf(effort);
+  const thinking = supported.filter((effort) => !['off', 'none'].includes(effort) && rank(effort) >= 0);
+  if (requested === 'off') {
+    // A template that cannot turn thinking off gets its lowest level.
+    return ['off', 'none', 'minimal'].find((effort) => supported.includes(effort)) || [...thinking].sort((a, b) => rank(a) - rank(b))[0] || requested;
+  }
+  if (thinking.length === 0) return requested;
+  const target = rank(requested);
+  return [...thinking].sort((a, b) => Math.abs(rank(a) - target) - Math.abs(rank(b) - target) || rank(b) - rank(a))[0];
+}
+
 /**
  * Progress of the tool call being streamed (the last one), so the UI can show "Writing index.html… 11K tokens"
  * instead of a bare "Thinking" while a model writes a large file into the arguments.
@@ -67,14 +125,66 @@ export class OpenAICompatibleProvider implements IModelProvider {
   applyReasoning(payload: Record<string, any>, reasoning: ChatRequest['reasoning']): void {
     if (!reasoning || reasoning === 'auto') return;
     if (this.reasoningStyle === 'template') {
-      // 'none' is the lowest effort level in templates that take one (Inkling, OpenAI's own scale); a template that
-      // rejects it makes the request fail, and the agent then retries without the reasoning level.
+      // 'none' is the lowest effort level in templates that take one (Inkling, OpenAI's own scale). A template that
+      // rejects a level names the ones it takes; they are learned, and from then on the closest one is sent.
+      const supported = learnedEfforts.get(this.effortKey());
+      const effort = reasoning === 'off' ? (supported ? pickEffort('off', supported) : 'none') : (supported ? pickEffort(reasoning, supported) : reasoning);
       payload.chat_template_kwargs = reasoning === 'off'
-        ? { enable_thinking: false, reasoning_effort: 'none' }
-        : { enable_thinking: true, reasoning_effort: reasoning };
+        ? { enable_thinking: false, reasoning_effort: effort }
+        : { enable_thinking: true, reasoning_effort: effort };
     } else if (this.reasoningStyle === 'openrouter') {
-      payload.reasoning = reasoning === 'off' ? { enabled: false } : { effort: reasoning };
+      payload.reasoning = reasoning === 'off' ? { enabled: false } : { effort: reasoning === 'xhigh' ? 'high' : reasoning };
     }
+  }
+
+  private effortKey(): string {
+    return `${this.baseUrl}|${this.modelId}`;
+  }
+
+  /**
+   * Before the first request with a reasoning level, reads which levels the model's template accepts from the
+   * server's /props (llama.cpp), once per server and model, so the first request already sends one it takes.
+   * Other servers answer 404 at once; an error from the template still teaches the list (learnSupportedEfforts).
+   */
+  private async probeEfforts(reasoning: ChatRequest['reasoning']): Promise<void> {
+    if (this.reasoningStyle !== 'template' || !reasoning || reasoning === 'auto') return;
+    const key = this.effortKey();
+    if (effortsProbed.has(key) || learnedEfforts.has(key)) return;
+    effortsProbed.add(key);
+    try {
+      const root = this.baseUrl.replace(/\/v1$/, '');
+      const response = await httpClient.get(`${root}/props`, { timeout: 3000, ...(this.apiKey ? { headers: { Authorization: `Bearer ${this.apiKey}` } } : {}) });
+      const efforts = effortsFromProps(response.data);
+      if (efforts) learnedEfforts.set(key, efforts);
+    } catch (error: any) {
+      // Not llama.cpp (it answered, e.g. 404): the template's error, if any, will say. Not reachable: ask next time.
+      if (!error?.response) effortsProbed.delete(key);
+    }
+  }
+
+  /** The reasoning efforts the model's chat template accepts, once known (from /props or its error); else undefined. */
+  knownEfforts(): string[] | undefined {
+    return this.reasoningStyle === 'template' ? learnedEfforts.get(this.effortKey()) : undefined;
+  }
+
+  /** Reads the efforts the model accepts from the server when not known yet (once per server and model). */
+  async detectEfforts(): Promise<string[] | undefined> {
+    await this.probeEfforts('medium');
+    return this.knownEfforts();
+  }
+
+  /**
+   * Learns the efforts a template accepts from its error. True when the list is new, so the request is worth
+   * sending again at once with the closest accepted level (a list already known means the level was not the cause).
+   */
+  learnSupportedEfforts(errorText: string): boolean {
+    if (this.reasoningStyle !== 'template') return false;
+    const efforts = parseSupportedEfforts(errorText);
+    if (!efforts) return false;
+    const key = this.effortKey();
+    const known = learnedEfforts.get(key);
+    learnedEfforts.set(key, efforts);
+    return JSON.stringify(known) !== JSON.stringify(efforts);
   }
 
   /**
@@ -87,6 +197,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
   }
 
   async invokeAsync(request: ChatRequest, tools: ToolDefinition[] = [], signal?: AbortSignal): Promise<ChatCompletionResponse> {
+    await this.probeEfforts(request.reasoning);
     const startedAt = Date.now();
     try {
       const headers: Record<string, string> = {
@@ -143,6 +254,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
       };
     } catch (error: any) {
       const detail = this.extractErrorDetail(error);
+      if (request.reasoning && request.reasoning !== 'auto' && this.learnSupportedEfforts(detail || '')) return this.invokeAsync(request, tools, signal);
       throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}`);
     }
   }
@@ -210,6 +322,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
     onContent: (content: string, metrics?: GenerationMetrics, reasoning?: string, toolProgress?: ToolCallProgress) => void,
     signal?: AbortSignal
   ): Promise<ChatCompletionResponse> {
+    await this.probeEfforts(request.reasoning);
     const startedAt = Date.now();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -249,6 +362,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
       });
     } catch (error: any) {
       const detail = await this.readErrorDetail(error);
+      if (request.reasoning && request.reasoning !== 'auto' && this.learnSupportedEfforts(detail || '')) return this.invokeStreamAsync(request, tools, onContent, signal);
       throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}`);
     }
     return new Promise((resolve, reject) => {

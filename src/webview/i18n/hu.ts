@@ -163,6 +163,8 @@ const hu: Translation = {
   'settings.reasoningLow': 'Alacsony',
   'settings.reasoningMedium': 'Közepes',
   'settings.reasoningHigh': 'Magas',
+  'settings.reasoningXhigh': 'Nagyon magas',
+  'settings.reasoningModelLevels': 'Csak azok a szintek látszanak, amelyeket a modell a szervere szerint elfogad.',
   'settings.reasoningRecommended': 'Ajánlott',
   'settings.reasoningSlow': 'sokkal lassabb',
   'settings.reasoningNote': 'Helyi szervereknek (llama.cpp, vLLM) és az OpenRouternek küldjük; a gondolkodáskapcsoló nélküli modellek figyelmen kívül hagyják.',

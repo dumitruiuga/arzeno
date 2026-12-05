@@ -39,7 +39,7 @@ export interface ChatRequest {
   repeat_penalty?: number;
   max_tokens?: number;
   /** Reasoning level for this request; omitted or 'auto' leaves the server's default. */
-  reasoning?: 'auto' | 'off' | 'low' | 'medium' | 'high';
+  reasoning?: 'auto' | 'off' | 'low' | 'medium' | 'high' | 'xhigh';
 }
 
 /** A tool call the model is still writing (streaming): which tool, for which file, and how much of it so far. */

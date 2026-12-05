@@ -163,6 +163,8 @@ const de: Translation = {
   'settings.reasoningLow': 'Niedrig',
   'settings.reasoningMedium': 'Mittel',
   'settings.reasoningHigh': 'Hoch',
+  'settings.reasoningXhigh': 'Sehr hoch',
+  'settings.reasoningModelLevels': 'Es werden nur die Stufen gezeigt, die dieses Modell laut seinem Server annimmt.',
   'settings.reasoningRecommended': 'Empfohlen',
   'settings.reasoningSlow': 'viel langsamer',
   'settings.reasoningNote': 'Wird an lokale Server (llama.cpp, vLLM) und OpenRouter gesendet; Modelle ohne Denkschalter ignorieren es.',

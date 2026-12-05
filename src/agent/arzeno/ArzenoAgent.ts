@@ -1594,8 +1594,9 @@ export type RunawayReasoning = 'length' | 'code';
  * that grows with the chosen level (low 30%, default and medium 50%, high 75%), never under 3000 tokens.
  */
 export function runawayReasoningLimit(maxTokens: number, level: ChatRequest['reasoning'] = 'auto'): number {
-  const share = level === 'low' ? 0.3 : level === 'high' ? 0.75 : 0.5;
-  const cap = level === 'low' ? 6000 : level === 'high' ? 24000 : 12000;
+  const high = level === 'high' || level === 'xhigh';
+  const share = level === 'low' ? 0.3 : high ? 0.75 : 0.5;
+  const cap = level === 'low' ? 6000 : high ? 24000 : 12000;
   return Math.max(3000, Math.min(cap, Math.floor(maxTokens * share)));
 }
 

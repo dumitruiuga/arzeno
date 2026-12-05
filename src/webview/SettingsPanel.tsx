@@ -761,6 +761,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
             <option value="low">{t('settings.reasoningLow')}</option>
             <option value="medium">{t('settings.reasoningMedium')}</option>
             <option value="high">{t('settings.reasoningHigh')}</option>
+            <option value="xhigh">{t('settings.reasoningXhigh')}</option>
           </select>
           <small className="setting-hint setting-hint-block">{t('settings.reasoningHint')} {t('settings.reasoningNote')}</small>
         </label>

@@ -1,5 +1,6 @@
+import * as http from 'http';
 import { describe, expect, it } from 'vitest';
-import { OpenAICompatibleProvider, toolCallProgress } from '../src/providers/OpenAICompatibleProvider';
+import { OpenAICompatibleProvider, effortsFromProps, parseSupportedEfforts, pickEffort, toolCallProgress } from '../src/providers/OpenAICompatibleProvider';
 
 describe('OpenAICompatibleProvider text tool calls', () => {
   it('parses DSML function_call wrappers emitted by compatible models', () => {
@@ -63,5 +64,104 @@ describe('tool call progress while streaming', () => {
       id: 'call_1',
       arguments: args
     });
+  });
+});
+
+describe('reasoning levels a chat template accepts', () => {
+  const qwen4Template = "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\n{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}";
+  const qwen4Error = 'Jinja Exception: Unexpected reasoning effort medium. Supported efforts are xhigh, high, low and off.';
+
+  it('reads them from the template, the server caps or the error', () => {
+    expect(effortsFromProps({ chat_template: qwen4Template })).toEqual(['xhigh', 'high', 'low', 'off']);
+    expect(effortsFromProps({ chat_template: "x == 'off'", chat_template_caps: { reasoning_effort_levels: ['low', 'high', 'xhigh'] } })).toEqual(['low', 'high', 'xhigh', 'off']);
+    expect(effortsFromProps({ chat_template: '{{ messages }}' })).toBeUndefined();
+    expect(parseSupportedEfforts(qwen4Error)).toEqual(['xhigh', 'high', 'low', 'off']);
+    expect(parseSupportedEfforts('Unknown reasoning_effort: none')).toBeUndefined();
+  });
+
+  it('picks the closest accepted level', () => {
+    const qwen4 = ['xhigh', 'high', 'low', 'off'];
+    expect(pickEffort('medium', qwen4)).toBe('high');
+    expect(pickEffort('low', qwen4)).toBe('low');
+    expect(pickEffort('off', qwen4)).toBe('off');
+    expect(pickEffort('off', ['none', 'low', 'medium', 'high'])).toBe('none');
+    expect(pickEffort('high', ['low', 'medium'])).toBe('medium');
+  });
+
+  const serve = (handler: (url: string, body: any) => { status: number; json: any }) => new Promise<{ url: string; bodies: any[]; close: () => void }>((resolve) => {
+    const bodies: any[] = [];
+    const server = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        const body = raw ? JSON.parse(raw) : undefined;
+        if (body) bodies.push(body);
+        const { status, json } = handler(req.url || '', body);
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(json));
+      });
+    });
+    server.listen(0, '127.0.0.1', () => resolve({ url: `http://127.0.0.1:${(server.address() as any).port}`, bodies, close: () => server.close() }));
+  });
+  const reply = { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 1 } };
+
+  it('asks a llama.cpp server once which levels it takes, and sends the closest from the first request', async () => {
+    let propsCalls = 0;
+    const server = await serve((url) => {
+      if (url === '/props') { propsCalls++; return { status: 200, json: { chat_template: qwen4Template } }; }
+      return { status: 200, json: reply };
+    });
+    try {
+      const provider = new OpenAICompatibleProvider(`${server.url}/v1`, 'qwen4-props');
+      await provider.invokeAsync({ messages: [{ role: 'user', content: 'hi' }], reasoning: 'medium' });
+      await provider.invokeAsync({ messages: [{ role: 'user', content: 'hi' }], reasoning: 'off' });
+      expect(server.bodies.map((body) => body.chat_template_kwargs)).toEqual([
+        { enable_thinking: true, reasoning_effort: 'high' },
+        { enable_thinking: false, reasoning_effort: 'off' }
+      ]);
+      expect(propsCalls).toBe(1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('detects the levels before any request, for the picker', async () => {
+    const server = await serve((url) => (url === '/props' ? { status: 200, json: { chat_template: qwen4Template } } : { status: 200, json: reply }));
+    try {
+      const provider = new OpenAICompatibleProvider(`${server.url}/v1`, 'qwen4-detect');
+      expect(provider.knownEfforts()).toBeUndefined();
+      expect(await provider.detectEfforts()).toEqual(['xhigh', 'high', 'low', 'off']);
+      expect(new OpenAICompatibleProvider(`${server.url}/v1`, 'qwen4-detect').knownEfforts()).toEqual(['xhigh', 'high', 'low', 'off']);
+      expect(server.bodies).toEqual([]);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('learns the levels from the template error and sends the request again at once', async () => {
+    const server = await serve((url, body) => {
+      if (url === '/props') return { status: 404, json: {} };
+      const effort = body?.chat_template_kwargs?.reasoning_effort;
+      return ['xhigh', 'high', 'low', 'off'].includes(effort) ? { status: 200, json: reply } : { status: 500, json: { error: { code: 500, message: qwen4Error } } };
+    });
+    try {
+      const provider = new OpenAICompatibleProvider(`${server.url}/v1`, 'qwen4-error');
+      const result = await provider.invokeAsync({ messages: [{ role: 'user', content: 'hi' }], reasoning: 'medium' });
+      expect(result.content).toBe('ok');
+      expect(server.bodies.map((body) => body.chat_template_kwargs.reasoning_effort)).toEqual(['medium', 'high']);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe('reasoning levels with no thinking switch', () => {
+  it('sends the lowest level for off where thinking cannot be turned off, and high for xhigh on OpenRouter', () => {
+    expect(pickEffort('off', ['low', 'medium', 'high'])).toBe('low');
+    const openRouter = new OpenAICompatibleProvider('https://openrouter.ai/api/v1', 'm', 'k', 60, 'openrouter');
+    const payload: Record<string, any> = {};
+    openRouter.applyReasoning(payload, 'xhigh');
+    expect(payload).toEqual({ reasoning: { effort: 'high' } });
+    expect(openRouter.knownEfforts()).toBeUndefined();
   });
 });

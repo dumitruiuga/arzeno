@@ -37,12 +37,45 @@ export interface PermissionRule {
 
 /**
  * How much the model may think before it answers. 'auto' sends nothing and leaves the server's default;
- * 'off' asks the model not to think; 'low' / 'medium' / 'high' set the reasoning effort. Applied where the server
- * understands it: chat_template_kwargs on local servers (llama.cpp, vLLM: enable_thinking for Qwen3 and similar
+ * 'off' asks the model not to think; 'low' / 'medium' / 'high' / 'xhigh' set the reasoning effort. Applied where the
+ * server understands it: chat_template_kwargs on local servers (llama.cpp, vLLM: enable_thinking for Qwen3 and similar
  * templates, reasoning_effort for gpt-oss) and the reasoning parameter on OpenRouter.
  */
-export type ReasoningMode = 'auto' | 'off' | 'low' | 'medium' | 'high';
-export const REASONING_MODES: ReasoningMode[] = ['auto', 'off', 'low', 'medium', 'high'];
+export type ReasoningMode = 'auto' | 'off' | 'low' | 'medium' | 'high' | 'xhigh';
+export const REASONING_MODES: ReasoningMode[] = ['auto', 'off', 'low', 'medium', 'high', 'xhigh'];
+
+/** The levels offered while the model's accepted ones are not known: all but 'xhigh', which few models take. */
+export const DEFAULT_REASONING_MODES: ReasoningMode[] = ['auto', 'off', 'low', 'medium', 'high'];
+
+const THINKING_MODES: ReasoningMode[] = ['low', 'medium', 'high', 'xhigh'];
+
+/**
+ * The levels to offer for a model, from the reasoning efforts its chat template accepts (as the server reports
+ * them, e.g. Qwen 4: xhigh, high, low, off); undefined while they are not known. 'auto' is always there, 'off' only
+ * when the template can turn thinking off.
+ */
+export function reasoningModesFor(efforts?: string[]): ReasoningMode[] | undefined {
+  if (!efforts || efforts.length === 0) return undefined;
+  const thinking = THINKING_MODES.filter((mode) => efforts.includes(mode));
+  if (thinking.length === 0) return undefined;
+  const canTurnOff = efforts.some((effort) => ['off', 'none', 'minimal'].includes(effort));
+  return ['auto', ...(canTurnOff ? ['off' as ReasoningMode] : []), ...thinking];
+}
+
+/**
+ * The level actually sent for a chosen one, given the offered levels: the choice itself when offered, else the
+ * nearest thinking level (the higher one on a tie: medium becomes high where only low and high exist; off becomes
+ * the lowest where thinking cannot be turned off).
+ */
+export function effectiveReasoningMode(chosen: ReasoningMode, offered: ReasoningMode[]): ReasoningMode {
+  if (offered.includes(chosen)) return chosen;
+  const thinking = THINKING_MODES.filter((mode) => offered.includes(mode));
+  if (thinking.length === 0) return 'auto';
+  if (chosen === 'off') return thinking[0];
+  const rank = (mode: ReasoningMode) => THINKING_MODES.indexOf(mode);
+  const target = rank(chosen);
+  return [...thinking].sort((a, b) => Math.abs(rank(a) - target) - Math.abs(rank(b) - target) || rank(b) - rank(a))[0];
+}
 
 export interface AppSettings {
   activeProviderId: string;

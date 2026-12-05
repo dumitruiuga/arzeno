@@ -3,7 +3,7 @@ import * as os from 'os';
 import * as fs from 'fs';
 import { ArzenoAgent, killBackgroundShell, listBackgroundShells } from './arzeno/ArzenoAgent';
 import { ToolApprovalMeta } from './arzeno/types';
-import { AppSettings, ChatMode, Conversation, ConversationEvent, ConversationMessage, ExtensionMessage, resolveContextWindow, resolveModelVision, FileChange, ProviderModel, PromptAttachment, ProviderConfig, WebviewMessage, WorkspaceFileEntry } from '../types';
+import { AppSettings, ChatMode, Conversation, ConversationEvent, ConversationMessage, ExtensionMessage, reasoningModesFor, resolveContextWindow, resolveModelVision, FileChange, ProviderModel, PromptAttachment, ProviderConfig, WebviewMessage, WorkspaceFileEntry } from '../types';
 import { deleteStoredConversations, SettingsStore, storeActiveConversation } from '../settings';
 import { readStoredProjects, searchConversations, summarizeProjects } from './ConversationSearch';
 import { applyThinkingEvent } from './thinkingEvents';
@@ -609,6 +609,7 @@ export class ChatController {
         this.postMessage({ type: 'agent-status', status: this.status });
         this.postMessage({ type: 'draft', content: this.draftContent, attachments: this.draftAttachments });
         this.sendContextInfo();
+        void this.detectReasoningLevels();
         // A hidden view is destroyed with its cards; the agent is still waiting for these answers.
         for (const prompt of this.pendingPromptMessages.values()) this.postMessage(prompt);
         this.sendActiveFile();
@@ -1287,6 +1288,7 @@ export class ChatController {
     this.postMessage({ type: 'settings', settings: this.settings });
     this.postMessage({ type: 'agent-message', role: 'agent', content: 'Settings saved.' });
     void this.ensureActiveModelContext();
+    void this.detectReasoningLevels();
   }
 
   private addConversationMessage(message: ConversationMessage): void {
@@ -1517,8 +1519,23 @@ export class ChatController {
       messagesTokens,
       toolTokens,
       systemTokens,
-      vision: resolveModelVision(this.settings)
+      vision: resolveModelVision(this.settings),
+      reasoningLevels: reasoningModesFor(this.activeModelProvider()?.knownEfforts())
     });
+  }
+
+  /** The active model's provider when it is one that can learn the reasoning levels its template accepts. */
+  private activeModelProvider(): OpenAICompatibleProvider | undefined {
+    if (this.settings.providers.length === 0) return undefined;
+    const provider = ProviderFactory.createProvider(this.settings);
+    return provider instanceof OpenAICompatibleProvider ? provider : undefined;
+  }
+
+  /** Asks the active model's server which reasoning levels it accepts, so the picker offers only those. */
+  private async detectReasoningLevels(): Promise<void> {
+    const provider = this.activeModelProvider();
+    if (!provider || provider.knownEfforts()) return;
+    if (await provider.detectEfforts()) this.sendContextInfo();
   }
 
   private sendActiveFile(): void {

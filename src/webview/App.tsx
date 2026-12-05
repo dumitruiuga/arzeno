@@ -14,7 +14,7 @@ import {
   IconPlus, IconPuzzle, IconQuestion, IconRefresh, IconSearch, IconSettings, IconShield, IconSparkles, IconStop, IconSun, IconTerminal,
   IconTrash, IconUndo, IconX
 } from './Icons';
-import { AppSettings, BackgroundShellInfo, ChatMode, Conversation, CustomAgentInfo, ExtensionMessage, FileChange, GenerationMetrics, InstalledItem, PromptAttachment, StoreItem, ToolCallProgress, UpdateInfo, WebviewMessage, WorkspaceFileEntry } from '../types';
+import { AppSettings, BackgroundShellInfo, ChatMode, Conversation, CustomAgentInfo, ExtensionMessage, FileChange, GenerationMetrics, InstalledItem, PromptAttachment, ReasoningMode, StoreItem, ToolCallProgress, UpdateInfo, WebviewMessage, WorkspaceFileEntry } from '../types';
 import { useI18n, applyThemeToRoot } from './i18n';
 import { DesktopInspector, DesktopProject, DesktopSidebar } from './DesktopChrome';
 import { BackgroundTasksPanel, FloatingWindow, PopOut, ShellOutput, TaskAgent } from './BackgroundTasks';
@@ -517,6 +517,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [contextInfo, setContextInfo] = useState({ usedTokens: 0, maxTokens: 120000, reservedTokens: 4096, messagesTokens: 0, toolTokens: 0, systemTokens: 0 });
   const [showContext, setShowContext] = useState(false);
   const [modelVision, setModelVision] = useState<boolean | undefined>(undefined);
+  const [reasoningLevels, setReasoningLevels] = useState<ReasoningMode[] | undefined>(undefined);
   const [dragOver, setDragOver] = useState(false);
   const [pickState, setPickState] = useState<'idle' | 'waiting' | 'error'>('idle');
   const [pickMessage, setPickMessage] = useState('');
@@ -832,6 +833,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
             systemTokens: msg.systemTokens
           });
           setModelVision(msg.vision);
+          setReasoningLevels(msg.reasoningLevels);
           break;
         case 'background-tasks':
           setShells(msg.shells || []);
@@ -1680,6 +1682,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
               </label>
               <ReasoningPicker
                 value={settings?.reasoning || 'auto'}
+                levels={reasoningLevels}
                 disabled={!settings}
                 onChange={(reasoning) => {
                   if (!settings) return;

@@ -1,5 +1,5 @@
 import { FileChange, GenerationMetrics, PromptAttachment, ToolCallProgress, WorkspaceFileEntry } from './chat';
-import { AppSettings, ChatMode, ProviderConfig, ProviderModel } from './settings';
+import { AppSettings, ChatMode, ProviderConfig, ProviderModel, ReasoningMode } from './settings';
 
 export type StoreItemKind = 'skill' | 'agent';
 export interface StoreItem {
@@ -94,7 +94,7 @@ export type ExtensionMessage =
   | { type: 'store-update-status'; id: string; installed: boolean; updateAvailable: boolean }
   | { type: 'workspace-files'; entries: WorkspaceFileEntry[] }
   | { type: 'file-change'; change: FileChange }
-  | { type: 'context-info'; usedTokens: number; maxTokens: number; reservedTokens: number; messagesTokens: number; toolTokens: number; systemTokens: number; vision?: boolean }
+  | { type: 'context-info'; usedTokens: number; maxTokens: number; reservedTokens: number; messagesTokens: number; toolTokens: number; systemTokens: number; vision?: boolean; reasoningLevels?: ReasoningMode[] }
   | { type: 'context-snapshot'; content: string; agent?: string; running?: boolean; stats?: { usedTokens: number; maxTokens: number; reservedTokens: number; messagesTokens: number; toolTokens: number; systemTokens: number } }
   | { type: 'ready' }
   | { type: 'host-info'; kind: 'vscode' | 'desktop' | 'web'; workspace?: string }

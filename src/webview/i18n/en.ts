@@ -196,6 +196,8 @@ const en: Translation = {
   'settings.reasoningLow': 'Low',
   'settings.reasoningMedium': 'Medium',
   'settings.reasoningHigh': 'High',
+  'settings.reasoningXhigh': 'Very high',
+  'settings.reasoningModelLevels': 'Only the levels this model accepts are shown, as its server reports them.',
   'settings.reasoningRecommended': 'Recommended',
   'settings.reasoningSlow': 'much slower',
   'settings.reasoningNote': 'Sent to local servers (llama.cpp, vLLM) and OpenRouter; models without a reasoning switch ignore it.',

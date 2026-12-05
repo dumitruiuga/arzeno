@@ -239,6 +239,8 @@ const ro: Translation = {
   'settings.reasoningLow': 'Redus',
   'settings.reasoningMedium': 'Mediu',
   'settings.reasoningHigh': 'Ridicat',
+  'settings.reasoningXhigh': 'Foarte ridicat',
+  'settings.reasoningModelLevels': 'Sunt afișate doar nivelurile pe care le acceptă modelul, așa cum le raportează serverul lui.',
   'settings.reasoningRecommended': 'Recomandat',
   'settings.reasoningSlow': 'mult mai lent',
   'settings.reasoningNote': 'Se trimite serverelor locale (llama.cpp, vLLM) și la OpenRouter; modelele fără comutator de raționament îl ignoră.',
