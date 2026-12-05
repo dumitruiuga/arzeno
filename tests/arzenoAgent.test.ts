@@ -6,6 +6,7 @@ import { ArzenoAgent, approvalScope, countEscapedLines, detectRunawayReasoning, 
 import { AgentCallbacks, ToolApprovalMeta } from '../src/agent/AgentEngine';
 import { AppSettings, ChatCompletionResponse, ChatRequest, resolveContextWindow, ToolDefinition } from '../src/types';
 import { resolveFilePartLines, resolveOutputTokenBudget } from '../src/agent/arzeno/types';
+import { estimateTokens } from '../src/utils/TokenCounter';
 
 type Step = Partial<ChatCompletionResponse> | ((request: ChatRequest, tools: ToolDefinition[]) => Partial<ChatCompletionResponse>);
 
@@ -306,6 +307,27 @@ describe('ArzenoAgent', () => {
     expect(cb.messages.some((message) => message.includes('the model got stuck'))).toBe(true);
   });
 
+  it('counts the context in real tokens, as measured from the usage the server reports', async () => {
+    fs.writeFileSync(path.join(root, 'big.txt'), `${'word '.repeat(20)}\n`.repeat(200));
+    const run = async (scale?: number) => {
+      const { provider } = scriptedProvider([
+        { tool_calls: [{ id: 'r', name: 'read_file', parameters: { file_path: 'big.txt' } }] },
+        (request, tools) => ({
+          content: 'done',
+          ...(scale ? { metrics: { tokens: 1, durationMs: 1, tokensPerSecond: 1, promptTokens: Math.round((estimateTokens(request.messages) + JSON.stringify(tools).length / 4) * scale) } } : {})
+        })
+      ]);
+      const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+      await engine.run('read it', callbacks());
+      const stats = engine.getContextStats();
+      return stats.messagesTokens + stats.toolTokens + stats.systemTokens;
+    };
+    const estimated = await run();
+    expect((await run(1.4)) / estimated).toBeCloseTo(1.4, 1);
+    // An implausible report is capped.
+    expect((await run(5)) / estimated).toBeCloseTo(2, 1);
+  });
+
   it('never clears results of the current request, but clears tool results from earlier requests', async () => {
     fs.writeFileSync(path.join(root, 'one.txt'), `${'1'.repeat(100)}\n`.repeat(60));
     fs.writeFileSync(path.join(root, 'two.txt'), `${'2'.repeat(100)}\n`.repeat(60));
@@ -315,7 +337,7 @@ describe('ArzenoAgent', () => {
       { tool_calls: [{ id: 't', name: 'read_file', parameters: { file_path: 'two.txt' } }] },
       { content: 'second done' }
     ]);
-    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider });
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 14 }), [], [], { provider });
     const thinking: string[] = [];
     await engine.run('read one', callbacks());
     await engine.run('read two', callbacks({ onThinking: (content) => { thinking.push(content); } }));

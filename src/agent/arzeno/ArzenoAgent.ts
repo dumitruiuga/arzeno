@@ -139,6 +139,13 @@ export class ArzenoAgent {
   private lastKnownConversationLength = -1;
   private lastMetrics?: GenerationMetrics;
   /**
+   * Real prompt tokens per estimated one (characters / 4), measured from the usage the server reported for the
+   * last request: 1 until it reports one. Romanian, JSON and code take more tokens than 4 characters each (up to
+   * 1.4x seen with llama.cpp), so the raw estimate showed the context emptier than it was and compacted at a
+   * different real fill in every conversation.
+   */
+  private tokenScale = 1;
+  /**
    * Verbatim journal of everything the user wrote in this session (requests and mid-run guidance).
    * Compaction can summarize tool output and assistant text, but these are always carried over word for word.
    */
@@ -648,6 +655,7 @@ ${text}`;
         this.transcript.append('MODEL RESPONSE', response);
         response.metrics ??= this.estimateMetrics(request.messages, response.content || '', Date.now() - startedAt);
         this.lastMetrics = response.metrics;
+        this.calibrate(request.messages, tools, response.metrics);
         callbacks.onMetrics?.(response.metrics);
         if (response.reasoning && !stream) callbacks.onThinking?.(response.reasoning, false);
         return response;
@@ -1207,15 +1215,28 @@ ${text}`;
 
   // ===== Context management =====
 
-  /** Transcript tokens allowed before compaction (the threshold, or nearly the whole window when `full`). */
+  /** The usage the server reported for a request, against the estimate of what was sent: sets tokenScale. */
+  private calibrate(messages: ChatMessage[], tools: ToolDefinition[], metrics?: GenerationMetrics): void {
+    if (!metrics?.promptTokens || metrics.promptTokensEstimated) return;
+    const estimate = estimateTokens(messages) + Math.ceil(JSON.stringify(tools).length / 4);
+    if (estimate < 2000) return; // too small for a reliable ratio
+    this.tokenScale = Math.min(2, Math.max(0.75, metrics.promptTokens / estimate));
+  }
+
+  /**
+   * Transcript tokens allowed before compaction (the threshold, or nearly the whole window when `full`), in
+   * estimated tokens as the transcript is measured. The threshold is the share of the window the whole prompt may
+   * fill, in real tokens; the reply needs a reserve beyond it, so the prompt never goes past what is left after that.
+   */
   private contextAllowance(systemPrompt: string, tools: ToolDefinition[], full = false): number {
     const budget = this.resolveContextBudget();
-    // Account for a realistic reply size rather than the full max_tokens cap, so small windows keep more history.
+    // A realistic reply size rather than the full max_tokens cap, so small windows keep more history.
     const reserve = Math.min(resolveOutputTokenBudget(budget), 8192);
     const threshold = full ? 0.95 : Math.min(0.95, Math.max(0.5, this.settings.contextCompactionThreshold ?? 0.75));
-    // Fixed overhead (system prompt, tool schemas, output reserve) cannot be compacted; only the transcript can.
-    const fixed = estimateTokens([{ role: 'system', content: systemPrompt }]) + Math.ceil(JSON.stringify(tools).length / 4) + reserve;
-    return Math.max(budget * threshold - fixed, budget * 0.15);
+    const ceiling = Math.min(budget * threshold, budget - reserve);
+    // The system prompt and tool schemas cannot be compacted; only the transcript can.
+    const fixed = (estimateTokens([{ role: 'system', content: systemPrompt }]) + Math.ceil(JSON.stringify(tools).length / 4)) * this.tokenScale;
+    return Math.max(ceiling - fixed, budget * 0.15) / this.tokenScale;
   }
 
   private contextOverBudget(systemPrompt: string, tools: ToolDefinition[]): boolean {
@@ -1498,7 +1519,9 @@ ${source}
       return totals;
     }, { messagesTokens: 0, toolTokens: 0, systemTokens: fixed.systemTokens + fixed.toolTokens });
     if (this.liveRequest?.reply) stats.messagesTokens += Math.ceil(this.liveRequest.reply.length / 4);
-    return stats;
+    // In real tokens, as measured on the last request, so the context circle shows how full the window really is.
+    const scale = (tokens: number) => Math.round(tokens * this.tokenScale);
+    return { messagesTokens: scale(stats.messagesTokens), toolTokens: scale(stats.toolTokens), systemTokens: scale(stats.systemTokens) };
   }
 
   /** Context window of this agent, in tokens. */
