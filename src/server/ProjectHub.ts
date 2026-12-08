@@ -39,6 +39,9 @@ export interface ProjectHubOptions {
   browser?: () => LiveBrowser;
   /** The port the server itself listens on: the agent is told not to start servers on it, nor open it. */
   serverPort?: number;
+  /** The audit log of approval decisions, and the name to record as the actor. */
+  auditFile?: string;
+  auditActor?: () => string | undefined;
 }
 
 /** The part of ChatController the hub uses. */
@@ -276,6 +279,14 @@ export class ProjectHub {
 
   allClients(): UiClient[] {
     return [...this.clients];
+  }
+
+  auditFile(): string | undefined {
+    return this.options.auditFile;
+  }
+
+  auditActor(): string | undefined {
+    return this.options.auditActor?.();
   }
 
   /** The server's own port, which the agent must leave alone. */

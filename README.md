@@ -326,6 +326,15 @@ The answer goes to stdout and progress to stderr (`--json` prints one JSON objec
 - Edits stay inside the workspace (symlinks that point outside are refused); `.git`, `node_modules` and `.env` files are protected.
 - Shell commands that only read run without asking; everything else needs approval, and commands that chain or embed other commands are always confirmed. Destructive commands (disk formatting, `rm -rf /`, piping downloads into a shell) are refused.
 
+### Audit log
+
+Every decision about a tool that changes something (a file edit, a command, a deletion) is appended to `approvals.jsonl`, one JSON object per line: time, who, project, conversation, tool, parameters (secrets redacted, long values cut), approved or denied, and what decided it (`user`, `auto-approve`, `rule-allow`, `rule-deny`, `session-allow`, `skip-all`). Read-only calls are not recorded. The file rolls over to `approvals.jsonl.1` at 10 MB.
+
+- Server: `<data dir>/audit/approvals.jsonl`, with the signed-in user as the actor.
+- Desktop and VS Code: `~/.arzeno/audit/approvals.jsonl`.
+
+Read it with any text tool, for example `jq 'select(.decision=="denied")' approvals.jsonl`.
+
 ## License
 
 Arzeno is **source-available, not open source**. It is free for **personal use only**: you may install and run it on your own devices for your own private purposes.

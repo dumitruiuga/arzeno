@@ -35,6 +35,14 @@ export class WebHost implements HostAdapter {
     return this.folder;
   }
 
+  auditLogFile(): string | undefined {
+    return this.hub.auditFile();
+  }
+
+  auditActor(): string | undefined {
+    return this.hub.auditActor();
+  }
+
   reservedPorts(): number[] {
     const port = this.hub.serverPort();
     return port ? [port] : [];

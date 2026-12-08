@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import { ArzenoAgent, killBackgroundShell, listBackgroundShells } from './arzeno/ArzenoAgent';
 import { ScheduleStore } from './arzeno/ScheduleStore';
 import { ToolApprovalMeta } from './arzeno/types';
+import { AuditLog } from './AuditLog';
 import { AppSettings, ChatMode, Conversation, ConversationEvent, ConversationMessage, ExtensionMessage, reasoningModesFor, resolveContextWindow, resolveModelVision, FileChange, ProviderModel, PromptAttachment, ProviderConfig, WebviewMessage, WorkspaceFileEntry } from '../types';
 import { deleteStoredConversations, SettingsStore, storeActiveConversation } from '../settings';
 import { readStoredProjects, searchConversations, summarizeProjects } from './ConversationSearch';
@@ -68,6 +69,7 @@ export class ChatController {
   private mcpBridge: McpBridge;
   private readonly agentStore = new AgentStore();
   private permissionStore: PermissionRulesStore;
+  private readonly audit: AuditLog;
   /** provider:model whose context window is being detected in the background. */
   private detectingContextFor?: string;
 
@@ -142,6 +144,7 @@ export class ChatController {
     this.activity = current?.activity || [];
     this.events = current ? this.getConversationEvents(current) : [];
     this.mcpBridge = new McpBridge(this.settings.mcpServers);
+    this.audit = new AuditLog(this.host.auditLogFile?.());
     this.permissionStore = new PermissionRulesStore(this.settings.permissionRules);
     this.agent = this.createAgent();
     this.activeFile = this.getActiveFileContext();
@@ -709,27 +712,7 @@ export class ChatController {
           onAskUser: (question, options, multiSelect) => this.activeConversationId !== conversationIdAtStart
             ? Promise.resolve(undefined)
             : this.askUserQuestion(question, options, multiSelect),
-          onToolApprovalNeeded: (toolName, parameters, meta) => this.activeConversationId !== conversationIdAtStart
-            ? Promise.resolve(false)
-            : this.permissionStore.check(toolName, parameters) === 'deny'
-            ? Promise.resolve(false)
-            : meta?.readOnly
-            ? Promise.resolve(true)
-            // Reading another project asks even with auto-approve on; "allow for this session" covers that project.
-            : meta?.crossProject
-            ? (meta.scopeKey && this.sessionAllows.has(meta.scopeKey) ? Promise.resolve(true) : this.requestToolApproval(toolName, parameters, meta))
-            // Deleting files and installing skills always ask, even with auto-approve on.
-            : toolName === 'install_skill' || toolName === 'delete_file'
-            ? this.requestToolApproval(toolName, parameters, meta)
-            : this.autoApproveTools
-            ? Promise.resolve(true)
-            : this.permissionStore.check(toolName, parameters) === 'allow'
-            ? Promise.resolve(true)
-            : meta?.scopeKey && this.sessionAllows.has(meta.scopeKey)
-            ? Promise.resolve(true)
-            : this.skipAllTools
-              ? Promise.resolve(false)
-            : this.requestToolApproval(toolName, parameters, meta),
+          onToolApprovalNeeded: (toolName, parameters, meta) => this.decideToolApproval(conversationIdAtStart, toolName, parameters, meta),
           onPlanApproval: (plan) => this.activeConversationId !== conversationIdAtStart
             ? Promise.resolve({ approved: false })
             : this.requestPlanApproval(plan),
@@ -904,7 +887,10 @@ export class ChatController {
       }
 
       case 'approve':
-        if (message.scope === 'session' && typeof message.scopeKey === 'string' && message.scopeKey) this.sessionAllows.add(message.scopeKey);
+        if (message.scope === 'session' && typeof message.scopeKey === 'string' && message.scopeKey) {
+          this.sessionAllows.add(message.scopeKey);
+          this.audit.record({ actor: this.auditActor(), host: this.host.kind, project: this.getProjectRoot(), conversationId: this.activeConversationId, tool: 'session-grant', parameters: { scope: message.scopeKey }, decision: 'approved', via: 'user' });
+        }
         this.resolveToolApproval(message.id, true);
         break;
 
@@ -1095,6 +1081,51 @@ export class ChatController {
     const [picked] = await this.host.pickItems(items, { title: 'Arzeno question', placeHolder: question }) || [];
     if (!picked) return undefined;
     return picked.other ? typeAnswer() : picked.label;
+  }
+
+  /**
+   * Decides whether a tool call may run, and records the decision in the audit log: what was allowed or refused,
+   * and by what (a rule, auto-approve, an earlier "allow for this session", or the user's own answer).
+   * Read-only calls are not recorded; they change nothing.
+   */
+  private auditActor(): string | undefined {
+    try { return this.host.auditActor?.() ?? os.userInfo().username; } catch { return undefined; }
+  }
+
+  private async decideToolApproval(conversationId: string, toolName: string, parameters: Record<string, any>, meta?: ToolApprovalMeta): Promise<boolean> {
+    const finish = (approved: boolean, via: string, waitedMs?: number): boolean => {
+      this.audit.record({
+        actor: this.auditActor(),
+        host: this.host.kind,
+        project: this.getProjectRoot(),
+        conversationId,
+        tool: toolName,
+        parameters,
+        decision: approved ? 'approved' : 'denied',
+        via,
+        feedback: !approved ? meta?.feedback : undefined,
+        waitedMs
+      });
+      return approved;
+    };
+    const askUser = async (): Promise<boolean> => {
+      const asked = Date.now();
+      const approved = await this.requestToolApproval(toolName, parameters, meta);
+      return finish(approved, 'user', Date.now() - asked);
+    };
+    if (this.activeConversationId !== conversationId) return finish(false, 'conversation-not-in-view');
+    const rule = this.permissionStore.check(toolName, parameters);
+    if (rule === 'deny') return finish(false, 'rule-deny');
+    if (meta?.readOnly) return true;
+    // Reading another project asks even with auto-approve on; "allow for this session" covers that project.
+    if (meta?.crossProject) return meta.scopeKey && this.sessionAllows.has(meta.scopeKey) ? finish(true, 'session-allow') : askUser();
+    // Deleting files and installing skills always ask, even with auto-approve on.
+    if (toolName === 'install_skill' || toolName === 'delete_file') return askUser();
+    if (this.autoApproveTools) return finish(true, 'auto-approve');
+    if (rule === 'allow') return finish(true, 'rule-allow');
+    if (meta?.scopeKey && this.sessionAllows.has(meta.scopeKey)) return finish(true, 'session-allow');
+    if (this.skipAllTools) return finish(false, 'skip-all');
+    return askUser();
   }
 
   private async requestToolApproval(toolName: string, parameters: Record<string, any>, meta?: ToolApprovalMeta): Promise<boolean> {

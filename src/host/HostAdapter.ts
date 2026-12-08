@@ -58,6 +58,10 @@ export interface HostAdapter {
   readonly kind: HostKind;
   /** Folder the agent works in; undefined when none is open. */
   workspaceRoot(): string | undefined;
+  /** Where the audit log of approval decisions is written. Without it: ~/.arzeno/audit/approvals.jsonl. */
+  auditLogFile?(): string | undefined;
+  /** Who is acting, for the audit log (the signed-in user on the server). Without it the entries carry no name. */
+  auditActor?(): string | undefined;
   /** What this host can do about a new version (optional). Without it the About section links to the release page. */
   updateCapability?(): { canInstall: boolean; installHint?: string };
   /** Downloads and installs the new version and restarts the app. Resolves with a message for the user. */
