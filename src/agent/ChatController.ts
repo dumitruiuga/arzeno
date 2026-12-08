@@ -2,6 +2,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
 import { ArzenoAgent, killBackgroundShell, listBackgroundShells } from './arzeno/ArzenoAgent';
+import { ScheduleStore } from './arzeno/ScheduleStore';
 import { ToolApprovalMeta } from './arzeno/types';
 import { AppSettings, ChatMode, Conversation, ConversationEvent, ConversationMessage, ExtensionMessage, reasoningModesFor, resolveContextWindow, resolveModelVision, FileChange, ProviderModel, PromptAttachment, ProviderConfig, WebviewMessage, WorkspaceFileEntry } from '../types';
 import { deleteStoredConversations, SettingsStore, storeActiveConversation } from '../settings';
@@ -32,6 +33,8 @@ const HOST_NAMES: Record<HostKind, string> = { vscode: 'VS Code', desktop: 'the 
  * providers. It has no VS Code dependency; everything platform-specific goes through the HostAdapter, so the
  * extension and the desktop app run the same controller.
  */
+const SCHEDULE_CHECK_MS = 30000;
+
 export class ChatController {
   private agent: ArzenoAgent;
   private settingsStore: SettingsStore;
@@ -145,6 +148,25 @@ export class ChatController {
     void this.hydrateSecretSettings();
     host.onActiveEditorChange(() => this.sendActiveFile());
     void this.mcpBridge.start();
+    this.scheduleTimer = setInterval(() => this.runDueSchedules(), SCHEDULE_CHECK_MS);
+    this.scheduleTimer.unref?.();
+  }
+
+  private scheduleTimer?: ReturnType<typeof setInterval>;
+  private readonly scheduledQueue: string[] = [];
+
+  /**
+   * Prompts the agent scheduled with its schedule tool: when the project is idle, the next due one is sent as if the
+   * user had typed it. They run only while the app is open.
+   */
+  private runDueSchedules(): void {
+    if (this.disposed || this.activeWork.size > 0) return;
+    try {
+      for (const item of new ScheduleStore(this.settingsStore.workspaceId).takeDue()) this.scheduledQueue.push(item.prompt);
+    } catch { /* an unreadable schedule file is skipped */ }
+    const prompt = this.scheduledQueue.shift();
+    if (!prompt) return;
+    void this.handleMessage({ type: 'user-message', content: `[Scheduled] ${prompt}`, mode: this.selectedMode === 'plan' || this.selectedMode === 'ask' ? 'agent' : this.selectedMode });
   }
 
   /** Creates the agent for the active conversation, with the tools of the configured MCP servers. */
@@ -350,6 +372,7 @@ export class ChatController {
     this.cancelPendingPrompts();
     if (this.persistenceTimer) clearTimeout(this.persistenceTimer);
     this.persistenceTimer = undefined;
+    if (this.scheduleTimer) clearInterval(this.scheduleTimer);
     this.disposed = true;
     void this.mcpBridge.dispose();
   }
@@ -794,6 +817,7 @@ export class ChatController {
         }, message.mode, message.attachments, specialistInstructions).then(() => {
           if (this.activeConversationId === conversationIdAtStart) {
             runningAgent.markConversationLength(this.conversation.length);
+            void this.suggestNextPrompt(conversationIdAtStart, this.conversation.length);
           }
         });
         this.sendContextInfo();
@@ -1311,9 +1335,13 @@ export class ChatController {
     this.sendConversationList();
   }
 
-  private handleMessageAction(action: 'delete' | 'fork', role: ConversationMessage['role'], content: string): void {
+  private handleMessageAction(action: 'delete' | 'fork' | 'rewind', role: ConversationMessage['role'], content: string): void {
     const index = this.conversation.findIndex((message) => message.role === role && message.content === content);
     if (index < 0) return;
+    if (action === 'rewind') {
+      void this.rewindTo(index);
+      return;
+    }
     if (action === 'delete') {
       this.conversation = this.conversation.filter((_, messageIndex) => messageIndex !== index);
       this.events = this.events.filter((event) => event.type !== 'message' || event.role !== role || event.content !== content);
@@ -1337,6 +1365,40 @@ export class ChatController {
     });
     this.agent = this.createAgent();
     this.saveConversations();
+    this.postMessage({ type: 'conversation', messages: this.conversation, events: this.events });
+    this.sendConversationList();
+  }
+
+  /**
+   * Goes back to the moment before message `index`: the messages from it on are removed and the files the agent
+   * changed after that point are put back as they were (the diffs it recorded are applied in reverse).
+   */
+  private async rewindTo(index: number): Promise<void> {
+    if (this.activeWork.size > 0) {
+      this.postMessage({ type: 'agent-message', role: 'agent', content: 'Stop the agent before rewinding the conversation.' });
+      return;
+    }
+    let seen = 0;
+    let cut = this.events.length;
+    for (let position = 0; position < this.events.length; position++) {
+      const event = this.events[position];
+      if (event.type === 'message' && event.role !== 'thinking') {
+        if (seen === index) { cut = position; break; }
+        seen++;
+      }
+    }
+    const changes = this.events.slice(cut).filter((event): event is Extract<ConversationEvent, { type: 'file-change' }> => event.type === 'file-change' && event.decision !== 'undone');
+    const files = new Set(changes.map((event) => event.change.filePath));
+    const removed = this.conversation.length - index;
+    const detail = `${removed} message${removed === 1 ? '' : 's'} will be removed${files.size > 0 ? ` and ${files.size} file${files.size === 1 ? '' : 's'} changed since then will be restored: ${[...files].slice(0, 8).join(', ')}` : ''}.`;
+    if (!(await this.host.confirm('Rewind the conversation to before this message?', detail, 'Rewind'))) return;
+    for (const event of [...changes].reverse()) this.agent.undoChange(event.change);
+    this.leaveConversation(this.activeConversationId);
+    this.cancelPendingPrompts();
+    this.conversation = this.conversation.slice(0, index);
+    this.events = this.events.slice(0, cut);
+    this.agent = this.createAgent();
+    this.persistConversation();
     this.postMessage({ type: 'conversation', messages: this.conversation, events: this.events });
     this.sendConversationList();
   }
@@ -1902,6 +1964,35 @@ export class ChatController {
     const message = response.content.replace(/^```[a-z]*\s*\n?|\n?```\s*$/gi, '').replace(/^["']|["']$/g, '').trim();
     if (!message) throw new Error('The model returned an empty commit message.');
     return message;
+  }
+
+  /** After a run: asks the model for the most likely next request and shows it in the empty input (Tab accepts it). */
+  private async suggestNextPrompt(conversationId: string, length: number): Promise<void> {
+    try {
+      if (this.status !== 'idle') return;
+      const recent = this.conversation.filter((m) => m.role !== 'thinking').slice(-4);
+      if (recent.length < 2 || recent[recent.length - 1].role !== 'agent') return;
+      const transcript = recent.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 1500)}`).join('\n\n');
+      const provider = ProviderFactory.createProvider(this.settings);
+      const response = await provider.invokeAsync({
+        messages: [
+          {
+            role: 'system',
+            content: 'You predict what the user will type next in a coding-agent chat. Reply with ONE short follow-up request (at most 12 words) that the user is most likely to want next, written as the user would write it, in the language the user has been using. Return only that request: no quotes, no preamble, no explanation. If no natural follow-up exists, return nothing.'
+          },
+          { role: 'user', content: transcript }
+        ],
+        temperature: Math.min(this.settings.temperature, 0.3),
+        max_tokens: 120
+      });
+      const suggestion = response.content.replace(/^["'`]+|["'`]+$/g, '').split('\n')[0].trim();
+      // Stale if the user moved on while the model was thinking.
+      if (!suggestion || suggestion.length > 200) return;
+      if (this.activeConversationId !== conversationId || this.conversation.length !== length || this.status !== 'idle') return;
+      this.postMessage({ type: 'prompt-suggestion', content: suggestion });
+    } catch (error: any) {
+      log(`Next-prompt suggestion skipped: ${error?.message || error}`);
+    }
   }
 
   private async enhancePrompt(content: string): Promise<void> {

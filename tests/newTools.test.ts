@@ -1,0 +1,382 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { applyChunks, parsePatch } from '../src/agent/arzeno/ApplyPatch';
+import { ArzenoToolExecutor } from '../src/agent/arzeno/ArzenoToolExecutor';
+import { ArzenoAgent } from '../src/agent/arzeno/ArzenoAgent';
+import { spillLargeOutput } from '../src/agent/arzeno/ToolOutputSpill';
+import { hooksFor, runHooks } from '../src/agent/arzeno/HookRunner';
+import { nextDailyRun, ScheduleStore } from '../src/agent/arzeno/ScheduleStore';
+import { formatHits, parseDuckDuckGo } from '../src/agent/arzeno/WebSearch';
+import { bubblewrapArguments } from '../src/agent/arzeno/Sandbox';
+import { diagnosticLines, hoverText, symbolLines } from '../src/agent/arzeno/LspClient';
+import { TerminalManager } from '../src/agent/arzeno/PersistentTerminal';
+import { configureAgentRuntime } from '../src/agent/AgentRuntime';
+import { parseArguments } from '../src/cli/headless';
+import { AppSettings, ChatCompletionResponse, ChatRequest, DEFAULT_SETTINGS, ToolDefinition } from '../src/types';
+
+let root: string;
+let temp: string;
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'arzeno-new-'));
+  temp = fs.mkdtempSync(path.join(os.tmpdir(), 'arzeno-new-temp-'));
+  configureAgentRuntime({ tempRoot: temp });
+});
+afterEach(() => {
+  configureAgentRuntime({});
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  fs.rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+});
+
+describe('apply_patch', () => {
+  const patch = (body: string) => `*** Begin Patch\n${body}\n*** End Patch`;
+
+  it('parses add, update, move and delete operations', () => {
+    const operations = parsePatch(patch('*** Add File: a.txt\n+one\n+two\n*** Update File: b.txt\n*** Move to: c.txt\n@@ fn\n keep\n-old\n+new\n*** Delete File: d.txt'));
+    expect(operations.map((operation) => operation.kind)).toEqual(['add', 'update', 'delete']);
+    expect(operations[0]).toMatchObject({ path: 'a.txt', content: 'one\ntwo\n' });
+    expect(operations[1]).toMatchObject({ path: 'b.txt', moveTo: 'c.txt' });
+  });
+
+  it('rejects a patch without markers or with a bad line', () => {
+    expect(() => parsePatch('nothing')).toThrow(/Begin Patch/);
+    expect(() => parsePatch('*** Begin Patch\n*** Add File: a\nplain\n*** End Patch')).toThrow(/start with "\+"/);
+    expect(() => parsePatch('*** Begin Patch\n*** Add File: a\n+x')).toThrow(/End Patch/);
+  });
+
+  it('applies chunks even when the indentation differs, and keeps CRLF files', () => {
+    const original = 'function a() {\r\n  return 1;\r\n}\r\n';
+    const [operation] = parsePatch(patch('*** Update File: x.ts\n function a() {\n-return 1;\n+return 2;\n }'));
+    const updated = applyChunks(original, (operation as any).chunks, 'x.ts');
+    expect(updated).toBe('function a() {\r\n  return 2;\r\n}\r\n');
+  });
+
+  it('says which change did not match', () => {
+    const [operation] = parsePatch(patch('*** Update File: x.ts\n-missing line\n+x'));
+    expect(() => applyChunks('abc\n', (operation as any).chunks, 'x.ts')).toThrow(/change 1 does not match/);
+  });
+
+  it('applies a multi-file patch through the executor, all or nothing', () => {
+    fs.writeFileSync(path.join(root, 'a.txt'), 'hello\nworld\n');
+    fs.writeFileSync(path.join(root, 'old.txt'), 'bye\n');
+    const executor = new ArzenoToolExecutor(root, undefined);
+    executor.readFile('a.txt');
+    executor.readFile('old.txt');
+    const ok = executor.applyPatch(patch('*** Update File: a.txt\n hello\n-world\n+there\n*** Add File: sub/new.txt\n+fresh\n*** Delete File: old.txt'));
+    expect(ok.success).toBe(true);
+    expect(fs.readFileSync(path.join(root, 'a.txt'), 'utf8')).toBe('hello\nthere\n');
+    expect(fs.readFileSync(path.join(root, 'sub', 'new.txt'), 'utf8')).toBe('fresh\n');
+    expect(fs.existsSync(path.join(root, 'old.txt'))).toBe(false);
+    expect(ok.changes).toHaveLength(3);
+
+    fs.writeFileSync(path.join(root, 'b.txt'), 'one\n');
+    executor.readFile('b.txt');
+    const failed = executor.applyPatch(patch('*** Add File: c.txt\n+x\n*** Update File: b.txt\n-nothing here\n+y'));
+    expect(failed.success).toBe(false);
+    expect(failed.error).toContain('Nothing was changed');
+    expect(fs.existsSync(path.join(root, 'c.txt'))).toBe(false);
+  });
+
+  it('refuses to update a file that was not read', () => {
+    fs.writeFileSync(path.join(root, 'a.txt'), 'x\n');
+    const result = new ArzenoToolExecutor(root, undefined).applyPatch(patch('*** Update File: a.txt\n-x\n+y'));
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not been read/);
+  });
+});
+
+describe('tool output spill', () => {
+  it('leaves short output alone and saves a long one to a file the agent can read', () => {
+    expect(spillLargeOutput('grep', 'short', 100)).toEqual({ text: 'short' });
+    const long = Array.from({ length: 5000 }, (_, index) => `line ${index}`).join('\n');
+    const result = spillLargeOutput('run_terminal', long, 1000);
+    expect(result.file).toBeTruthy();
+    expect(fs.readFileSync(result.file!, 'utf8')).toBe(long);
+    expect(result.file!.startsWith(temp)).toBe(true);
+    expect(result.text).toContain('line 0');
+    expect(result.text).toContain('line 4999');
+    expect(result.text).toContain(result.file!);
+    expect(result.text.length).toBeLessThan(long.length / 2);
+  });
+
+  it('never spills read_file and can be turned off', () => {
+    const long = 'x'.repeat(50000);
+    expect(spillLargeOutput('read_file', long, 1000).file).toBeUndefined();
+    expect(spillLargeOutput('grep', long, 0).file).toBeUndefined();
+  });
+});
+
+describe('hooks', () => {
+  it('matches hooks by tool name', () => {
+    const config = { PreToolUse: [{ matcher: 'write_file|edit_file', command: 'a' }, { command: 'b' }, { matcher: '(', command: 'bad' }] };
+    expect(hooksFor(config, 'PreToolUse', 'write_file').map((hook) => hook.command)).toEqual(['a', 'b']);
+    expect(hooksFor(config, 'PreToolUse', 'read_file').map((hook) => hook.command)).toEqual(['b']);
+    expect(hooksFor(config, 'Stop')).toEqual([{ command: 'b' }].filter(() => false));
+  });
+
+  it('blocks on exit code 2 with the hook text, passes the event on stdin, collects stdout', async () => {
+    const blocking = await runHooks({ PreToolUse: [{ command: 'node -e "process.stderr.write(\'no writes today\'); process.exit(2)"' }] }, 'PreToolUse', { tool_name: 'write_file' }, root, 'write_file');
+    expect(blocking.blocked).toBe('no writes today');
+
+    const reading = await runHooks({ PostToolUse: [{ command: 'node -e "let d=\'\';process.stdin.on(\'data\',c=>d+=c).on(\'end\',()=>process.stdout.write(JSON.parse(d).tool_name))"' }] }, 'PostToolUse', { tool_name: 'edit_file' }, root, 'edit_file');
+    expect(reading.blocked).toBeUndefined();
+    expect(reading.output).toBe('edit_file');
+  });
+
+  it('only warns when a hook fails with another code', async () => {
+    const result = await runHooks({ Stop: [{ command: 'node -e "process.exit(1)"' }] }, 'Stop', {}, root);
+    expect(result.blocked).toBeUndefined();
+    expect(result.warnings).toHaveLength(1);
+  });
+});
+
+describe('schedules', () => {
+  it('creates, lists, takes due ones and repeats them', () => {
+    const store = new ScheduleStore('abc', temp);
+    const now = Date.parse('2026-12-08T10:00:00');
+    const once = store.create({ prompt: 'check', at: '2026-12-08T10:05:00' }, now);
+    const every = store.create({ prompt: 'poll', everyMinutes: 10 }, now);
+    expect(store.list()).toHaveLength(2);
+    expect(store.takeDue(now + 60000)).toEqual([]);
+    const due = store.takeDue(now + 11 * 60000);
+    expect(due.map((item) => item.prompt).sort()).toEqual(['check', 'poll']);
+    expect(store.list().map((item) => item.id)).toEqual([every.id]);
+    expect(store.list()[0].nextRun).toBe(now + 11 * 60000 + 10 * 60000);
+    expect(store.delete(every.id)).toBe(true);
+    expect(once.id).not.toBe(every.id);
+  });
+
+  it('rejects bad input and computes the next daily run', () => {
+    const store = new ScheduleStore('abc', temp);
+    expect(() => store.create({ prompt: 'x' })).toThrow(/one of/);
+    expect(() => store.create({ prompt: 'x', everyMinutes: 0 })).toThrow(/at least 1/);
+    expect(() => store.create({ prompt: 'x', dailyAt: '25:00' })).toThrow(/time like/);
+    const now = new Date(2026, 11, 8, 10, 0, 0).getTime();
+    expect(new Date(nextDailyRun('09:30', now)!).getDate()).toBe(9);
+    expect(new Date(nextDailyRun('11:30', now)!).getDate()).toBe(8);
+  });
+});
+
+describe('web search', () => {
+  it('parses DuckDuckGo results and unwraps the redirect', () => {
+    const html = `
+      <div class="result"><h2><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdoc&amp;rut=1">Example <b>Doc</b></a></h2>
+      <a class="result__snippet" href="x">How to &amp; why</a></div>
+      <div class="result"><h2><a class="result__a" href="https://other.org/page">Other</a></h2></div>`;
+    const hits = parseDuckDuckGo(html);
+    expect(hits).toEqual([
+      { title: 'Example Doc', url: 'https://example.com/doc', snippet: 'How to & why' },
+      { title: 'Other', url: 'https://other.org/page', snippet: '' }
+    ]);
+    expect(formatHits('q', hits)).toContain('1. Example Doc');
+    expect(formatHits('q', [])).toContain('No results');
+  });
+});
+
+describe('sandbox', () => {
+  it('builds bubblewrap arguments for each mode', () => {
+    const writable = bubblewrapArguments('workspace-write', '/work', 'bash', ['-c', 'ls']);
+    expect(writable.join(' ')).toContain('--bind /work /work');
+    expect(writable.slice(-3)).toEqual(['bash', '-c', 'ls']);
+    const readOnly = bubblewrapArguments('read-only', '/work', 'bash', ['-c', 'ls']);
+    expect(readOnly).not.toContain('--bind');
+    expect(readOnly.join(' ')).toContain('--ro-bind / /');
+  });
+});
+
+describe('language server helpers', () => {
+  it('formats symbols, hover and diagnostics', () => {
+    expect(symbolLines(root, [{ name: 'A', kind: 5, selectionRange: { start: { line: 2, character: 0 } }, children: [{ name: 'm', kind: 6, selectionRange: { start: { line: 3, character: 2 } } }] }]))
+      .toEqual(['class A  line 3', '  method m  line 4']);
+    expect(hoverText({ contents: { kind: 'markdown', value: 'const x: number' } })).toBe('const x: number');
+    expect(diagnosticLines([{ severity: 1, message: 'bad\nmore', range: { start: { line: 4, character: 1 } }, source: 'ts', code: 2322 }])).toEqual(['error 5:2  bad [ts 2322]']);
+  });
+});
+
+describe('persistent terminal', () => {
+  it('keeps state between sends', async () => {
+    const terminals = new TerminalManager();
+    try {
+      const terminal = terminals.open(root);
+      const set = process.platform === 'win32' ? '$env:ARZENO_T = "kept"' : 'export ARZENO_T=kept';
+      const show = process.platform === 'win32' ? 'Write-Output "v=$env:ARZENO_T"' : 'echo "v=$ARZENO_T"';
+      await terminals.send(terminal.id, set, 800);
+      const output = await terminals.send(terminal.id, show, 4000);
+      expect(output).toContain('v=kept');
+      expect(terminals.close(terminal.id)).toContain('Closed');
+    } finally {
+      terminals.closeAll();
+    }
+  }, 20000);
+});
+
+describe('goal and schedule tools', () => {
+  it('tracks a goal', () => {
+    const executor = new ArzenoToolExecutor(root, undefined);
+    expect(executor.activeGoal()).toBeUndefined();
+    return executor.execute({ id: '1', name: 'goal', parameters: { action: 'set', objective: 'tests green' } }).then(async (set) => {
+      expect(set.success).toBe(true);
+      expect(executor.activeGoal()).toBe('tests green');
+      await executor.execute({ id: '2', name: 'goal', parameters: { action: 'complete' } });
+      expect(executor.activeGoal()).toBeUndefined();
+    });
+  });
+});
+
+describe('headless arguments', () => {
+  it('parses the prompt and options', () => {
+    expect(parseArguments(['run', 'fix', 'the', 'bug', '--yes', '--mode', 'plan', '--json'])).toMatchObject({ prompt: 'fix the bug', yes: true, mode: 'plan', json: true });
+    expect(parseArguments(['--bogus'])).toMatch(/Unknown option/);
+    expect(parseArguments(['--cwd'])).toMatch(/needs a value/);
+  });
+});
+
+// ===== The agent loop with the new behaviour =====
+
+type Step = Partial<ChatCompletionResponse> | ((request: ChatRequest, tools: ToolDefinition[]) => Partial<ChatCompletionResponse>);
+function scriptedProvider(steps: Step[]) {
+  const calls: ChatRequest[] = [];
+  const provider = {
+    providerName: 'mock',
+    modelId: 'mock-model',
+    invokeAsync: vi.fn(async (request: ChatRequest, tools: ToolDefinition[] = []) => {
+      calls.push(request);
+      const step = steps.shift();
+      if (!step) return { content: 'Done.', tool_calls: [], stop_reason: 'stop' };
+      const value = typeof step === 'function' ? step(request, tools) : step;
+      return { content: '', tool_calls: [], stop_reason: 'stop', ...value } as ChatCompletionResponse;
+    }),
+    testConnectionAsync: vi.fn(async () => true),
+    listModelsAsync: vi.fn(async () => [])
+  };
+  return { provider, calls };
+}
+const settings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
+  ...DEFAULT_SETTINGS,
+  activeProviderId: 'p',
+  providers: [{ id: 'p', name: 'p', type: 'OpenAICompatible', baseUrl: 'http://localhost', model: 'mock-model', apiKey: '' }],
+  maxIterations: 30,
+  streamResponses: false,
+  autoApproveTools: true,
+  ...overrides
+});
+const call = (id: string, name: string, parameters: Record<string, any>) => ({ content: '', tool_calls: [{ id, name, parameters }], stop_reason: 'tool_calls' });
+const quiet = (extra: Record<string, any> = {}) => ({ onAgentMessage: () => {}, onToolLog: () => {}, onToolApprovalNeeded: async () => true, ...extra });
+const lastToolResult = (calls: ChatRequest[]) => String([...calls[calls.length - 1].messages].reverse().find((message) => message.role === 'tool')?.content || '');
+
+describe('agent loop', () => {
+  it('saves a very long tool result to a file and tells the model where', async () => {
+    fs.writeFileSync(path.join(root, 'big.txt'), Array.from({ length: 4000 }, (_, index) => `row ${index} ${'x'.repeat(20)}`).join('\n'));
+    const { provider, calls } = scriptedProvider([call('1', 'grep', { pattern: 'row', output_mode: 'content', head_limit: 5000 }), { content: 'ok' }]);
+    await new ArzenoAgent(root, settings({ spillThresholdChars: 5000 }), [], [], { provider: provider as any }).run('find rows', quiet());
+    const result = lastToolResult(calls);
+    expect(result).toContain('Output too long');
+    const file = /saved in (\S+\.txt)/.exec(result)?.[1];
+    expect(file && fs.existsSync(file)).toBe(true);
+  });
+
+  it('lets a PreToolUse hook block a tool call', async () => {
+    const hooks = { PreToolUse: [{ matcher: 'write_file', command: 'node -e "process.stderr.write(\'protected\'); process.exit(2)"' }] };
+    const { provider, calls } = scriptedProvider([call('1', 'write_file', { file_path: 'a.txt', content: 'x' }), { content: 'ok' }]);
+    await new ArzenoAgent(root, settings({ hooks }), [], [], { provider: provider as any }).run('write', quiet());
+    expect(lastToolResult(calls)).toContain('blocked this write_file call: protected');
+    expect(fs.existsSync(path.join(root, 'a.txt'))).toBe(false);
+  });
+
+  it('adds PostToolUse hook output to the result', async () => {
+    fs.writeFileSync(path.join(root, 'a.txt'), 'hi');
+    const hooks = { PostToolUse: [{ command: 'node -e "process.stdout.write(\'lint: clean\')"' }] };
+    const { provider, calls } = scriptedProvider([call('1', 'read_file', { file_path: 'a.txt' }), { content: 'ok' }]);
+    await new ArzenoAgent(root, settings({ hooks }), [], [], { provider: provider as any }).run('read', quiet());
+    expect(lastToolResult(calls)).toContain('lint: clean');
+  });
+
+  it('sends the agent back to work when a Stop hook blocks, at most twice', async () => {
+    const hooks = { Stop: [{ command: 'node -e "process.stderr.write(\'tests still fail\'); process.exit(2)"' }] };
+    const { provider, calls } = scriptedProvider([{ content: 'done' }, { content: 'done again' }, { content: 'done 3' }, { content: 'never' }]);
+    await new ArzenoAgent(root, settings({ hooks }), [], [], { provider: provider as any }).run('go', quiet());
+    expect(calls).toHaveLength(3);
+    expect(JSON.stringify(calls[1].messages)).toContain('tests still fail');
+  });
+
+  it('keeps going while a goal is active, until it is completed', async () => {
+    const { provider, calls } = scriptedProvider([
+      call('1', 'goal', { action: 'set', objective: 'ship it' }),
+      { content: 'status report' },
+      call('2', 'goal', { action: 'complete' }),
+      { content: 'finished' }
+    ]);
+    const messages: string[] = [];
+    await new ArzenoAgent(root, settings(), [], [], { provider: provider as any }).run('do the big thing', quiet({ onAgentMessage: (content: string) => { messages.push(content); } }));
+    expect(calls).toHaveLength(4);
+    expect(JSON.stringify(calls[2].messages)).toContain('The goal is still active: ship it');
+    expect(messages[messages.length - 1]).toBe('finished');
+  });
+
+  it('stops a tool that does not finish within the timeout', async () => {
+    const { provider, calls } = scriptedProvider([call('1', 'mcp_hang', {}), { content: 'ok' }]);
+    const never = new Promise<any>(() => { /* a hung server */ });
+    const agent = new ArzenoAgent(root, settings({ toolTimeoutSeconds: 1 }), [], [], {
+      provider: provider as any,
+      additionalTools: [{ name: 'mcp_hang', description: 'hangs', parameters: { type: 'object', properties: {} } }],
+      additionalToolExecutor: () => never
+    });
+    await agent.run('hang', quiet());
+    expect(lastToolResult(calls)).toContain('did not finish within 1 seconds');
+  }, 15000);
+
+  it('offers the new tools in agent mode and keeps them out of ask mode', async () => {
+    const first = scriptedProvider([{ content: 'hi' }]);
+    await new ArzenoAgent(root, settings(), [], [], { provider: first.provider as any }).run('hi', quiet(), 'agent');
+    const names = (first.provider.invokeAsync.mock.calls[0][1] as ToolDefinition[]).map((tool) => tool.name);
+    for (const name of ['apply_patch', 'web_search', 'terminal', 'worktree', 'lsp', 'goal', 'schedule']) expect(names).toContain(name);
+    const ask = scriptedProvider([{ content: 'hi' }]);
+    await new ArzenoAgent(root, settings(), [], [], { provider: ask.provider as any }).run('hi', quiet(), 'ask');
+    const askNames = (ask.provider.invokeAsync.mock.calls[0][1] as ToolDefinition[]).map((tool) => tool.name);
+    expect(askNames).not.toContain('apply_patch');
+    expect(askNames).not.toContain('terminal');
+  });
+});
+
+describe('worktree tool', () => {
+  it('creates, lists and removes a worktree inside the project', async () => {
+    const { execFileSync } = await import('child_process');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });
+    git('init', '-q');
+    git('config', 'user.email', 't@example.com');
+    git('config', 'user.name', 'T');
+    fs.writeFileSync(path.join(root, 'a.txt'), 'x\n');
+    git('add', '.');
+    git('commit', '-q', '-m', 'first');
+    const executor = new ArzenoToolExecutor(root, undefined);
+    const created = await executor.execute({ id: '1', name: 'worktree', parameters: { action: 'create', name: 'try-it' } });
+    expect(created.success).toBe(true);
+    expect(fs.existsSync(path.join(root, '.arzeno', 'worktrees', 'try-it', 'a.txt'))).toBe(true);
+    // The agent can edit inside it with the ordinary file tools.
+    expect(executor.readFile('.arzeno/worktrees/try-it/a.txt').success).toBe(true);
+    expect((await executor.execute({ id: '2', name: 'worktree', parameters: { action: 'list' } })).output).toContain('try-it');
+    expect((await executor.execute({ id: '3', name: 'worktree', parameters: { action: 'create', name: '../evil' } })).success).toBe(false);
+    expect((await executor.execute({ id: '4', name: 'worktree', parameters: { action: 'remove', name: 'try-it' } })).success).toBe(true);
+    expect(fs.existsSync(path.join(root, '.arzeno', 'worktrees', 'try-it'))).toBe(false);
+  }, 30000);
+});
+
+describe('sandbox on this system', () => {
+  it('refuses to run commands unconfined when a sandbox mode is set but unavailable', async () => {
+    const { configureSandbox, sandboxUnavailableReason } = await import('../src/agent/arzeno/Sandbox');
+    configureSandbox('workspace-write', root);
+    try {
+      const reason = sandboxUnavailableReason();
+      const result = await new ArzenoToolExecutor(root, undefined).execute({ id: '1', name: 'run_terminal', parameters: { command: 'echo hi' } });
+      if (reason) {
+        expect(result.success).toBe(false);
+        expect(result.error).toBe(reason);
+      } else {
+        expect(result.success).toBe(true);
+      }
+    } finally {
+      configureSandbox('off', root);
+    }
+  });
+});

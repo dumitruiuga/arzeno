@@ -7,6 +7,8 @@ export interface ToolResult {
   output: string;
   error?: string;
   change?: FileChange;
+  /** Every file a multi-file change (apply_patch) touched; `change` is the first of them. */
+  changes?: FileChange[];
   filePath?: string;
   /** Images for the model (data URLs), e.g. browser screenshots; sent only to models that accept images. */
   images?: Array<{ dataUrl: string; caption?: string }>;

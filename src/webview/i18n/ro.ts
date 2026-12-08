@@ -24,6 +24,7 @@ const ro: Translation = {
   'action.messageActions': 'Acțiuni mesaj',
   'action.editMessage': 'Editează mesajul',
   'action.forkConversation': 'Ramifică conversația de la acest mesaj',
+  'action.rewind': 'Revino înainte de acest mesaj (restaurează și fișierele modificate după el)',
   'action.regenerate': 'Generează din nou de la acest mesaj',
   'action.deleteMessage': 'Șterge mesajul',
   'metrics.generatedTokens': 'Tokeni generați',

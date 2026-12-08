@@ -123,7 +123,13 @@ export class OpenAICompatibleProvider implements IModelProvider {
 
   /** Adds the reasoning level to a request payload; 'auto' (the default) sends nothing. */
   applyReasoning(payload: Record<string, any>, reasoning: ChatRequest['reasoning']): void {
-    if (!reasoning || reasoning === 'auto') return;
+    if (!reasoning || reasoning === 'auto') {
+      // A template with its own default level (medium) that does not take it (Qwen 4: xhigh, high, low, off) fails
+      // on every request that names none: once the accepted levels are known, send the closest to that default.
+      const accepted = this.reasoningStyle === 'template' ? learnedEfforts.get(this.effortKey()) : undefined;
+      if (accepted && !accepted.includes('medium')) payload.chat_template_kwargs = { reasoning_effort: pickEffort('medium', accepted) };
+      return;
+    }
     if (this.reasoningStyle === 'template') {
       // 'none' is the lowest effort level in templates that take one (Inkling, OpenAI's own scale). A template that
       // rejects a level names the ones it takes; they are learned, and from then on the closest one is sent.
@@ -254,7 +260,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
       };
     } catch (error: any) {
       const detail = this.extractErrorDetail(error);
-      if (request.reasoning && request.reasoning !== 'auto' && this.learnSupportedEfforts(detail || '')) return this.invokeAsync(request, tools, signal);
+      if (this.learnSupportedEfforts(detail || '')) return this.invokeAsync(request, tools, signal);
       throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}`);
     }
   }
@@ -362,7 +368,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
       });
     } catch (error: any) {
       const detail = await this.readErrorDetail(error);
-      if (request.reasoning && request.reasoning !== 'auto' && this.learnSupportedEfforts(detail || '')) return this.invokeStreamAsync(request, tools, onContent, signal);
+      if (this.learnSupportedEfforts(detail || '')) return this.invokeStreamAsync(request, tools, onContent, signal);
       throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}`);
     }
     return new Promise((resolve, reject) => {

@@ -270,6 +270,57 @@ Install them from **Settings → Store**:
 4. Follow the work in the timeline: tool calls, diffs, task list, sub-agents. Send a message while it runs to steer it; **Stop** ends the run.
 5. Review the changed files at the bottom: keep them, or undo any of them.
 
+### Advanced
+
+These options live in `~/.arzeno/settings.json` (shared by the extension, the desktop app and the server).
+
+#### Hooks
+
+Run your own commands around the agent. The event arrives as JSON on the command's standard input; exit code **2** blocks (a `PreToolUse` call is refused with the command's stderr, a `Stop` sends the agent back to work with that text), any other non-zero code only shows a warning. `matcher` is a regular expression on the tool name.
+
+```json
+"hooks": {
+  "PreToolUse":  [{ "matcher": "write_file|edit_file|apply_patch", "command": "node scripts/guard.js" }],
+  "PostToolUse": [{ "matcher": "edit_file|write_file", "command": "npx eslint --quiet ." }],
+  "Stop":        [{ "command": "npm test --silent" }],
+  "UserPromptSubmit": [{ "command": "node scripts/context.js" }]
+}
+```
+
+`PostToolUse` output is added to the tool result, so the agent sees lint errors right after an edit. A `Stop` hook can send the agent back at most twice per request.
+
+#### More tools
+
+| Tool | What it does |
+|---|---|
+| `apply_patch` | Several edits across files in one all-or-nothing patch. |
+| `web_search` | Web search (DuckDuckGo by default). Set `"webSearch": { "provider": "searxng", "url": "https://searx.example" }`, or `brave` / `tavily` with `"apiKeyEnv": "NAME_OF_ENV_VAR"`. |
+| `terminal` | A shell that stays open between calls (`cd`, variables, REPLs). |
+| `worktree` | Git worktrees in `.arzeno/worktrees/<name>`, for risky or parallel changes. |
+| `lsp` | Definitions, references, hover, symbols and diagnostics from a language server. TypeScript, Python, Go, Rust and C# servers are found on the PATH; others: `"lspServers": { "php": { "command": "intelephense", "args": ["--stdio"], "extensions": [".php"] } }`. |
+| `goal` | A multi-turn objective: while it is active the agent keeps working (up to 6 rounds per request) until it marks it complete or blocked. |
+| `schedule` | Prompts that run later, once, every N minutes or daily, while the app is open on the project. |
+
+Tool output longer than `spillThresholdChars` (30000) is saved under the agent's temp folder and replaced by its start, its end and the file's path, so nothing is lost and the context stays small. A tool that does not end within `toolTimeoutSeconds` (600) is stopped.
+
+#### Rewind
+
+The **Rewind** button on one of your messages goes back to before it: the later messages are removed and the files the agent changed since then are restored.
+
+#### Sandbox
+
+`"sandbox": "workspace-write"` runs shell commands in bubblewrap (Linux and the Docker server): everything readable, only the project and temp folders writable. `"read-only"` allows no writes. On Windows and macOS a sandbox mode refuses to run commands (it never pretends to confine them); keep it `"off"` there.
+
+#### Command line
+
+```bash
+npm run build:cli
+node out/server/arzeno.js run "fix the failing test" --cwd ./my-project --yes
+echo "summarize the last commit" | node out/server/arzeno.js run - --mode ask
+```
+
+The answer goes to stdout and progress to stderr (`--json` prints one JSON object per event); the exit code is 1 when the run failed. Providers come from `settings.json`; API keys from `ARZENO_API_KEY` (or `ARZENO_API_KEY_<PROVIDER_ID>`). Without `--yes` only read-only actions run.
+
 ### Safety
 
 - Edits stay inside the workspace (symlinks that point outside are refused); `.git`, `node_modules` and `.env` files are protected.

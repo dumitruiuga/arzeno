@@ -27,12 +27,26 @@ export class Bridge {
   private attempts = 0;
   private stopped = false;
   private opened = false;
+  private wakeListening = false;
+  private retryTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly project: string, private readonly handlers: BridgeHandlers) {}
 
   start(): void {
     this.attempts = 0;
     this.connect();
+    // A phone or laptop that woke up, or a network that came back: try now instead of waiting out the backoff.
+    if (!this.wakeListening) {
+      this.wakeListening = true;
+      const retryNow = () => {
+        if (this.stopped || this.socket?.readyState === WebSocket.OPEN || this.socket?.readyState === WebSocket.CONNECTING) return;
+        this.attempts = 0;
+        if (this.retryTimer) clearTimeout(this.retryTimer);
+        this.connect();
+      };
+      window.addEventListener('online', retryNow);
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') retryNow(); });
+    }
   }
 
   stop(): void {
@@ -89,14 +103,15 @@ export class Bridge {
         }
       }
       this.attempts++;
-      // After several failed attempts, give up and show an error (proxy, origin, network).
-      if (this.attempts >= 8) {
+      // Never connected after several attempts: that is a proxy, origin or network problem, so say so. Once it has
+      // connected before, a drop is a server restart or a sleeping device: keep retrying (with a ceiling on the wait).
+      if (!this.opened && this.attempts >= 8) {
         this.handlers.onState('failed');
         this.handlers.onFailed?.();
         return;
       }
       this.handlers.onState('reconnecting');
-      setTimeout(() => this.connect(), Math.min(15_000, 500 * 2 ** Math.min(this.attempts, 5)));
+      this.retryTimer = setTimeout(() => this.connect(), Math.min(15_000, 500 * 2 ** Math.min(this.attempts, 5)));
     };
   }
 }

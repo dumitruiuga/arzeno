@@ -314,6 +314,133 @@ export const ARZENO_TOOL_SCHEMAS: ToolDefinition[] = [
     description: 'Installs a skills.sh skill after user approval and returns its instructions.',
     parameters: { type: 'object', properties: { skill_id: { type: 'string' } }, required: ['skill_id'] }
   },
+  {
+    name: 'apply_patch',
+    description: [
+      'Changes several files in one call with a patch: adds, updates (several places in a file) and deletes files. All or nothing: if any part does not match, nothing is written.',
+      'Format:',
+      '*** Begin Patch',
+      '*** Add File: path/new.ts      (each following line starts with +)',
+      '*** Update File: path/file.ts  (optional next line: *** Move to: new/path.ts)',
+      '@@ optional line of context, such as the function the change is in',
+      ' unchanged line (starts with a space)',
+      '-removed line',
+      '+added line',
+      '*** Delete File: path/old.ts',
+      '*** End Patch',
+      '- Give 2-3 unchanged lines around each change so it can be located. Read the files you update first.',
+      '- Prefer edit_file for one small change; use this for changes that span several files or places.'
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      properties: { patch: { type: 'string', description: 'The whole patch, from *** Begin Patch to *** End Patch.' } },
+      required: ['patch']
+    }
+  },
+  {
+    name: 'web_search',
+    description: [
+      'Searches the web and returns titles, URLs and snippets. Use it to find documentation, error messages, library versions or anything that is not in the project; then read the best result with web_fetch.',
+      'Write a specific query (a few keywords, versions and error text), not a sentence. Requires user approval.'
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string', description: 'The search query.' } },
+      required: ['query']
+    }
+  },
+  {
+    name: 'terminal',
+    description: [
+      'A shell that stays open between calls, so cd, exported variables, an activated virtual environment, a Python/Node REPL or an ssh session keep their state. For one-off commands use run_terminal.',
+      '- action "open" (optional cwd) returns an id; "send" writes the input line to that terminal and returns the output that followed (wait_ms: how long to wait for output, default 1500); "read" returns output that arrived since; "list"; "close".',
+      '- There is no real terminal behind it: programs that need one (vim, top, password prompts) do not work. Close terminals you no longer need.'
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['open', 'send', 'read', 'list', 'close'] },
+        id: { type: 'string', description: 'Terminal id (send, read, close).' },
+        input: { type: 'string', description: 'The line to send (send).' },
+        cwd: { type: 'string', description: 'Starting folder, relative to the workspace (open).' },
+        wait_ms: { type: 'integer', description: 'Milliseconds to wait for output after sending (default 1500, max 60000).' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'worktree',
+    description: [
+      'Git worktrees: separate checkouts of the repository on their own branch, so a risky or parallel change does not touch the main working tree.',
+      '- action "create" (name, optional base branch/commit) makes .arzeno/worktrees/<name> on branch arzeno/<name>; "list"; "remove" (name).',
+      '- Work in a worktree by using its folder as the prefix of file_path and as cwd of run_terminal.'
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'list', 'remove'] },
+        name: { type: 'string', description: 'Worktree name (letters, digits, . _ -).' },
+        base: { type: 'string', description: 'Branch or commit to start from (create). Defaults to HEAD.' },
+        force: { type: 'boolean', description: 'Remove even with uncommitted changes (remove).' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'lsp',
+    description: [
+      'Code intelligence from the language server of the file (TypeScript/JavaScript, Python, Go, Rust, C# when installed, or the servers set in settings.json). More exact than grep for symbols.',
+      '- definition / references / hover need file_path, line and character (both 1-based, as read_file shows them).',
+      '- symbols lists the symbols of file_path; workspace_symbols searches the project by query (needs file_path of any file of that language); diagnostics lists the errors and warnings of file_path.',
+      'If no language server is available the tool says so: use grep instead.'
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['definition', 'references', 'hover', 'symbols', 'workspace_symbols', 'diagnostics'] },
+        file_path: { type: 'string' },
+        line: { type: 'integer', minimum: 1 },
+        character: { type: 'integer', minimum: 1 },
+        query: { type: 'string', description: 'Search text (workspace_symbols).' }
+      },
+      required: ['action', 'file_path']
+    }
+  },
+  {
+    name: 'goal',
+    description: [
+      'A goal for work that takes several turns: set it when the user gives you a larger objective ("get the tests green", "migrate X to Y"). While a goal is active and not complete, you are asked to keep going instead of stopping after a status report.',
+      '- action "set" (objective, with the check that proves it is done), "get", "complete" (only when the objective is really met and verified), "blocked" (reason: you need something only the user can give), "pause".'
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['set', 'get', 'complete', 'blocked', 'pause'] },
+        objective: { type: 'string', description: 'The objective and how to verify it (set).' },
+        reason: { type: 'string', description: 'Why it is blocked, or what was verified (blocked, complete).' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'schedule',
+    description: [
+      'Schedules a prompt to run later in this project, as if the user had sent it: once at a time, every N minutes, or daily. It runs only while Arzeno is open.',
+      '- action "create": prompt plus one of at (ISO date-time), every_minutes (at least 1) or daily_at ("HH:MM", local time). "list"; "delete" (id).'
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'list', 'delete'] },
+        prompt: { type: 'string', description: 'What to do when it runs (create).' },
+        at: { type: 'string', description: 'ISO date-time for a single run.' },
+        every_minutes: { type: 'integer', minimum: 1 },
+        daily_at: { type: 'string', description: 'Local time HH:MM.' },
+        id: { type: 'string', description: 'Schedule id (delete).' }
+      },
+      required: ['action']
+    }
+  },
   BROWSER_TOOL_SCHEMA
 ];
 
@@ -339,11 +466,11 @@ export const EXIT_PLAN_MODE_SCHEMA: ToolDefinition = {
 
 /** Tools that never change files, run commands, or reach the network: auto-approved and safe to run in parallel. */
 export const ARZENO_READ_ONLY_TOOLS = new Set([
-  'read_file', 'glob', 'grep', 'list_directory', 'shell_output', 'todo_write', 'list_skills', 'load_skill', 'search_skills', 'ask_user', 'task', 'exit_plan_mode'
+  'read_file', 'glob', 'grep', 'list_directory', 'shell_output', 'todo_write', 'list_skills', 'load_skill', 'search_skills', 'ask_user', 'task', 'exit_plan_mode', 'lsp', 'goal'
 ]);
 
 /** Tools that can run concurrently within one model response. */
-export const ARZENO_CONCURRENCY_SAFE_TOOLS = new Set(['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills']);
+export const ARZENO_CONCURRENCY_SAFE_TOOLS = new Set(['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'lsp']);
 
 /** Explore sub-agents only search; skill tools are left out (small models loaded random skills instead of working). */
 export const EXPLORE_TOOL_NAMES = ['read_file', 'glob', 'grep', 'list_directory'];

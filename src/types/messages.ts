@@ -83,6 +83,7 @@ export type ExtensionMessage =
   | { type: 'conversation'; messages: ConversationMessage[]; events?: ConversationEvent[] }
   | { type: 'draft'; content: string; attachments: PromptAttachment[] }
   | { type: 'enhanced-prompt'; content: string }
+  | { type: 'prompt-suggestion'; content: string }
   | { type: 'conversation-list'; conversations: Array<Pick<Conversation, 'id' | 'title' | 'updatedAt'>>; activeId: string }
   | { type: 'conversation-work'; conversationId: string; messageIndex: number; active: boolean; startedAt?: number }
   | { type: 'attachments'; attachments: PromptAttachment[] }
@@ -124,7 +125,7 @@ export type WebviewMessage =
   | { type: 'new-conversation' }
   | { type: 'select-conversation'; id: string }
   | { type: 'delete-conversation'; id: string }
-  | { type: 'message-action'; action: 'delete' | 'fork'; role: 'user' | 'agent' | 'thinking'; content: string }
+  | { type: 'message-action'; action: 'delete' | 'fork' | 'rewind'; role: 'user' | 'agent' | 'thinking'; content: string }
   | { type: 'undo-file-change'; change: FileChange }
   | { type: 'file-change-decision'; change: FileChange; decision: 'kept' | 'skipped' | 'undone' }
   | { type: 'open-file'; filePath: string; line?: number }

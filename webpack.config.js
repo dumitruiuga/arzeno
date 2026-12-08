@@ -193,7 +193,7 @@ const serverConfig = {
   target: 'node',
   mode: 'production',
   devtool: false, // production: no source maps (they would ship the TypeScript source)
-  entry: { main: './src/server/main.ts', cli: './src/server/cli.ts' },
+  entry: { main: './src/server/main.ts', cli: './src/server/cli.ts', arzeno: './src/cli/headless.ts' },
   output: { path: path.resolve(__dirname, 'out/server'), libraryTarget: 'commonjs2', filename: '[name].js' },
   externals: { ...wsOptional },
   resolve: { extensions: ['.ts', '.js'] },

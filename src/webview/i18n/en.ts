@@ -26,6 +26,7 @@ const en: Translation = {
   'action.messageActions': 'Message actions',
   'action.editMessage': 'Edit message',
   'action.forkConversation': 'Fork conversation from this message',
+  'action.rewind': 'Rewind to before this message (also restores the files changed after it)',
   'action.regenerate': 'Regenerate from this message',
   'action.deleteMessage': 'Delete message',
   'metrics.generatedTokens': 'Generated tokens',

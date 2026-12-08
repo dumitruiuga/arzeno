@@ -31,3 +31,6 @@ _search_tmp.js
 # Desktop app builds
 dist-desktop/
 dist-test/
+
+# Reference repos, not part of the product
+inspiration/

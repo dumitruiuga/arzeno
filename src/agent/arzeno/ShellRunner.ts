@@ -1,5 +1,6 @@
 import { ChildProcess, execFileSync, spawn, SpawnOptionsWithStdioTuple, StdioNull, StdioPipe } from 'child_process';
 import { agentSpawnOptions } from '../AgentRuntime';
+import { wrapForSandbox } from './Sandbox';
 
 export const SHELL_OUTPUT_CHAR_LIMIT = 30000;
 export const DEFAULT_SHELL_TIMEOUT_MS = 120000;
@@ -119,6 +120,11 @@ function resolveShell(): { program: string; argsFor: (command: string) => string
   return { program, name: program, argsFor: (command) => ['-c', command] };
 }
 
+/** The shell commands run in, for hooks and the persistent terminal. */
+export function resolveShellForHooks(): { program: string; argsFor: (command: string) => string[]; name: string } {
+  return resolveShell();
+}
+
 export function describeShell(): string {
   return resolveShell().name;
 }
@@ -168,7 +174,8 @@ function groupAlive(child: ChildProcess): boolean {
 
 function spawnShell(command: string, cwd: string): ChildProcess {
   const shell = resolveShell();
-  const child = spawn(shell.program, shell.argsFor(command), agentSpawnOptions<SpawnOptionsWithStdioTuple<StdioNull, StdioPipe, StdioPipe>>({
+  const launch = wrapForSandbox(shell.program, shell.argsFor(command), cwd);
+  const child = spawn(launch.program, launch.args, agentSpawnOptions<SpawnOptionsWithStdioTuple<StdioNull, StdioPipe, StdioPipe>>({
     cwd,
     env: { ...process.env, CI: process.env.CI ?? '1', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1', FORCE_COLOR: '0' },
     windowsHide: true,
@@ -182,7 +189,7 @@ function spawnShell(command: string, cwd: string): ChildProcess {
 }
 
 /** Runs one command in a real shell and returns combined stdout/stderr. */
-export function runShell(command: string, cwd: string, timeoutMs = DEFAULT_SHELL_TIMEOUT_MS, signal?: AbortSignal): Promise<ShellResult> {
+export function runShell(command: string, cwd: string, timeoutMs = DEFAULT_SHELL_TIMEOUT_MS, signal?: AbortSignal, maxChars = SHELL_OUTPUT_CHAR_LIMIT): Promise<ShellResult> {
   return new Promise((resolve) => {
     let output = '';
     let timedOut = false;
@@ -196,7 +203,7 @@ export function runShell(command: string, cwd: string, timeoutMs = DEFAULT_SHELL
     }
     const append = (chunk: Buffer | string) => {
       output += chunk.toString();
-      if (output.length > SHELL_OUTPUT_CHAR_LIMIT * 4) output = capOutput(output, SHELL_OUTPUT_CHAR_LIMIT * 2);
+      if (output.length > maxChars * 4) output = capOutput(output, maxChars * 2);
     };
     child.stdout?.on('data', append);
     child.stderr?.on('data', append);
@@ -206,7 +213,7 @@ export function runShell(command: string, cwd: string, timeoutMs = DEFAULT_SHELL
     const finish = (exitCode: number | null) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      resolve({ exitCode, output: capOutput(output), timedOut, interrupted });
+      resolve({ exitCode, output: capOutput(output, maxChars), timedOut, interrupted });
     };
     child.on('error', (error) => { output += `\n${error.message}`; finish(null); });
     child.on('close', (code) => finish(code));

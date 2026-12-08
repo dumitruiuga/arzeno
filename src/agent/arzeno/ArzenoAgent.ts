@@ -13,10 +13,13 @@ import { appendText, ArzenoToolExecutor, startsLikeWholeFile, TodoItem } from '.
 import { ARZENO_CONCURRENCY_SAFE_TOOLS, ARZENO_READ_ONLY_TOOLS, ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, EXPLORE_TOOL_NAMES, READ_ONLY_TASK_SCHEMA } from './ArzenoTools';
 import { buildSystemPrompt, loadProjectInstructions } from './ArzenoSystemPrompt';
 import { BackgroundShellManager, describeShell, hasShellMetacharacters } from './ShellRunner';
+import { spillLargeOutput } from './ToolOutputSpill';
+import { hooksFor, runHooks } from './HookRunner';
+import { configureSandbox } from './Sandbox';
 
 export type SubagentType = 'explore' | 'general-purpose';
 
-const READ_ONLY_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'ask_user', 'task', 'web_fetch', 'browser'];
+const READ_ONLY_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'ask_user', 'task', 'web_fetch', 'web_search', 'lsp', 'browser'];
 /** Ask mode: reading and searching only. */
 const ASK_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory'];
 const MAX_IDENTICAL_CALLS = 3;
@@ -26,7 +29,7 @@ const MAX_IDENTICAL_CALLS = 3;
  */
 const MAX_IDENTICAL_SHELL_CALLS = 4;
 /** Tools that change nothing: running them between two identical shell commands does not make the second one new. */
-const STATE_PRESERVING_TOOLS = new Set(['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'web_fetch', 'shell_output']);
+const STATE_PRESERVING_TOOLS = new Set(['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'web_fetch', 'web_search', 'lsp', 'shell_output']);
 const FAILURE_REMINDER_THRESHOLD = 5;
 const MAX_CONSECUTIVE_FAILURES = 10;
 const MAX_REPEAT_STRIKES = 2;
@@ -34,6 +37,8 @@ const MAX_REPEAT_STRIKES = 2;
 const MAX_TOOL_CALLS_PER_RESPONSE = 16;
 const TODO_REMINDER_INTERVAL = 10;
 const MAX_PROVIDER_RETRIES = 4;
+/** How many times an active goal sends the agent back to work within one request. */
+const MAX_GOAL_ROUNDS = 6;
 const SUBAGENT_MAX_STEPS = 60;
 /** Tool name of a sub-agent's own text in the log (not a real tool; the UI renders it as a message in the card). */
 export const SUBAGENT_MESSAGE_TOOL = 'subagent_message';
@@ -121,6 +126,8 @@ export class ArzenoAgent {
   private liveRequest?: { startedAt: number; reply: string; reasoning: string; status: string };
   /** Names of the tools offered for the current mode; anything else the model calls (e.g. from older history) is refused. */
   private allowedToolNames = new Set<string>();
+  private stopHookRuns = 0;
+  private goalRounds = 0;
   private modeLabel = 'agent';
   private stepsSinceTodoWrite = 0;
   /** Identical-call tracking: how often a call returned the same result, and which tool message holds it. */
@@ -255,10 +262,26 @@ export class ArzenoAgent {
     this.endTurnRequested = false;
     this.canApprovePlans = !!callbacks.onPlanApproval && !this.subagentType;
     this.executor.beginTurn();
+    configureSandbox(this.settings.sandbox, this.projectRoot);
+    this.stopHookRuns = 0;
+    this.goalRounds = 0;
     let finishedNormally = false;
 
     try {
       this.pushUserPrompt(userPrompt, attachments);
+      if (!this.subagentType && hooksFor(this.settings.hooks, 'UserPromptSubmit').length > 0) {
+        const hook = await runHooks(this.settings.hooks, 'UserPromptSubmit', { prompt: userPrompt }, this.projectRoot);
+        hook.warnings.forEach((warning) => callbacks.onThinking?.(warning));
+        if (hook.blocked) {
+          callbacks.onAgentMessage?.(`A UserPromptSubmit hook stopped this request: ${hook.blocked}`);
+          callbacks.onStatus?.('idle');
+          this.history.push({ role: 'assistant', content: `(The request was stopped by a hook: ${hook.blocked})` });
+          finishedNormally = true;
+          return;
+        }
+        if (hook.output) this.pushUserNote(`<system-reminder>Output of a UserPromptSubmit hook:
+${hook.output}</system-reminder>`);
+      }
       const prepare = (activeMode: ChatMode) => {
         const modeTools = this.toolsForMode(activeMode);
         const names = modeTools.map((tool) => tool.name);
@@ -428,6 +451,13 @@ export class ArzenoAgent {
             this.history.push({ role: 'assistant', content: fallback });
             callbacks.onAgentMessage?.(fallback);
           }
+          if (!finalStep && !this.stopRequested) {
+            const continuation = await this.continuationAfterAnswer(callbacks);
+            if (continuation) {
+              this.pushUserNote(`<system-reminder>${continuation}</system-reminder>`);
+              continue;
+            }
+          }
           finishedNormally = true;
           break;
         }
@@ -554,7 +584,7 @@ ${text}`;
   private toolsForMode(mode: ChatMode): ToolDefinition[] {
     if (this.subagentType === 'explore') return ARZENO_TOOL_SCHEMAS.filter((tool) => EXPLORE_TOOL_NAMES.includes(tool.name));
     if (this.subagentType === 'general-purpose') {
-      return [...ARZENO_TOOL_SCHEMAS.filter((tool) => !['task', 'todo_write', 'ask_user', 'install_skill', 'search_skills'].includes(tool.name)), ...this.additionalTools];
+      return [...ARZENO_TOOL_SCHEMAS.filter((tool) => !['task', 'todo_write', 'ask_user', 'install_skill', 'search_skills', 'goal', 'schedule'].includes(tool.name)), ...this.additionalTools];
     }
     // Ask: answer questions about the code. The model may read and search the workspace, never change it.
     // (Without any tool it kept "announcing" reads it could not do, and some servers then buffered its output.)
@@ -939,6 +969,16 @@ ${text}`;
       return { success: false, output: '', error: denial };
     }
 
+    if (hooksFor(this.settings.hooks, 'PreToolUse', call.name).length > 0) {
+      const hook = await runHooks(this.settings.hooks, 'PreToolUse', { tool_name: call.name, tool_input: call.parameters }, this.projectRoot, call.name);
+      hook.warnings.forEach((warning) => callbacks.onThinking?.(warning));
+      if (hook.blocked) {
+        const message = `A PreToolUse hook blocked this ${call.name} call: ${hook.blocked}`;
+        callbacks.onToolLog?.(call.name, `Error: ${message}`, filePath);
+        return { success: false, output: '', error: message };
+      }
+    }
+
     callbacks.onToolLog?.(call.name, 'Executing...', filePath);
     log(`arzeno tool: ${call.name}`);
     let result: ToolResult;
@@ -946,11 +986,31 @@ ${text}`;
       if (call.name === 'ask_user') result = await this.askUser(call, callbacks);
       else if (call.name === 'exit_plan_mode') result = await this.exitPlanMode(call, callbacks, mode);
       else if (call.name === 'task') result = await this.runSubagent(call, callbacks, mode);
-      else if (this.additionalTools.some((tool) => tool.name === call.name) && this.additionalToolExecutor) {
-        result = (await this.additionalToolExecutor(call)) || { success: false, output: '', error: `No executor available for ${call.name}.` };
-      } else result = await this.executor.execute(call, this.abortController?.signal);
+      else result = await this.withToolTimeout(call, (signal) => {
+        if (this.additionalTools.some((tool) => tool.name === call.name) && this.additionalToolExecutor) {
+          return this.additionalToolExecutor(call).then((value) => value || { success: false, output: '', error: `No executor available for ${call.name}.` });
+        }
+        return this.executor.execute(call, signal);
+      });
     } catch (error: any) {
       result = { success: false, output: '', error: error?.message || String(error) };
+    }
+
+    // A very long result is saved to a file and replaced by its start and end, with the path to read the rest from.
+    const spilled = spillLargeOutput(call.name, result.success ? result.output : (result.error || ''), this.settings.spillThresholdChars);
+    if (spilled.file) result = result.success ? { ...result, output: spilled.text } : { ...result, error: spilled.text };
+
+    if (hooksFor(this.settings.hooks, 'PostToolUse', call.name).length > 0) {
+      const hook = await runHooks(this.settings.hooks, 'PostToolUse', { tool_name: call.name, tool_input: call.parameters, tool_response: { success: result.success, output: result.success ? result.output.slice(0, 4000) : result.error }, file_path: result.filePath }, this.projectRoot, call.name);
+      hook.warnings.forEach((warning) => callbacks.onThinking?.(warning));
+      const extra = hook.blocked || hook.output;
+      if (extra) {
+        const note = `
+
+[Hook output after ${call.name}]
+${extra}`;
+        result = result.success ? { ...result, output: result.output + note } : { ...result, error: (result.error || '') + note };
+      }
     }
 
     const resultText = result.success ? result.output : `Error: ${result.error || 'Tool failed.'}`;
@@ -983,8 +1043,63 @@ ${text}`;
           ? `${resultText.split('\n')[0]} · /${call.parameters.pattern}/\n${resultText.split('\n').slice(1).join('\n')}`
           : resultText;
     callbacks.onToolLog?.(call.name, display, result.filePath || filePath);
-    if (result.success && result.change) callbacks.onFileChange?.(result.change);
+    if (result.success && result.changes) result.changes.forEach((change) => callbacks.onFileChange?.(change));
+    else if (result.success && result.change) callbacks.onFileChange?.(result.change);
     return result;
+  }
+
+  /**
+   * Stops a tool call that does not end by itself after toolTimeoutSeconds (a hung MCP server, a page that never
+   * loads), so the run gets an error to react to instead of waiting forever. Shell commands keep their own timeout.
+   */
+  private async withToolTimeout(call: ToolCall, run: (signal: AbortSignal | undefined) => Promise<ToolResult>): Promise<ToolResult> {
+    const seconds = this.settings.toolTimeoutSeconds ?? 600;
+    const parent = this.abortController?.signal;
+    if (seconds <= 0 || call.name === 'run_terminal' || call.name === 'terminal') return run(parent);
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    parent?.addEventListener('abort', onAbort, { once: true });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<ToolResult>((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve({ success: false, output: '', error: `${call.name} did not finish within ${seconds} seconds and was stopped. Try a smaller request or another approach.` });
+        }, seconds * 1000);
+      });
+      return await Promise.race([run(controller.signal), timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      parent?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /**
+   * What happens when the model gives a final answer: a Stop hook may send it back to work (exit code 2), and an
+   * active goal keeps it going until the goal is complete, blocked or paused. Returns the instruction to continue
+   * with, or undefined when the run may end.
+   */
+  private async continuationAfterAnswer(callbacks: AgentCallbacks): Promise<string | undefined> {
+    if (this.subagentType) return undefined;
+    if (hooksFor(this.settings.hooks, 'Stop').length > 0 && this.stopHookRuns < 2) {
+      const hook = await runHooks(this.settings.hooks, 'Stop', { stop_hook_active: this.stopHookRuns > 0 }, this.projectRoot);
+      hook.warnings.forEach((warning) => callbacks.onThinking?.(warning));
+      if (hook.blocked) {
+        this.stopHookRuns++;
+        callbacks.onThinking?.('A Stop hook asked the agent to continue.');
+        return `A Stop hook says you are not done yet:
+${hook.blocked}
+Fix this, then give your final answer.`;
+      }
+    }
+    const goal = this.executor.activeGoal();
+    if (goal && this.goalRounds < MAX_GOAL_ROUNDS) {
+      this.goalRounds++;
+      callbacks.onThinking?.(`The goal is not complete yet; continuing (${this.goalRounds}/${MAX_GOAL_ROUNDS}).`);
+      return `The goal is still active: ${goal}
+Continue working toward it with the tools. When it is met and verified, call goal with action "complete"; if you need something only the user can give, call goal with action "blocked" and say what you need.`;
+    }
+    return undefined;
   }
 
   private trackRereads(call: ToolCall, result: ToolResult): void {
@@ -1045,10 +1160,19 @@ ${text}`;
       if (assessment.decision === 'deny') return `Command refused for safety: ${assessment.reason}`;
       readOnly = assessment.decision === 'readonly' && call.parameters.run_in_background !== true;
     }
+    if (call.name === 'terminal') {
+      readOnly = ['read', 'list'].includes(String(call.parameters.action));
+      if (call.parameters.action === 'send') {
+        const assessment = this.executor.assessCommand(String(call.parameters.input || ''));
+        if (assessment.decision === 'deny') return `Command refused for safety: ${assessment.reason}`;
+      }
+    }
+    if (call.name === 'worktree') readOnly = call.parameters.action === 'list';
+    if (call.name === 'schedule') readOnly = call.parameters.action === 'list';
     const browserKind = call.name === 'browser' ? browserActionKind(call.parameters) : undefined;
     if (browserKind) readOnly = browserKind === 'read';
     // Read-only modes may still look things up on the web (open and read pages), but not click or type on sites.
-    if (readOnlyMode && !readOnly && call.name !== 'web_fetch' && browserKind !== 'navigate') {
+    if (readOnlyMode && !readOnly && call.name !== 'web_fetch' && call.name !== 'web_search' && browserKind !== 'navigate') {
       return `${call.name} is not available in ${mode === 'plan' ? 'plan' : mode === 'ask' ? 'ask' : 'read-only'} mode. Present your plan or findings instead.`;
     }
     // Reading another open project: allowed in every mode, but the user approves each project (once per session).
@@ -1415,6 +1539,7 @@ ${source}
 
   updateSettings(settings: AppSettings): void {
     this.settings = settings;
+    this.executor.setSettings(settings);
   }
 
   /** Ends this run and every sub-agent at once (a sub-agent in the middle of a tool does not hold the parent back). */
@@ -1820,7 +1945,12 @@ export function approvalScope(call: ToolCall): Pick<ToolApprovalMeta, 'scopeKey'
     case 'edit_file':
     case 'multi_replace_string_in_file':
     case 'write_file':
+    case 'apply_patch':
       return { scopeKey: 'edits', scopeLabel: 'file edits' };
+    case 'web_search':
+      return { scopeKey: 'web_search', scopeLabel: 'web searches' };
+    case 'terminal':
+      return call.parameters.action === 'send' ? {} : { scopeKey: 'terminal', scopeLabel: 'opening terminals' };
     case 'run_terminal': {
       const command = String(call.parameters.command || '').trim();
       if (!command || /[|;&]/.test(command) || hasShellMetacharacters(command)) return {};
@@ -1860,6 +1990,10 @@ function describeCall(call: ToolCall): string {
     case 'edit_file': return `Edit ${p.file_path}${p.replace_all ? ' (replace all)' : ''}`;
     case 'multi_replace_string_in_file': return `Apply ${Array.isArray(p.edits) ? p.edits.length : 0} edits to ${p.file_path}`;
     case 'delete_file': return `Delete ${p.file_path}`;
+    case 'apply_patch': return `Apply a patch:\n${String(p.patch || '').split('\n').filter((line) => /^\*\*\* (Add|Update|Delete) File:/.test(line)).join('\n')}`;
+    case 'web_search': return `Search the web: ${p.query}`;
+    case 'terminal': return `Terminal ${p.action}${p.id ? ` ${p.id}` : ''}${p.input ? `
+> ${p.input}` : ''}`;
     case 'web_fetch': return `Fetch ${p.url}`;
     case 'browser': return describeBrowserCall(p);
     default: return Object.entries(p).map(([key, value]) => `${key}: ${typeof value === 'string' ? value.slice(0, 300) : JSON.stringify(value).slice(0, 300)}`).join('\n');

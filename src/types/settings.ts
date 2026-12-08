@@ -77,6 +77,47 @@ export function effectiveReasoningMode(chosen: ReasoningMode, offered: Reasoning
   return [...thinking].sort((a, b) => Math.abs(rank(a) - target) - Math.abs(rank(b) - target) || rank(b) - rank(a))[0];
 }
 
+/** One command a hook runs. `matcher` is a regex on the tool name (PreToolUse / PostToolUse); empty matches every tool. */
+export interface HookEntry {
+  matcher?: string;
+  command: string;
+  /** Seconds before the command is stopped (default 30). */
+  timeout?: number;
+}
+
+/**
+ * Commands the user runs around the agent. The event is sent to the command as JSON on stdin; an exit code of 2
+ * blocks (PreToolUse: the tool call is refused with the command's stderr; Stop: the agent continues with that
+ * text), any other non-zero code only shows a warning.
+ */
+export interface HooksConfig {
+  PreToolUse?: HookEntry[];
+  PostToolUse?: HookEntry[];
+  UserPromptSubmit?: HookEntry[];
+  Stop?: HookEntry[];
+}
+
+export type WebSearchProvider = 'duckduckgo' | 'searxng' | 'brave' | 'tavily';
+
+export interface WebSearchConfig {
+  provider: WebSearchProvider;
+  /** Base URL of a SearXNG instance (provider searxng). */
+  url?: string;
+  /** Name of the environment variable that holds the API key (brave, tavily); the key itself is never stored here. */
+  apiKeyEnv?: string;
+}
+
+export interface LspServerConfig {
+  command: string;
+  args?: string[];
+  /** File extensions the server handles, with the dot (".ts"). */
+  extensions: string[];
+  languageId?: string;
+}
+
+/** How shell commands are confined: 'off' runs them as the user; the others need bubblewrap (Linux, the Docker server). */
+export type SandboxMode = 'off' | 'workspace-write' | 'read-only';
+
 export interface AppSettings {
   activeProviderId: string;
   providers: ProviderConfig[];
@@ -92,6 +133,15 @@ export interface AppSettings {
   autoApproveTools: boolean;
   mcpServers: McpServerConfig[];
   permissionRules: PermissionRule[];
+  hooks?: HooksConfig;
+  webSearch?: WebSearchConfig;
+  /** Language servers for the lsp tool, by name; typescript, python, go and rust servers are found on their own. */
+  lspServers?: Record<string, LspServerConfig>;
+  sandbox?: SandboxMode;
+  /** Seconds before a tool call that does not end by itself is stopped (0 = never). Shell commands have their own timeout. */
+  toolTimeoutSeconds?: number;
+  /** Tool output longer than this many characters is saved to a file and replaced by its start, end and the file's path (0 = never). */
+  spillThresholdChars?: number;
 }
 
 /**
@@ -145,6 +195,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   reasoning: 'auto',
   autoApproveTools: false,
   mcpServers: [],
-  permissionRules: []
+  permissionRules: [],
+  hooks: {},
+  webSearch: { provider: 'duckduckgo' },
+  lspServers: {},
+  sandbox: 'off',
+  toolTimeoutSeconds: 600,
+  spillThresholdChars: 30000
 };
 

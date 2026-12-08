@@ -12,6 +12,14 @@ import { excludedDirGlobs, getRipgrepPath, isRegexSyntaxError, runRipgrep } from
 import { runBrowserAction } from '../browser/BrowserTool';
 import { extractDocumentText, isDocumentFile, isImageFile, readAttachmentFile } from '../attachments/DocumentReader';
 import { agentJailRoot, agentTempRoot, claimForAgent } from '../AgentRuntime';
+import { applyChunks, parsePatch } from './ApplyPatch';
+import { searchWeb } from './WebSearch';
+import { TerminalManager } from './PersistentTerminal';
+import { createWorktree, listWorktrees, removeWorktree } from './Worktrees';
+import { diagnosticLines, hoverText, locationText, LspClient, serverForFile, symbolLines } from './LspClient';
+import { sandboxUnavailableReason } from './Sandbox';
+import { describeSchedule, ScheduleStore } from './ScheduleStore';
+import { workspaceIdFor } from '../../settings';
 
 export const READ_DEFAULT_LINE_LIMIT = 2000;
 export const READ_MAX_LINE_CHARS = 2000;
@@ -102,6 +110,10 @@ export class ArzenoToolExecutor {
   private readonly readState = new Map<string, ReadRecord>();
   private readonly backgroundShells: BackgroundShellManager;
   private todos: TodoItem[] = [];
+  private settings?: AppSettings;
+  private readonly terminals = new TerminalManager();
+  private readonly lspClients = new Map<string, LspClient>();
+  private goal?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; note?: string };
   /**
    * Files this agent wrote with write_file, with the request (turn) of the last write: a write to one of them
    * that starts differently may be its next part (see isNextPart).
@@ -109,12 +121,22 @@ export class ArzenoToolExecutor {
   private readonly writtenFiles = new Map<string, number>();
   private turn = 0;
 
-  constructor(projectRoot: string, _settings: AppSettings | undefined, private readonly options: ArzenoToolExecutorOptions = {}) {
+  constructor(projectRoot: string, settings: AppSettings | undefined, private readonly options: ArzenoToolExecutorOptions = {}) {
+    this.settings = settings;
     this.root = path.resolve(projectRoot);
     this.pathValidator = new PathValidator(this.root);
     this.skillStore = new SkillStore(this.root);
     cleanupTemporaryFiles();
     this.backgroundShells = options.backgroundShells || new BackgroundShellManager();
+  }
+
+  setSettings(settings: AppSettings): void {
+    this.settings = settings;
+  }
+
+  /** The goal set with the goal tool, while one is active (the agent keeps going until it is complete, blocked or paused). */
+  activeGoal(): string | undefined {
+    return this.goal?.status === 'active' ? this.goal.objective : undefined;
   }
 
   getTodos(): TodoItem[] {
@@ -136,11 +158,19 @@ export class ArzenoToolExecutor {
 
   stopBackgroundShells(): void {
     this.backgroundShells.killAll();
+    this.terminals.closeAll();
+    this.stopLanguageServers();
+  }
+
+  stopLanguageServers(): void {
+    for (const client of this.lspClients.values()) client.stop();
+    this.lspClients.clear();
   }
 
   /** Stops the background commands of this agent's conversation (its sub-agents' too). */
   stopOwnBackgroundShells(): number {
-    return this.options.shellOwner ? this.backgroundShells.killOwned(this.options.shellOwner) : 0;
+    if (!this.options.shellOwner) return 0;
+    return this.backgroundShells.killOwned(this.options.shellOwner) + this.terminals.closeOwned(this.options.shellOwner);
   }
 
   async execute(toolCall: ToolCall, signal?: AbortSignal): Promise<ToolResult> {
@@ -174,6 +204,20 @@ export class ArzenoToolExecutor {
           return await this.webFetch(p.url, p.prompt, signal);
         case 'browser':
           return await runBrowserAction(p, { reservedPorts: this.options.reservedPorts });
+        case 'apply_patch':
+          return this.applyPatch(p.patch);
+        case 'web_search':
+          return await this.webSearch(p.query, signal);
+        case 'terminal':
+          return await this.terminal(p, signal);
+        case 'worktree':
+          return this.worktree(p);
+        case 'lsp':
+          return await this.lsp(p);
+        case 'goal':
+          return this.goalTool(p);
+        case 'schedule':
+          return this.scheduleTool(p);
         case 'delete_file':
           return this.deleteFile(this.pathParam(p));
         case 'write_temp_file':
@@ -882,17 +926,262 @@ export class ArzenoToolExecutor {
     const assessment = assessCommand(command);
     if (assessment.decision === 'deny') return { success: false, output: '', error: `Command refused for safety: ${assessment.reason}` };
     const cwd = this.resolve(typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd : '.');
+    const unavailable = sandboxUnavailableReason();
+    if (unavailable) return { success: false, output: '', error: unavailable };
     if (p.run_in_background === true) {
       const shell = this.backgroundShells.start(command, cwd, this.options.shellOwner);
       return { success: true, output: `Command running in background with ID: ${shell.id}. Use shell_output to read its output and kill_shell to stop it.` };
     }
     const timeoutMs = Number(p.timeout_ms) > 0 ? Number(p.timeout_ms) : Number(p.timeout_seconds) > 0 ? Number(p.timeout_seconds) * 1000 : DEFAULT_SHELL_TIMEOUT_MS;
-    const result = await runShell(command, cwd, timeoutMs, signal);
+    // The whole output is kept (up to a limit): the agent saves a long one to a file instead of cutting its middle.
+    const result = await runShell(command, cwd, timeoutMs, signal, 400000);
     const body = result.output.trim() || '(no output)';
     if (result.interrupted) return { success: false, output: body, error: `${body}\n[Command interrupted by the user]` };
     if (result.timedOut) return { success: false, output: body, error: `${body}\n[Command timed out after ${Math.round(timeoutMs / 1000)}s. For long-running processes use run_in_background.]` };
     if (result.exitCode !== 0) return { success: false, output: body, error: `${body}\n[Exit code: ${result.exitCode ?? 'unknown'}]` };
     return { success: true, output: body };
+  }
+
+  // ===== apply_patch =====
+
+  applyPatch(patchText: unknown): ToolResult {
+    if (typeof patchText !== 'string' || !patchText.trim()) return { success: false, output: '', error: 'patch is required.' };
+    let operations;
+    try { operations = parsePatch(patchText); } catch (error: any) { return { success: false, output: '', error: `Invalid patch: ${error.message}` }; }
+    // Everything is computed in memory first: one part that does not match leaves every file untouched.
+    interface Planned { absolute: string; relative: string; before: string; after: string | undefined; created: boolean; moveFrom?: string }
+    const planned: Planned[] = [];
+    const finalState = new Map<string, string | undefined>();
+    const current = (absolute: string): string | undefined => {
+      if (finalState.has(absolute)) return finalState.get(absolute);
+      return fs.existsSync(absolute) && fs.statSync(absolute).isFile() ? fs.readFileSync(absolute, 'utf8') : undefined;
+    };
+    try {
+      for (const operation of operations) {
+        const absolute = this.resolve(operation.path);
+        this.assertWritable(absolute);
+        const relative = this.relative(absolute);
+        if (operation.kind === 'add') {
+          if (current(absolute) !== undefined) throw new Error(`${relative} already exists; use Update File.`);
+          planned.push({ absolute, relative, before: '', after: operation.content, created: true });
+          finalState.set(absolute, operation.content);
+        } else if (operation.kind === 'delete') {
+          const before = current(absolute);
+          if (before === undefined) throw new Error(`${relative} does not exist, so it cannot be deleted.`);
+          planned.push({ absolute, relative, before, after: undefined, created: false });
+          finalState.set(absolute, undefined);
+        } else {
+          const before = current(absolute);
+          if (before === undefined) throw new Error(`${relative} does not exist; use Add File.`);
+          if (!finalState.has(absolute)) {
+            const staleness = this.checkFreshRead(absolute);
+            if (staleness) throw new Error(`${relative}: ${staleness}`);
+          }
+          const after = applyChunks(before, operation.chunks, relative);
+          if (operation.moveTo) {
+            const target = this.resolve(operation.moveTo);
+            this.assertWritable(target);
+            if (current(target) !== undefined && target !== absolute) throw new Error(`${this.relative(target)} already exists; it cannot be the target of a move.`);
+            planned.push({ absolute: target, relative: this.relative(target), before: '', after, created: true, moveFrom: absolute });
+            planned.push({ absolute, relative, before, after: undefined, created: false });
+            finalState.set(target, after);
+            finalState.set(absolute, undefined);
+          } else {
+            planned.push({ absolute, relative, before, after, created: false });
+            finalState.set(absolute, after);
+          }
+        }
+      }
+    } catch (error: any) {
+      return { success: false, output: '', error: `${error.message}\nNothing was changed.` };
+    }
+    const changes: FileChange[] = [];
+    const lines: string[] = [];
+    for (const item of planned) {
+      if (item.after === undefined) {
+        fs.unlinkSync(item.absolute);
+        this.readState.delete(item.absolute);
+        changes.push({ filePath: item.relative, oldContent: item.before, newContent: '', created: false });
+        lines.push(planned.some((other) => other.moveFrom === item.absolute) ? '' : `Deleted ${item.relative}`);
+      } else {
+        const firstNewFolder = fs.mkdirSync(path.dirname(item.absolute), { recursive: true });
+        fs.writeFileSync(item.absolute, item.after, 'utf8');
+        if (item.created) claimForAgent(item.absolute, firstNewFolder);
+        this.rememberRead(item.absolute);
+        changes.push({ filePath: item.relative, oldContent: item.before, newContent: item.after, created: item.created });
+        lines.push(item.moveFrom ? `Moved ${this.relative(item.moveFrom)} to ${item.relative}` : `${item.created ? 'Created' : 'Updated'} ${item.relative}`);
+      }
+    }
+    const summary = lines.filter(Boolean).join('\n');
+    return { success: true, output: `Patch applied:\n${summary}`, filePath: changes[0]?.filePath, change: changes[0], changes };
+  }
+
+  // ===== Web search =====
+
+  private async webSearch(query: unknown, signal?: AbortSignal): Promise<ToolResult> {
+    if (typeof query !== 'string' || !query.trim()) return { success: false, output: '', error: 'query is required.' };
+    try {
+      return { success: true, output: await searchWeb(query.trim(), this.settings?.webSearch, signal) };
+    } catch (error: any) {
+      const detail = error?.response?.status ? `HTTP ${error.response.status}` : error?.message || String(error);
+      return { success: false, output: '', error: `Search failed: ${detail}. A SearXNG, Brave or Tavily search can be set in settings.json (webSearch); meanwhile use web_fetch on a page you know.` };
+    }
+  }
+
+  // ===== Persistent terminals =====
+
+  private async terminal(p: Record<string, any>, signal?: AbortSignal): Promise<ToolResult> {
+    const action = String(p.action || '');
+    const id = String(p.id || '');
+    const unavailable = ['open', 'send'].includes(action) ? sandboxUnavailableReason() : undefined;
+    if (unavailable) return { success: false, output: '', error: unavailable };
+    switch (action) {
+      case 'open': {
+        const cwd = this.resolve(typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd : '.');
+        const terminal = this.terminals.open(cwd, this.options.shellOwner);
+        return { success: true, output: `Opened ${terminal.id} in ${this.relative(cwd)}. Use terminal with action "send" and this id.` };
+      }
+      case 'send': {
+        const input = typeof p.input === 'string' ? p.input : '';
+        if (!id || !input) return { success: false, output: '', error: 'id and input are required.' };
+        const assessment = assessCommand(input);
+        if (assessment.decision === 'deny') return { success: false, output: '', error: `Command refused for safety: ${assessment.reason}` };
+        return { success: true, output: await this.terminals.send(id, input, Number(p.wait_ms) > 0 ? Number(p.wait_ms) : 1500, signal) };
+      }
+      case 'read':
+        return { success: true, output: this.terminals.read(id) };
+      case 'list':
+        return { success: true, output: this.terminals.list() };
+      case 'close':
+        return { success: true, output: this.terminals.close(id) };
+      default:
+        return { success: false, output: '', error: 'action must be open, send, read, list or close.' };
+    }
+  }
+
+  // ===== Worktrees =====
+
+  private worktree(p: Record<string, any>): ToolResult {
+    const name = typeof p.name === 'string' ? p.name.trim() : '';
+    try {
+      switch (p.action) {
+        case 'create': return { success: true, output: createWorktree(this.root, name, typeof p.base === 'string' && p.base.trim() ? p.base.trim() : undefined) };
+        case 'list': return { success: true, output: listWorktrees(this.root) };
+        case 'remove': return { success: true, output: removeWorktree(this.root, name, p.force === true) };
+        default: return { success: false, output: '', error: 'action must be create, list or remove.' };
+      }
+    } catch (error: any) {
+      const detail = String(error?.stderr || error?.message || error).trim();
+      return { success: false, output: '', error: detail };
+    }
+  }
+
+  // ===== Language servers =====
+
+  private async lsp(p: Record<string, any>): Promise<ToolResult> {
+    const action = String(p.action || '');
+    const filePath = this.pathParam(p);
+    const absolute = this.resolve(filePath, true);
+    if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) return { success: false, output: '', error: `File does not exist: ${filePath}` };
+    const found = serverForFile(absolute, this.settings?.lspServers);
+    if (!found) return { success: false, output: '', error: `No language server is set up for ${path.extname(absolute) || 'this file type'} files. Install one (for example typescript-language-server, pyright, gopls, rust-analyzer) or add it to lspServers in settings.json. Use grep meanwhile.` };
+    let client = this.lspClients.get(found.name);
+    if (!client || client.exited) {
+      client = new LspClient(found.config, this.root);
+      this.lspClients.set(found.name, client);
+    }
+    try {
+      const uri = await client.open(absolute);
+      const position = { line: Math.max(0, Number(p.line || 1) - 1), character: Math.max(0, Number(p.character || 1) - 1) };
+      const textDocument = { uri };
+      switch (action) {
+        case 'definition':
+        case 'references':
+        case 'hover': {
+          if (!p.line) return { success: false, output: '', error: 'line and character are required.' };
+          if (action === 'hover') {
+            const text = hoverText(await client.request('textDocument/hover', { textDocument, position }));
+            return { success: true, output: text || 'No information at that position.' };
+          }
+          const result = await client.request(action === 'definition' ? 'textDocument/definition' : 'textDocument/references', action === 'definition' ? { textDocument, position } : { textDocument, position, context: { includeDeclaration: true } });
+          const list = (Array.isArray(result) ? result : result ? [result] : []).map((item: any) => locationText(this.root, item)).filter(Boolean);
+          return { success: true, output: list.length ? list.slice(0, 100).join('\n') : `No ${action} found at that position.` };
+        }
+        case 'symbols': {
+          const lines = symbolLines(this.root, await client.request('textDocument/documentSymbol', { textDocument }));
+          return { success: true, output: lines.length ? lines.slice(0, 300).join('\n') : 'No symbols.' };
+        }
+        case 'workspace_symbols': {
+          const lines = symbolLines(this.root, await client.request('workspace/symbol', { query: String(p.query || '') }));
+          return { success: true, output: lines.length ? lines.slice(0, 100).join('\n') : 'No symbols match.' };
+        }
+        case 'diagnostics': {
+          // Servers publish diagnostics a moment after the file is opened, often an empty syntax-only set first
+          // and the type errors later: wait until something is reported, or nothing new has arrived for a while.
+          const started = Date.now();
+          while (Date.now() - started < 10000) {
+            const key = LspClient.key(uri);
+            const count = client.diagnostics.get(key)?.length ?? 0;
+            const last = client.diagnosticsAt.get(key);
+            if (count > 0 && last && Date.now() - last > 400) break;
+            if (count === 0 && last && Date.now() - last > 2500) break;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          const lines = diagnosticLines(client.diagnostics.get(LspClient.key(uri)) || []);
+          return { success: true, output: lines.length ? lines.join('\n') : 'No errors or warnings reported.' };
+        }
+        default:
+          return { success: false, output: '', error: 'action must be definition, references, hover, symbols, workspace_symbols or diagnostics.' };
+      }
+    } catch (error: any) {
+      return { success: false, output: '', error: `The language server (${found.config.command}) failed: ${error?.message || error}. Use grep instead.` };
+    }
+  }
+
+  // ===== Goal and schedule =====
+
+  private goalTool(p: Record<string, any>): ToolResult {
+    switch (p.action) {
+      case 'set': {
+        const objective = typeof p.objective === 'string' ? p.objective.trim() : '';
+        if (!objective) return { success: false, output: '', error: 'objective is required.' };
+        this.goal = { objective, status: 'active' };
+        return { success: true, output: `Goal set: ${objective}\nKeep working until it is met and verified, then call goal with action "complete". If you need something only the user can give, call it with "blocked".` };
+      }
+      case 'get':
+        return { success: true, output: this.goal ? `Goal (${this.goal.status}): ${this.goal.objective}${this.goal.note ? `\nNote: ${this.goal.note}` : ''}` : 'No goal is set.' };
+      case 'complete':
+      case 'blocked':
+      case 'pause': {
+        if (!this.goal) return { success: false, output: '', error: 'No goal is set.' };
+        this.goal = { ...this.goal, status: p.action === 'complete' ? 'complete' : p.action === 'blocked' ? 'blocked' : 'paused', note: typeof p.reason === 'string' ? p.reason : undefined };
+        return { success: true, output: `Goal marked ${this.goal.status}.` };
+      }
+      default:
+        return { success: false, output: '', error: 'action must be set, get, complete, blocked or pause.' };
+    }
+  }
+
+  private scheduleTool(p: Record<string, any>): ToolResult {
+    const store = new ScheduleStore(workspaceIdFor(this.root));
+    try {
+      switch (p.action) {
+        case 'create': {
+          const item = store.create({ prompt: String(p.prompt || ''), at: typeof p.at === 'string' ? p.at : undefined, everyMinutes: Number(p.every_minutes) > 0 ? Number(p.every_minutes) : undefined, dailyAt: typeof p.daily_at === 'string' ? p.daily_at : undefined });
+          return { success: true, output: `Scheduled: ${describeSchedule(item)}\nIt runs only while Arzeno is open on this project.` };
+        }
+        case 'list': {
+          const items = store.list();
+          return { success: true, output: items.length ? items.map(describeSchedule).join('\n') : 'Nothing is scheduled.' };
+        }
+        case 'delete':
+          return store.delete(String(p.id || '')) ? { success: true, output: `Deleted schedule ${p.id}.` } : { success: false, output: '', error: `No schedule with id ${p.id}.` };
+        default:
+          return { success: false, output: '', error: 'action must be create, list or delete.' };
+      }
+    } catch (error: any) {
+      return { success: false, output: '', error: error?.message || String(error) };
+    }
   }
 
   // ===== Session tools =====

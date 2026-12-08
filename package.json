@@ -2,7 +2,7 @@
   "name": "arzeno",
   "displayName": "Arzeno",
   "description": "Arzeno: an autonomous coding agent that reads, edits, runs and verifies your code, with you approving every change.",
-  "version": "0.9.10",
+  "version": "0.10.0",
   "publisher": "arzeno",
   "icon": "media/icon.png",
   "repository": {
@@ -24,6 +24,8 @@
     "build:extension": "webpack --mode production --config-name extension --config-name webview",
     "build:desktop": "webpack --mode production --config-name webview --config-name desktop-main --config-name desktop-preload",
     "desktop": "npm run build:desktop && electron out/desktop/main.js",
+    "build:cli": "webpack --mode production --config-name server",
+    "cli": "npm run build:cli && node out/server/arzeno.js",
     "build:server": "webpack --mode production --config-name server --config-name web-ui",
     "server": "npm run build:server && node out/server/main.js",
     "docker:build": "docker build -t arzeno-server:dev .",

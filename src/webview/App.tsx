@@ -117,13 +117,14 @@ const CopyButton: React.FC<{ text: string; className?: string }> = ({ text, clas
   );
 };
 
-const MessageActions: React.FC<{ role: string; content: string; onEdit: () => void; onRegenerate: () => void; onFork: () => void; onDelete: () => void }> = ({ role, content, onEdit, onRegenerate, onFork, onDelete }) => {
+const MessageActions: React.FC<{ role: string; content: string; onEdit: () => void; onRegenerate: () => void; onFork: () => void; onRewind: () => void; onDelete: () => void }> = ({ role, content, onEdit, onRegenerate, onFork, onRewind, onDelete }) => {
   const { t } = useI18n();
   return <div className="message-actions" aria-label={t('action.messageActions')}>
     <CopyButton text={content} />
     {role === 'user' && <IconButton label={t('action.editMessage')} onClick={onEdit}><IconPencil size={14} /></IconButton>}
     <IconButton label={t('action.regenerate')} onClick={onRegenerate}><IconRefresh size={14} /></IconButton>
     <IconButton label={t('action.forkConversation')} onClick={onFork}><IconBranch size={14} /></IconButton>
+    {role === 'user' && <IconButton label={t('action.rewind')} onClick={onRewind}><IconUndo size={14} /></IconButton>}
     <IconButton className="icon-btn-danger" label={t('action.deleteMessage')} onClick={onDelete}><IconTrash size={14} /></IconButton>
   </div>;
 };
@@ -463,6 +464,8 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [providerModels, setProviderModels] = useState<Record<string, Array<{ id: string; contextLength?: number }>>>({});
   const [input, setInput] = useState('');
   const [isEnhancingPrompt, setIsEnhancingPrompt] = useState(false);
+  /** The model's guess at the next request, shown in the empty input once a run ends; Tab accepts it. */
+  const [promptSuggestion, setPromptSuggestion] = useState('');
   const [mode, setMode] = useState<ChatMode>('agent');
   const [customAgents, setCustomAgents] = useState<CustomAgentInfo[]>([]);
   const [storeItems, setStoreItems] = useState<StoreItem[]>([]);
@@ -792,7 +795,11 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
             return [...withoutStaleThinking, { type: 'tool', tool: msg.tool, content: msg.content }];
           });
           break;
+        case 'prompt-suggestion':
+          setPromptSuggestion(String(msg.content || ''));
+          break;
         case 'agent-status':
+          if (msg.status !== 'idle' && msg.status !== 'error') setPromptSuggestion('');
           if (msg.status === 'idle' || msg.status === 'error') {
             setTimeline((prev) => {
               const withoutStepThinking = prev;
@@ -911,6 +918,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           setProviderStatus((previous) => ({ ...previous, [msg.providerId]: { state: msg.state, message: msg.message } }));
           break;
         case 'conversation':
+          setPromptSuggestion('');
           setTimeline((msg.events || (msg.messages || []).map((message: any) => ({ type: 'message', role: message.role, content: message.content, references: message.references, metrics: message.metrics })))
             .map(sanitizeTimelineItem)
             .filter((item: any): item is TimelineItem => Boolean(item)));
@@ -1020,6 +1028,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       .map((attachment) => attachment.path);
     const content = [input.trim(), pastedText, ...pastedMarkers].filter(Boolean).join('\n');
     setInput('');
+    setPromptSuggestion('');
     setCompletionNotice(false);
     if (status !== 'idle' && status !== 'error') {
       onMessage({ type: 'agent-guidance', content });
@@ -1458,6 +1467,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
                           onMessage({ type: 'user-message', content: prompt, mode, attachments: [] });
                         }}
                         onFork={() => onMessage({ type: 'message-action', action: 'fork', role: item.role as 'user' | 'agent' | 'thinking', content: item.content })}
+                        onRewind={() => onMessage({ type: 'message-action', action: 'rewind', role: item.role as 'user' | 'agent' | 'thinking', content: item.content })}
                         onDelete={() => setDeleteConfirmation({ kind: 'message', role: item.role as 'user' | 'agent' | 'thinking', content: item.content })}
                       />
                     </div>
@@ -1623,7 +1633,13 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
               setMentionIndex(0);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') { setShowMentionMenu(false); setFileSearch(''); }
+              if (e.key === 'Tab' && !e.shiftKey && !input && promptSuggestion && (status === 'idle' || status === 'error')) {
+                e.preventDefault();
+                setInput(promptSuggestion);
+                setPromptSuggestion('');
+                return;
+              }
+              if (e.key === 'Escape') { setPromptSuggestion(''); setShowMentionMenu(false); setFileSearch(''); }
               if (showMentionMenu && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
                 e.preventDefault();
                 setMentionIndex((index) => Math.max(0, Math.min(matchingFiles.length - 1, index + (e.key === 'ArrowDown' ? 1 : -1))));
@@ -1639,7 +1655,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
               }
             }}
             onPaste={handlePaste}
-            placeholder={status === 'idle' || status === 'error' ? t('composer.placeholderIdle') : t('composer.placeholderBusy')}
+            placeholder={status === 'idle' || status === 'error' ? (promptSuggestion ? `${promptSuggestion}  ⇥ Tab` : t('composer.placeholderIdle')) : t('composer.placeholderBusy')}
             className="composer-input"
             rows={1}
           />
