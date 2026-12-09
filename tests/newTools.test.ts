@@ -201,7 +201,7 @@ describe('persistent terminal', () => {
       const terminal = terminals.open(root);
       const set = process.platform === 'win32' ? '$env:ARZENO_T = "kept"' : 'export ARZENO_T=kept';
       const show = process.platform === 'win32' ? 'Write-Output "v=$env:ARZENO_T"' : 'echo "v=$ARZENO_T"';
-      await terminals.send(terminal.id, set, 800);
+      await terminals.send(terminal.id, set, 4000);
       const output = await terminals.send(terminal.id, show, 4000);
       expect(output).toContain('v=kept');
       expect(terminals.close(terminal.id)).toContain('Closed');

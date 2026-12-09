@@ -160,7 +160,8 @@ export class ArzenoAgent {
   /** Index in `history` of the user message that started the current request. */
   private turnStartIndex = 0;
   /** Per-run count of reads of each file since it was last edited, to catch re-read loops. */
-  private readsSinceEdit = new Map<string, number>();
+  /** Line ranges of each file read since its last edit: a read only counts as a re-read when it overlaps one of them. */
+  private readsSinceEdit = new Map<string, Array<[number, number]>>();
   private repeatedReads = 0;
   private pendingForcedAnswer = '';
 
@@ -1111,9 +1112,13 @@ Continue working toward it with the tools. When it is met and verified, call goa
       return;
     }
     if (call.name === 'read_file') {
-      const count = (this.readsSinceEdit.get(key) || 0) + 1;
-      this.readsSinceEdit.set(key, count);
-      if (count >= 2) this.repeatedReads++;
+      // A big file read in sections is not a loop: only a read of lines already read counts.
+      const start = Math.max(1, Number(call.parameters.offset) || 1);
+      const end = start + (Number(call.parameters.limit) > 0 ? Number(call.parameters.limit) : 2000) - 1;
+      const earlier = this.readsSinceEdit.get(key) || [];
+      if (earlier.some(([from, to]) => start <= to && end >= from)) this.repeatedReads++;
+      earlier.push([start, end]);
+      this.readsSinceEdit.set(key, earlier);
       if (this.repeatedReads > MAX_REPEATED_READS) {
         this.pendingForcedAnswer = 'You keep re-reading files you already read in this request.';
       }
@@ -1371,7 +1376,11 @@ Continue working toward it with the tools. When it is met and verified, call goa
   private async manageContext(systemPrompt: string, tools: ToolDefinition[], callbacks: AgentCallbacks, reportOnly = false): Promise<void> {
     const allowed = this.contextAllowance(systemPrompt, tools, reportOnly);
     if (estimateTokens(this.history) <= allowed) return;
-    if (this.microcompact(Math.floor(allowed * 0.8)) > 0) callbacks.onThinking?.('Cleared tool results from earlier requests to free context.');
+    if (this.microcompact(Math.floor(allowed * 0.8)) > 0) {
+      callbacks.onThinking?.('Cleared tool results from earlier requests to free context.');
+      // The cleared reads are gone from the model's context, so reading them again is not a loop.
+      this.readsSinceEdit.clear();
+    }
     if (estimateTokens(this.history) <= allowed || this.history.length <= 1) return;
     await this.compact(callbacks, false);
   }

@@ -361,6 +361,24 @@ describe('ArzenoAgent', () => {
     expect(calls.length).toBeLessThan(15);
   });
 
+  it('does not take reading a big file in separate sections for a re-read loop', async () => {
+    fs.writeFileSync(path.join(root, 'game.html'), Array.from({ length: 600 }, (_, index) => `line ${index}`).join('\n'));
+    let section = 0;
+    const steps: Step[] = [
+      ...Array.from({ length: 14 }, () => (_request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+        ? { content: 'FORCED' }
+        : { tool_calls: [{ id: `s${section}`, name: 'read_file', parameters: { file_path: 'game.html', offset: 1 + 40 * section++, limit: 40 } }] }),
+      () => ({ content: 'Read it all.' })
+    ];
+    const { provider, calls } = scriptedProvider(steps);
+    const cb = callbacks();
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('read the whole file', cb);
+    expect(cb.messages).toContain('Read it all.');
+    expect(cb.messages).not.toContain('FORCED');
+    expect(calls.some((call) => call.tools.length === 0)).toBe(false);
+  });
+
   it('keeps the forced-answer reminder after a compaction, caps tool calls per response, and retries a non-answer once', async () => {
     fs.writeFileSync(path.join(root, 'big.txt'), `${'b'.repeat(100)}\n`.repeat(400));
     let finalRequests = 0;
