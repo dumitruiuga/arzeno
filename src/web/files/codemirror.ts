@@ -28,6 +28,7 @@ export interface CursorInfo {
 export interface EditorCallbacks {
   onChange(id: string): void;
   onSave(id: string): void;
+  onFormat(id: string): void;
   onCursor(id: string, info: CursorInfo): void;
 }
 
@@ -38,6 +39,8 @@ export interface EditorHandle {
   replace(id: string, content: string): void;
   setReadOnly(id: string, readOnly: boolean): void;
   content(id: string): string | undefined;
+  /** Replaces the whole text as an edit (the tab becomes modified, and Ctrl+Z brings the old text back). */
+  edit(id: string, content: string): void;
   close(id: string): void;
   goToLine(line: number): void;
   focus(): void;
@@ -104,7 +107,10 @@ export function createEditor(parent: HTMLElement, callbacks: EditorCallbacks): E
     if (update.docChanged || update.selectionSet || update.viewportChanged) callbacks.onCursor(current, cursorInfo(update.view));
   });
 
-  const save = keymap.of([{ key: 'Mod-s', preventDefault: true, run: () => { if (current) callbacks.onSave(current); return true; } }]);
+  const save = keymap.of([
+    { key: 'Mod-s', preventDefault: true, run: () => { if (current) callbacks.onSave(current); return true; } },
+    { key: 'Shift-Alt-f', preventDefault: true, run: () => { if (current) callbacks.onFormat(current); return true; } }
+  ]);
 
   const makeState = (id: string, content: string, filename: string, readOnly: boolean): EditorState => {
     const languageSlot = new Compartment();
@@ -154,6 +160,11 @@ export function createEditor(parent: HTMLElement, callbacks: EditorCallbacks): E
       const effects = slot.reconfigure(readOnlyExtension(readOnly));
       if (current === id) view.dispatch({ effects });
       else if (states.has(id)) states.set(id, states.get(id)!.update({ effects }).state);
+    },
+    edit(id, content) {
+      if (current !== id) return;
+      const head = Math.min(view.state.selection.main.head, content.length);
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: content }, selection: { anchor: head }, userEvent: 'input.replace' });
     },
     content(id) {
       if (current === id) return view.state.doc.toString();

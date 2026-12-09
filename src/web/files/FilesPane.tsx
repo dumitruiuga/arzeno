@@ -4,6 +4,7 @@ import { api, ApiError } from '../api';
 import { useTexts } from '../texts';
 import type { CursorInfo, EditorHandle, MergeHandle } from './codemirror';
 import { conflictOf, fileApi, FileData, formatSize, TreeEntry } from './fileApi';
+import { canFormat, formatCode } from './format';
 import { GitPanel } from './GitPanel';
 import { useFileIcons } from './icons';
 
@@ -146,6 +147,7 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
           if (tab && !tab.dirty) updateTab(id, { dirty: true });
         },
         onSave: (id) => void saveRef.current(id),
+        onFormat: (id) => void formatRef.current(id),
         onCursor: (_id, info) => {
           cursor.current = info;
           reportState();
@@ -235,6 +237,29 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
   };
   const saveRef = useRef(save);
   saveRef.current = save;
+
+  /** Prettier on the open file: an edit like any other (modified, undoable), never a silent save. */
+  const format = async (target: string) => {
+    const tab = tabsRef.current.find((item) => item.path === target);
+    const content = editor.current?.content(target);
+    if (!tab || tab.kind !== 'text' || tab.readOnly || content === undefined) return;
+    if (!canFormat(baseName(target))) return setError(text('noFormatter'));
+    try {
+      const formatted = await formatCode(baseName(target), content);
+      if (formatted !== content && editor.current?.content(target) === content) editor.current.edit(target, formatted);
+    } catch (failure: any) {
+      setError(text('formatFailed', { name: baseName(target), message: String(failure?.message || failure).split('\n')[0] }));
+    }
+  };
+  const formatRef = useRef(format);
+  formatRef.current = format;
+
+  /** Empties the file in the editor (undoable, unsaved until Save). */
+  const clearFile = (target: string) => {
+    if (!window.confirm(text('clearFileConfirm', { name: baseName(target) }))) return;
+    editor.current?.edit(target, '');
+    editor.current?.focus();
+  };
 
   /** The file changed on disk: an unmodified tab follows it; a modified one shows a warning and keeps your text. */
   const refreshFromDisk = useCallback(async (target: string, deleted: boolean) => {
@@ -461,6 +486,8 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
         <span className="aw-grow" />
         {current.kind === 'text' && <>
           <span className="aw-muted aw-small">{current.eol.toUpperCase()}{current.bom ? ' BOM' : ''}</span>
+          <button className="btn btn-small btn-quiet" title={text('formatHint')} disabled={current.readOnly || !canFormat(baseName(current.path))} onClick={() => void format(current.path)}>{text('format')}</button>
+          <button className="btn btn-small btn-quiet" title={text('clearFileHint')} disabled={current.readOnly} onClick={() => clearFile(current.path)}>{text('clearFile')}</button>
           <button className="btn btn-small btn-primary" disabled={current.readOnly || current.saving || (!current.dirty && !current.disk)} onClick={() => void save(current.path)}>{current.saving ? text('saving') : text('save')}</button>
         </>}
       </div>}

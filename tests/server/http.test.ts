@@ -121,7 +121,7 @@ describe('access control', () => {
     const routes = server.routeTable().filter((route) => !route.public);
     expect(routes.length).toBeGreaterThan(5);
     for (const route of routes) {
-      const url = route.pattern.source.replace(/^\^/, '').replace(/\$$/, '').replace(/\\\//g, '/').replace('([^/]+)', 'demo').replace('(pull|push|init|fetch)', 'pull');
+      const url = route.pattern.source.replace(/^\^/, '').replace(/\$$/, '').replace(/\\\//g, '/').replace('([^/]+)', 'demo').replace('(pull|push|init|fetch|merge-abort)', 'pull');
       const { status } = await anonymous.call(route.method, url, route.method === 'GET' ? undefined : {});
       expect({ route: `${route.method} ${url}`, status }).toEqual({ route: `${route.method} ${url}`, status: 401 });
     }

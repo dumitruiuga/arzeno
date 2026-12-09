@@ -15,11 +15,14 @@ import { useFileIcons } from './icons';
 interface GitFile { path: string; from?: string; index: string; worktree: string }
 type Status =
   | { repo: false }
-  | { repo: true; branch?: string; upstream?: string; ahead: number; behind: number; files: GitFile[]; identity: { name?: string; email?: string } };
+  | { repo: true; branch?: string; upstream?: string; ahead: number; behind: number; files: GitFile[]; identity: { name?: string; email?: string }; merging: boolean };
+
+/** Both sides changed it (a conflict to fix by hand): git writes U, or AA / DD, in the status. */
+const isConflict = (file: GitFile) => file.index === 'U' || file.worktree === 'U' || (file.index === 'A' && file.worktree === 'A') || (file.index === 'D' && file.worktree === 'D');
 
 const letter = (file: GitFile) => {
   if (file.index === '?' && file.worktree === '?') return 'U';
-  if (file.index === 'U' || file.worktree === 'U') return '!';
+  if (isConflict(file)) return '!';
   if (file.index === 'R' || file.worktree === 'R') return 'R';
   if (file.index === 'A' || file.worktree === 'A') return 'A';
   if (file.index === 'D' || file.worktree === 'D') return 'D';
@@ -82,9 +85,12 @@ export function GitPanel({ project, bus, visible, onOpenFile }: { project: strin
   };
 
   const files = status?.repo ? status.files : [];
+  const merging = status?.repo ? status.merging : false;
   const chosen = useMemo(() => files.filter((file) => !unchecked.has(file.path)), [files, unchecked]);
 
   const showDiff = async (file: GitFile) => {
+    // A conflicted file is for editing by hand, not for a diff.
+    if (isConflict(file)) return onOpenFile(file.path);
     if (letter(file) === 'D') {
       const old = await api<{ content: string }>('GET', `${base}/committed?path=${encodeURIComponent(file.path)}`);
       return setDiff({ filePath: file.path, oldContent: old.content, newContent: '', created: false });
@@ -96,7 +102,8 @@ export function GitPanel({ project, bus, visible, onOpenFile }: { project: strin
   };
 
   const commit = (push: boolean) => run(push ? 'commit-push' : 'commit', async () => {
-    const all = chosen.length === files.length;
+    // A merge is one commit with every file in it: ticking does not apply.
+    const all = merging || chosen.length === files.length;
     const paths = all ? undefined : chosen.flatMap((file) => (file.from ? [file.from, file.path] : [file.path]));
     const result = await api<{ output: string }>('POST', `${base}/commit`, { message, paths, push });
     setMessage('');
@@ -128,6 +135,7 @@ export function GitPanel({ project, bus, visible, onOpenFile }: { project: strin
   }
 
   const needsIdentity = !status.identity.name || !status.identity.email;
+  const conflicts = files.filter(isConflict);
   return <div className="gx-panel">
     <div className="gx-branch">
       <span className="gx-branch-name" title={status.upstream || text('noUpstream')}>⎇ {status.branch || text('noBranch')}</span>
@@ -136,10 +144,17 @@ export function GitPanel({ project, bus, visible, onOpenFile }: { project: strin
       <span className="aw-grow" />
       <button className="btn btn-small btn-quiet" title={text('refresh')} onClick={() => void load()}>↻</button>
       {status.ahead > 0 && status.behind > 0
-        ? <button className="btn btn-small" title={text('pullRebaseHint')} disabled={Boolean(busy)} onClick={() => run('pull', () => api('POST', `${base}/pull`, { rebase: true }))}>{busy === 'pull' ? text('gitBusy') : text('pullRebase')}</button>
+        ? <>
+          <button className="btn btn-small" title={text('pullRebaseHint')} disabled={Boolean(busy) || merging} onClick={() => run('pull', () => api('POST', `${base}/pull`, { rebase: true }))}>{busy === 'pull' ? text('gitBusy') : text('pullRebase')}</button>
+          <button className="btn btn-small" title={text('pullMergeHint')} disabled={Boolean(busy) || merging} onClick={() => run('pull-merge', () => api('POST', `${base}/pull`, { merge: true }))}>{busy === 'pull-merge' ? text('gitBusy') : text('pullMerge')}</button>
+        </>
         : <button className="btn btn-small" disabled={Boolean(busy)} onClick={() => run('pull', () => api('POST', `${base}/pull`, {}))}>{busy === 'pull' ? text('gitBusy') : text('pull')}</button>}
       <button className="btn btn-small" disabled={Boolean(busy)} onClick={() => run('push', () => api('POST', `${base}/push`, {}))}>{busy === 'push' ? text('gitBusy') : text('push')}</button>
     </div>
+    {merging && <div className="gx-merge">
+      <p>{text('mergeInProgress', { count: conflicts.length })}</p>
+      <button className="btn btn-small" disabled={Boolean(busy)} onClick={() => { if (window.confirm(text('mergeAbortConfirm'))) void run('merge-abort', () => api('POST', `${base}/merge-abort`, {})); }}>{text('mergeAbort')}</button>
+    </div>}
     {needsIdentity && <form className="gx-identity" onSubmit={(event) => { event.preventDefault(); void run('identity', () => api('POST', `${base}/identity`, { name, email })); }}>
       <strong>{text('gitAuthor')}</strong>
       <span className="aw-muted aw-small">{text('gitAuthorHint')}</span>
@@ -175,8 +190,8 @@ export function GitPanel({ project, bus, visible, onOpenFile }: { project: strin
         onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && message.trim() && chosen.length) void commit(false); }} />
       <div className="gx-commit-actions">
         <button className="btn btn-small btn-quiet" title={text('gitSuggestHint')} disabled={chosen.length === 0 || suggesting || Boolean(busy)} onClick={() => void suggest()}>{suggesting ? text('gitBusy') : text('gitSuggest')}</button>
-        <button className="btn btn-small btn-primary" disabled={!message.trim() || chosen.length === 0 || Boolean(busy) || needsIdentity} onClick={() => void commit(false)}>{busy === 'commit' ? text('gitBusy') : text('commit')}</button>
-        <button className="btn btn-small" disabled={!message.trim() || chosen.length === 0 || Boolean(busy) || needsIdentity} onClick={() => void commit(true)}>{busy === 'commit-push' ? text('gitBusy') : text('commitPush')}</button>
+        <button className="btn btn-small btn-primary" disabled={(!message.trim() && !merging) || (chosen.length === 0 && !merging) || Boolean(busy) || needsIdentity} onClick={() => void commit(false)}>{busy === 'commit' ? text('gitBusy') : merging ? text('mergeFinish') : text('commit')}</button>
+        <button className="btn btn-small" disabled={(!message.trim() && !merging) || (chosen.length === 0 && !merging) || Boolean(busy) || needsIdentity} onClick={() => void commit(true)}>{busy === 'commit-push' ? text('gitBusy') : text('commitPush')}</button>
       </div>
     </div>
     {output && <pre className={`gx-output${output.ok ? '' : ' gx-error'}`} onClick={() => setOutput(undefined)}>{output.text}</pre>}

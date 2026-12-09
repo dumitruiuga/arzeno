@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, SpawnOptionsWithStdioTuple, StdioNull, StdioPipe } from 'child_process';
 import { agentSpawnOptions } from '../agent/AgentRuntime';
@@ -20,7 +21,9 @@ export interface GitFile {
 
 export type GitStatus =
   | { repo: false }
-  | { repo: true; branch?: string; upstream?: string; ahead: number; behind: number; files: GitFile[]; identity: { name?: string; email?: string } };
+  | { repo: true; branch?: string; upstream?: string; ahead: number; behind: number; files: GitFile[]; identity: { name?: string; email?: string }; merging: boolean };
+
+const CONFLICT_MARKERS = /^(<{7}|={7}|>{7})( |$)/m;
 
 export class GitError extends Error {
   constructor(readonly status: number, message: string) {
@@ -64,7 +67,12 @@ export class GitService {
     if (inside.code !== 0 || inside.stdout.trim() !== 'true') return { repo: false };
     const result = await this.run(folder, ['status', '--porcelain=v1', '--branch', '-z', '--untracked-files=all']);
     if (result.code !== 0) throw new GitError(400, cleanMessage(result.stderr) || 'git status failed.');
-    return { repo: true, ...parseStatus(result.stdout), identity: await this.identity(folder) };
+    return { repo: true, ...parseStatus(result.stdout), identity: await this.identity(folder), merging: await this.isMerging(folder) };
+  }
+
+  /** True while a merge is waiting to be finished (conflicts to fix, then a commit). */
+  async isMerging(folder: string): Promise<boolean> {
+    return (await this.run(folder, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0;
   }
 
   /** The file as of the last commit ('' when it is new). */
@@ -77,10 +85,12 @@ export class GitService {
   /** Commits the given paths (or every change), adding new files; the message is passed as an argument, not a shell string. */
   async commit(folder: string, message: string, paths?: string[]): Promise<string> {
     const text = typeof message === 'string' ? message.trim() : '';
-    if (!text) throw new GitError(400, 'Write a commit message.');
+    // A merge in progress has its own message ready, so an empty one is fine then.
+    if (!text && !(await this.isMerging(folder))) throw new GitError(400, 'Write a commit message.');
     if (text.length > 10_000) throw new GitError(400, 'The commit message is too long.');
     const identity = await this.identity(folder);
     if (!identity.name || !identity.email) throw new GitError(400, 'Set the Git author name and email first.');
+    if (await this.isMerging(folder)) return this.finishMerge(folder, text);
     if (paths && paths.length) {
       const checked = paths.map((item) => checkedPath(folder, item));
       await this.must(folder, ['add', '--all', '--', ...checked]);
@@ -88,6 +98,47 @@ export class GitService {
     }
     await this.must(folder, ['add', '--all']);
     return this.must(folder, ['commit', '-m', text]);
+  }
+
+  /**
+   * Completes a merge: every file is added (a merge is one commit, never a partial one) once none of the conflicted
+   * files still has conflict markers in it, so a conflict is never committed by accident.
+   */
+  private async finishMerge(folder: string, message: string): Promise<string> {
+    const unmerged = (await this.run(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').map((line) => line.trim()).filter(Boolean);
+    const unresolved: string[] = [];
+    for (const file of unmerged) {
+      try {
+        const content = await fs.promises.readFile(path.resolve(folder, file), 'utf8');
+        if (CONFLICT_MARKERS.test(content)) unresolved.push(file);
+      } catch { /* deleted on one side: nothing to scan */ }
+    }
+    if (unresolved.length) throw new GitError(409, `Fix the conflicts first (look for <<<<<<<, ======= and >>>>>>> lines) in:\n${unresolved.join('\n')}`);
+    await this.must(folder, ['add', '--all']);
+    return this.must(folder, message ? ['commit', '-m', message] : ['commit', '--no-edit']);
+  }
+
+  /** Gives up a merge in progress: the files go back to how they were before the pull. */
+  async abortMerge(folder: string): Promise<string> {
+    if (!(await this.isMerging(folder))) throw new GitError(400, 'There is no merge in progress.');
+    await this.must(folder, ['merge', '--abort']);
+    return 'The merge was cancelled; your files are as they were before the pull.';
+  }
+
+  /**
+   * Pull with a merge commit. When both sides changed the same lines the merge stops with conflict markers written
+   * into the files and stays open (see isMerging): fix the files by hand, then commit to finish, or abort.
+   */
+  async pullMerge(folder: string): Promise<string> {
+    if (await this.isMerging(folder)) throw new GitError(409, 'A merge is already in progress: fix its conflicts and commit, or abort it.');
+    const result = await this.run(folder, ['pull', '--no-rebase', '--no-edit'], 180_000);
+    const output = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
+    if (result.code === 0) return output;
+    if (await this.isMerging(folder)) {
+      const conflicted = (await this.run(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.trim().split('\n').filter(Boolean);
+      throw new GitError(409, `Merge stopped: the same lines were changed on both sides in ${conflicted.length} file(s). They now contain conflict markers (<<<<<<<, =======, >>>>>>>): edit them by hand, then Commit to finish the merge, or Abort merge.\n${conflicted.join('\n')}`);
+    }
+    throw new GitError(400, cleanMessage(result.stderr || result.stdout) || 'git pull failed.');
   }
 
   /** The diff of the given files (or of every change) against the last commit, cut to a size a model can read. */

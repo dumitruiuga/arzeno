@@ -202,7 +202,9 @@ describe('persistent terminal', () => {
       const set = process.platform === 'win32' ? '$env:ARZENO_T = "kept"' : 'export ARZENO_T=kept';
       const show = process.platform === 'win32' ? 'Write-Output "v=$env:ARZENO_T"' : 'echo "v=$ARZENO_T"';
       await terminals.send(terminal.id, set, 4000);
-      const output = await terminals.send(terminal.id, show, 4000);
+      // A shell can be slow to start when the whole suite is running: ask again rather than guess one wait.
+      let output = '';
+      for (let attempt = 0; attempt < 4 && !output.includes('v=kept'); attempt++) output += await terminals.send(terminal.id, show, 4000);
       expect(output).toContain('v=kept');
       expect(terminals.close(terminal.id)).toContain('Closed');
     } finally {

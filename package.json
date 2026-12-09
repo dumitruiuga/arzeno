@@ -2,7 +2,7 @@
   "name": "arzeno",
   "displayName": "Arzeno",
   "description": "Arzeno: an autonomous coding agent that reads, edits, runs and verifies your code, with you approving every change.",
-  "version": "0.10.2",
+  "version": "0.11.0",
   "publisher": "arzeno",
   "icon": "media/icon.png",
   "repository": {
@@ -193,6 +193,7 @@
     "codemirror": "^6.0.2",
     "electron-updater": "^6.8.11",
     "fflate": "^0.8.3",
+    "prettier": "^3.10.2",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "react-markdown": "^9.1.0",

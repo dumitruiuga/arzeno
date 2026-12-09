@@ -165,7 +165,7 @@ export class ArzenoServer {
       { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/git\/committed$/, handler: async (context) => sendJson(context.response, 200, { content: await this.repos.committedContent(this.projectFolder(context), context.url.searchParams.get('path') || '') }) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/commit$/, handler: (context) => this.gitCommit(context) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/suggest$/, handler: (context) => this.gitSuggest(context) },
-      { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/(pull|push|init|fetch)$/, handler: (context) => this.gitAction(context) },
+      { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/(pull|push|init|fetch|merge-abort)$/, handler: (context) => this.gitAction(context) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/identity$/, handler: (context) => this.gitIdentity(context) },
       { method: 'GET', pattern: /^\/api\/git-credentials$/, handler: (context) => sendJson(context.response, 200, { credentials: this.git.list() }) },
       { method: 'POST', pattern: /^\/api\/git-credentials$/, handler: (context) => this.saveGitCredential(context) },
@@ -409,8 +409,9 @@ export class ArzenoServer {
   private async gitAction(context: Context): Promise<void> {
     const folder = this.projectFolder(context);
     const action = context.params[1];
-    const body = await readJsonBody<{ rebase?: boolean }>(context.request).catch(() => ({} as { rebase?: boolean }));
-    const output = action === 'pull' ? await this.repos.pull(folder, body.rebase === true)
+    const body = await readJsonBody<{ rebase?: boolean; merge?: boolean }>(context.request).catch(() => ({} as { rebase?: boolean; merge?: boolean }));
+    const output = action === 'pull' ? (body.merge === true ? await this.repos.pullMerge(folder) : await this.repos.pull(folder, body.rebase === true))
+      : action === 'merge-abort' ? await this.repos.abortMerge(folder)
       : action === 'push' ? await this.repos.push(folder)
         : action === 'fetch' ? await this.repos.fetch(folder)
           : await this.repos.init(folder);

@@ -158,7 +158,7 @@
 .fx-side-tabs button.fx-side-on { background: var(--surface-3); color: var(--text); }
 .gx-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; font-size: 12.5px; }
 .gx-pad { padding: 12px; }
-.gx-branch { display: flex; align-items: center; gap: 4px; padding: 8px 8px 8px 12px; border-bottom: 1px solid var(--border); }
+.gx-branch { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 8px 8px 8px 12px; border-bottom: 1px solid var(--border); }
 .gx-branch-name { min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .gx-identity { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--yellow) 8%, transparent); }
 .gx-identity input, .gx-commit textarea { padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--bg); color: var(--text); font-size: 12.5px; outline: none; }
@@ -175,6 +175,8 @@
 .gx-commit { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--border); }
 .gx-commit textarea { resize: vertical; font-family: inherit; }
 .gx-commit-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.gx-merge { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 8px 12px; padding: 8px 10px; border: 1px solid var(--yellow, #d9a441); border-radius: var(--r-sm); background: color-mix(in srgb, var(--yellow, #d9a441) 12%, transparent); font-size: 12px; }
+.gx-merge p { margin: 0; }
 .gx-output { max-height: 160px; margin: 0 12px 12px; padding: 8px; overflow: auto; border-radius: var(--r-sm); background: var(--surface-2); font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; cursor: pointer; }
 .gx-error { background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); }
 .fx-icon { flex: 0 0 16px; width: 16px; height: 16px; object-fit: contain; }
