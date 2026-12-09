@@ -45,13 +45,17 @@ export function NewProjectForm({ onCreated, autoFocus, onCredentialsSaved, refre
   const [showAccess, setShowAccess] = useState(false);
   const [gitUser, setGitUser] = useState('');
   const [token, setToken] = useState('');
-  const [savedHosts, setSavedHosts] = useState<string[]>([]);
+  const [saved, setSaved] = useState<Array<{ host: string; username: string }>>([]);
+  /** The saved account to clone with; empty takes the host's default (the one saved last). */
+  const [account, setAccount] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const host = mode === 'git' ? hostOf(gitUrl) : undefined;
+  const accounts = host ? saved.filter((item) => item.host === host) : [];
   useEffect(() => {
-    api<{ credentials: Array<{ host: string }> }>('GET', '/api/git-credentials').then((result) => setSavedHosts(result.credentials.map((item) => item.host)), () => undefined);
+    api<{ credentials: Array<{ host: string; username: string }> }>('GET', '/api/git-credentials').then((result) => setSaved(result.credentials), () => undefined);
   }, [refresh]);
+  useEffect(() => { setAccount(''); }, [host]);
   return <form className="aw-new-project" onSubmit={async (event) => {
     event.preventDefault();
     setBusy(true);
@@ -63,12 +67,13 @@ export function NewProjectForm({ onCreated, autoFocus, onCredentialsSaved, refre
         return;
       }
       if (host && token.trim()) {
-        const saved = await api<{ credentials: Array<{ host: string }> }>('POST', '/api/git-credentials', { host, username: gitUser.trim(), token: token.trim() });
-        setSavedHosts(saved.credentials.map((item) => item.host));
+        const result = await api<{ credentials: Array<{ host: string; username: string }> }>('POST', '/api/git-credentials', { host, username: gitUser.trim(), token: token.trim() });
+        setSaved(result.credentials);
+        setAccount('');
         setToken('');
         onCredentialsSaved?.();
       }
-      const result = await api<{ name: string }>('POST', '/api/projects', { name: name.trim(), gitUrl: mode === 'git' ? gitUrl.trim() || undefined : undefined });
+      const result = await api<{ name: string }>('POST', '/api/projects', { name: name.trim(), gitUrl: mode === 'git' ? gitUrl.trim() || undefined : undefined, gitUser: mode === 'git' && account ? account : undefined });
       onCreated(result.name);
     } catch (failure: any) {
       setError(failure?.message || String(failure));
@@ -92,7 +97,11 @@ export function NewProjectForm({ onCreated, autoFocus, onCredentialsSaved, refre
     {mode === 'empty' && <p className="aw-muted aw-small">{text('newProjectEmptyHint')}</p>}
     {host && <div className="aw-access">
       <label className="aw-check"><input type="checkbox" checked={showAccess} onChange={(event) => setShowAccess(event.target.checked)} />{text('privateAccess')}</label>
-      {savedHosts.includes(host) && <p className="aw-muted aw-small">{text('gitTokenSaved', { host })}</p>}
+      {accounts.length === 1 && <p className="aw-muted aw-small">{text('gitTokenSaved', { host })}</p>}
+      {accounts.length > 1 && <label>{text('gitAccount')}<select value={account} onChange={(event) => setAccount(event.target.value)}>
+        <option value="">{text('gitAccountDefault', { user: accounts[0].username })}</option>
+        {accounts.map((item) => <option key={item.username} value={item.username}>{item.username}</option>)}
+      </select></label>}
       {showAccess && <>
         <label>{text('gitUser')}<input value={gitUser} onChange={(event) => setGitUser(event.target.value)} spellCheck={false} autoComplete="off" placeholder="x-access-token" /></label>
         <label>{text('gitToken')}<input type="password" value={token} onChange={(event) => setToken(event.target.value)} spellCheck={false} autoComplete="off" placeholder="github_pat_..." /></label>
@@ -123,9 +132,9 @@ function GitAccess({ refresh, onChanged }: { refresh: number; onChanged: () => v
     {error && <p className="aw-error">{error}</p>}
     {notice && <p className="aw-muted">{notice}</p>}
     {items?.length === 0 && <p className="aw-muted">{text('noGitAccess')}</p>}
-    {items?.map((item) => <div key={item.host} className="aw-git-row">
+    {items?.map((item) => <div key={`${item.host} ${item.username}`} className="aw-git-row">
       <span><strong>{item.host}</strong> <span className="aw-muted">{item.username}</span></span>
-      <button className="btn btn-small btn-quiet" onClick={() => api('DELETE', `/api/git-credentials/${encodeURIComponent(item.host)}`).then(onChanged, (failure) => setError(failure?.message || String(failure)))}>{text('remove')}</button>
+      <button className="btn btn-small btn-quiet" onClick={() => api('DELETE', `/api/git-credentials/${encodeURIComponent(item.host)}?user=${encodeURIComponent(item.username)}`).then(onChanged, (failure) => setError(failure?.message || String(failure)))}>{text('remove')}</button>
     </div>)}
     <form className="aw-access aw-git-add" onSubmit={async (event) => {
       event.preventDefault();
@@ -148,6 +157,7 @@ function GitAccess({ refresh, onChanged }: { refresh: number; onChanged: () => v
       <label>{text('gitHostLabel')}<input value={host} onChange={(event) => setHost(event.target.value)} spellCheck={false} autoComplete="off" placeholder="github.com" /></label>
       <label>{text('gitUser')}<input value={user} onChange={(event) => setUser(event.target.value)} spellCheck={false} autoComplete="off" placeholder="x-access-token" /></label>
       <label>{text('gitToken')}<input type="password" value={token} onChange={(event) => setToken(event.target.value)} spellCheck={false} autoComplete="new-password" placeholder="github_pat_..." /></label>
+      <p className="aw-muted aw-small">{text('gitUserLabelHint')}</p>
       <p className="aw-muted aw-small">{text('gitTokenHint', { host: host.trim() || 'github.com' })}</p>
       <div><button className="btn btn-small btn-primary" disabled={saving || !host.trim() || !token.trim()}>{text('saveGitAccess')}</button></div>
     </form>
@@ -218,9 +228,11 @@ export function ProjectsPage({ header }: { header: React.ReactNode }) {
             {project.name}
             {project.working && <span className="aw-badge aw-badge-working">{text('working')}</span>}
             {project.hidden && <span className="aw-badge">{text('hidden')}</span>}
+            {project.trusted === false && <span className="aw-badge aw-badge-warn" title={text('untrustedHint')}>{text('untrusted')}</span>}
           </button>
           <div className="aw-project-actions">
             {project.hidden && <button className="btn btn-small btn-quiet" onClick={() => act(() => api('POST', `/api/projects/${encodeURIComponent(project.name)}/visibility`, { hidden: false }))}>{text('show')}</button>}
+            {project.trusted === false && <button className="btn btn-small btn-quiet" title={text('untrustedHint')} onClick={() => { if (window.confirm(text('trustConfirm', { name: project.name }))) void act(() => api('POST', `/api/projects/${encodeURIComponent(project.name)}/trust`, { trusted: true })); }}>{text('trust')}</button>}
             <a className="btn btn-small btn-quiet" href={`/api/projects/${encodeURIComponent(project.name)}/archive`} download title={text('downloadZipHint')}>{text('downloadZip')}</a>
             <button className="btn btn-small" onClick={() => openProject(project.name)}>{text('open')}</button>
             <button className="btn btn-small btn-quiet" onClick={() => { setDeleting(project.name); setConfirmName(''); }}>{text('delete')}</button>

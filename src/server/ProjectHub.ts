@@ -10,6 +10,7 @@ import { ExtensionMessage, WebviewMessage } from '../types';
 import { log } from '../utils/Logger';
 import { isInside, realPathOf } from './files';
 import { getBrowser } from '../agent/browser/BrowserSession';
+import { markProjectTrusted, markProjectUntrusted } from '../agent/arzeno/ProjectTrust';
 import { BrowserStream, LiveBrowser } from './BrowserStream';
 import { FileWatcher } from './FileWatcher';
 import { DirEntry, Frame, HostDialog, ServerToUi, UiToServer } from './protocol';
@@ -60,6 +61,7 @@ export interface ProjectController {
 export const PROJECT_NAME_RULE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const TRASH_FOLDER = '.arzeno-trash';
 const HIDDEN_KEY = 'web.hiddenProjects';
+const UNTRUSTED_KEY = 'web.untrustedProjects';
 const TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface PendingDialog { project: string; dialog: HostDialog; resolve: (result: unknown) => void }
@@ -86,6 +88,24 @@ export class ProjectHub {
     this.realRoot = fs.realpathSync.native(this.root);
     this.browser = new BrowserStream(options.browser || getBrowser);
     this.purgeTrash();
+    for (const name of options.storage.get<string[]>(UNTRUSTED_KEY, [])) markProjectUntrusted(path.join(this.root, name));
+  }
+
+  // ===== Trust =====
+
+  /** A cloned or uploaded project is untrusted until its owner trusts it: its own instructions and skills are not loaded. */
+  isTrusted(name: string): boolean {
+    return !this.options.storage.get<string[]>(UNTRUSTED_KEY, []).includes(name);
+  }
+
+  async setTrusted(name: string, trusted: boolean): Promise<void> {
+    const current = new Set(this.options.storage.get<string[]>(UNTRUSTED_KEY, []));
+    if (trusted) current.delete(name);
+    else current.add(name);
+    await this.options.storage.update(UNTRUSTED_KEY, [...current]);
+    const folder = path.join(this.root, name);
+    if (trusted) markProjectTrusted(folder);
+    else markProjectUntrusted(folder);
   }
 
   // ===== Projects =====
@@ -156,6 +176,8 @@ export class ProjectHub {
     } else {
       fs.mkdirSync(folder);
     }
+    // Something from outside is untrusted at first; a new empty folder is the owner's own.
+    await this.setTrusted(name, !url);
     this.options.ownForAgent?.(folder);
     await this.setHidden(name, false);
     log(`server: created project ${name}${url ? ` from ${url}` : ''}`);

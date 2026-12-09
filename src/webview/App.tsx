@@ -19,6 +19,7 @@ import { useI18n, applyThemeToRoot } from './i18n';
 import { DesktopInspector, DesktopProject, DesktopSidebar } from './DesktopChrome';
 import { BackgroundTasksPanel, FloatingWindow, PopOut, ShellOutput, TaskAgent } from './BackgroundTasks';
 import { ConversationSearchData, ConversationSearchPanel, ConversationSearchTab } from './ConversationSearch';
+import { conversationToHtml, ExportItem } from './exportHtml';
 
 const LARGE_PASTE_THRESHOLD = 4000;
 /** Longest side of an image sent to the model: larger photos cost far more tokens and upload time for no gain. */
@@ -436,8 +437,8 @@ const WorkingIndicator: React.FC<{ status: string; startedAt?: number; metrics?:
     <span className="working-orb" aria-hidden="true"><span /><span /><span /></span>
     <span className="shimmer-text">{label}</span>
     {toolProgress
-      ? <span className="working-meta">{elapsed !== undefined && elapsed > 0 ? `${formatDuration(elapsed)} · ` : ''}{formatTokens(toolProgress.tokens)} tok</span>
-      : elapsed !== undefined && elapsed > 0 && <span className="working-meta">{formatDuration(elapsed)}{metrics && metrics.tokens > 0 ? ` · ${formatTokens(metrics.tokens)} tok` : ''}</span>}
+      ? <span className="working-meta">{elapsed !== undefined && elapsed > 0 ? `${formatDuration(elapsed)} · ` : ''}{formatTokens(toolProgress.tokens)} tok{elapsed !== undefined && elapsed >= 2000 && toolProgress.tokens > 0 ? ` · ${(toolProgress.tokens / (elapsed / 1000)).toFixed(1)} tok/s` : ''}</span>
+      : elapsed !== undefined && elapsed > 0 && <span className="working-meta">{formatDuration(elapsed)}{metrics && metrics.tokens > 0 ? ` · ${formatTokens(metrics.tokens)} tok` : ''}{metrics && metrics.tokens > 0 && metrics.tokensPerSecond > 0 ? ` · ${metrics.tokensPerSecond.toFixed(1)} tok/s` : ''}</span>}
   </div>;
 };
 
@@ -555,6 +556,10 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [liveMetrics, setLiveMetrics] = useState<GenerationMetrics>();
   const [toolProgress, setToolProgress] = useState<ToolCallProgress>();
   const liveStartedAt = useRef<number>();
+  /** When the first token of the reply arrived: the speed is counted from there, not from the request (which includes reading the prompt). */
+  const liveFirstTokenAt = useRef<number>();
+  /** Characters of the reasoning of the request in progress, counted with the reply in the live token figure. */
+  const liveThinkingChars = useRef(0);
 
   const { t, theme, setTheme } = useI18n();
   const headerMenuRef = useRef<HTMLDivElement>(null);
@@ -662,7 +667,8 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       setLiveMetrics((current) => {
         if (!current || !liveStartedAt.current) return current;
         const durationMs = Date.now() - liveStartedAt.current;
-        return { ...current, durationMs, tokensPerSecond: current.tokens / Math.max(durationMs / 1000, 0.001) };
+        const streaming = liveFirstTokenAt.current ? (Date.now() - liveFirstTokenAt.current) / 1000 : 0;
+        return { ...current, durationMs, tokensPerSecond: streaming > 0 ? current.tokens / Math.max(streaming, 0.001) : 0 };
       });
     }, 250);
     return () => window.clearInterval(timer);
@@ -724,18 +730,26 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           }
           if (msg.role === 'agent' && msg.streaming) {
             liveStartedAt.current ??= Date.now();
-            setLiveMetrics((current) => {
-              if (current) return current;
-              const durationMs = Date.now() - liveStartedAt.current!;
-              const tokens = Math.max(1, Math.ceil(String(msg.content || '').length / 4));
-              return { tokens, durationMs, tokensPerSecond: tokens / Math.max(durationMs / 1000, 0.001) };
+            liveFirstTokenAt.current ??= Date.now();
+            // An estimate (4 characters a token) that grows with the reply; the exact figures replace it at the end.
+            const tokens = Math.max(1, Math.ceil((liveThinkingChars.current + String(msg.content || '').length) / 4));
+            setLiveMetrics(() => {
+              const now = Date.now();
+              return { tokens, durationMs: now - liveStartedAt.current!, tokensPerSecond: tokens / Math.max((now - liveFirstTokenAt.current!) / 1000, 0.001) };
             });
           } else if (msg.role === 'agent' && !msg.streaming) {
             liveStartedAt.current = undefined;
+            liveFirstTokenAt.current = undefined;
+            liveThinkingChars.current = 0;
             setLiveMetrics(undefined);
           } else if (msg.role === 'thinking') {
-            liveStartedAt.current = Date.now();
-            setLiveMetrics({ tokens: 0, durationMs: 0, tokensPerSecond: 0 });
+            const now = Date.now();
+            liveStartedAt.current ??= now;
+            const chars = String(msg.content || '').length;
+            liveThinkingChars.current = chars;
+            if (chars > 0) liveFirstTokenAt.current ??= now;
+            const tokens = Math.ceil(chars / 4);
+            setLiveMetrics({ tokens, durationMs: now - liveStartedAt.current, tokensPerSecond: liveFirstTokenAt.current ? tokens / Math.max((now - liveFirstTokenAt.current) / 1000, 0.001) : 0 });
           }
           setTimeline((prev) => {
             // Keep the latest thinking entry visible after fast completions.
@@ -822,6 +836,8 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           }
           if (msg.status === 'tool') {
             liveStartedAt.current = undefined;
+            liveFirstTokenAt.current = undefined;
+            liveThinkingChars.current = 0;
             setLiveMetrics(undefined);
           }
           if (msg.status === 'idle' || msg.status === 'error') {
@@ -1145,6 +1161,26 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const panelInfo = contextAgent ? (agentContextStats || { usedTokens: 0, maxTokens: contextInfo.maxTokens, reservedTokens: 0, messagesTokens: 0, toolTokens: 0, systemTokens: 0 }) : contextInfo;
   const panelPercent = panelInfo.maxTokens > 0 ? Math.round((panelInfo.usedTokens / panelInfo.maxTokens) * 100) : 0;
   const renderNodes = useMemo(() => buildRenderNodes(timeline), [timeline]);
+
+  /** Saves the conversation as one HTML page the browser downloads (after a warning: it can hold secrets). */
+  const exportConversationHtml = () => {
+    if (!window.confirm(t('menu.exportHtmlConfirm'))) return;
+    const items: ExportItem[] = timeline.map((item) => item.type === 'message'
+      ? { type: 'message', role: item.role, content: item.content }
+      : item.type === 'tool'
+        ? { type: 'tool', tool: item.tool, content: item.content }
+        : { type: 'file-change', filePath: item.change.filePath, decision: item.decision, oldContent: item.change.oldContent, newContent: item.change.newContent });
+    const firstRequest = timeline.find((item) => item.type === 'message' && item.role === 'user');
+    const title = (firstRequest && firstRequest.type === 'message' ? firstRequest.content : 'Arzeno conversation').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Arzeno conversation';
+    const html = conversationToHtml(title, items);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
+    link.download = `${title.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50) || 'conversation'}.html`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  };
   // Background tasks: this conversation's sub-agents (latest per label) and the agent's background commands.
   const agentNodes = useMemo(() => {
     const byLabel = new Map<string, AgentNode>();
@@ -1226,6 +1262,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
                 <button role="menuitem" onClick={() => { setShowSettings((open) => !open); setShowHistory(false); setShowContext(false); setShowHeaderMenu(false); }}><IconSettings size={15} /><span>{t('action.settings')}</span></button>
                 <button role="menuitem" onClick={() => openConversationSearch()}><IconSearch size={15} /><span>{t('convsearch.menu')}</span><small>Ctrl ⇧ F</small></button>
                 <button role="menuitem" onClick={() => { onMessage({ type: 'compress-context' }); setShowHeaderMenu(false); }}><IconCompress size={15} /><span>{t('action.compressContext')}</span><small>{contextPercent}%</small></button>
+                <button role="menuitem" disabled={timeline.length === 0} onClick={() => { exportConversationHtml(); setShowHeaderMenu(false); }}><IconFile size={15} /><span>{t('menu.exportHtml')}</span><small>.html</small></button>
                 <button role="menuitem" onClick={cycleTheme}><ThemeIcon size={15} /><span>{t('menu.theme')}</span><small>{t(`menu.theme.${theme}`)}</small></button>
               </div>
             )}

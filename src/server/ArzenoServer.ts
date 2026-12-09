@@ -16,7 +16,7 @@ import {
 } from './http/http';
 import { ArchiveService, archiveBaseName } from './ArchiveService';
 import { FileError, FileService } from './FileService';
-import { GitCredentials } from './GitCredentials';
+import { GitCredentials, repositoryHost, withUser } from './GitCredentials';
 import { GitError, GitService } from './GitService';
 import { ProjectHub, UiClient } from './ProjectHub';
 import { Frame } from './protocol';
@@ -153,6 +153,7 @@ export class ArzenoServer {
       { method: 'POST', pattern: /^\/api\/projects$/, handler: (context) => this.createProject(context) },
       { method: 'POST', pattern: /^\/api\/projects\/import$/, handler: (context) => this.importProject(context) },
       { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/archive$/, handler: (context) => this.downloadArchive(context) },
+      { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/trust$/, handler: (context) => this.projectTrust(context) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/visibility$/, handler: (context) => this.projectVisibility(context) },
       { method: 'DELETE', pattern: /^\/api\/projects\/([^/]+)$/, handler: (context) => this.trashProject(context) },
       { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/tree$/, handler: (context) => this.fileTree(context) },
@@ -280,15 +281,27 @@ export class ArzenoServer {
 
   private listProjects(context: Context): void {
     const shown = new Set(this.hub.listProjects().map((project) => project.name));
-    const projects = this.hub.projectNames().map((name) => ({ name, working: this.hub.existingController(name)?.isWorking() || false, hidden: !shown.has(name) }));
+    const projects = this.hub.projectNames().map((name) => ({ name, working: this.hub.existingController(name)?.isWorking() || false, hidden: !shown.has(name), trusted: this.hub.isTrusted(name) }));
     sendJson(context.response, 200, { projects, root: this.config.projectsRoot });
   }
 
   private async createProject(context: Context): Promise<void> {
-    const body = await readJsonBody<{ name?: string; gitUrl?: string }>(context.request);
+    const body = await readJsonBody<{ name?: string; gitUrl?: string; gitUser?: string }>(context.request);
+    let gitUrl = body.gitUrl ? String(body.gitUrl) : undefined;
+    if (gitUrl && body.gitUser) {
+      // A chosen account: the user name goes into the address, so git takes that account's token.
+      const host = repositoryHost(gitUrl);
+      const user = String(body.gitUser);
+      if (!host || !this.git.has(host, user)) throw new HttpError(400, `There is no saved account ${user} for ${host || 'that host'}.`);
+      gitUrl = withUser(gitUrl, user);
+    }
     try {
-      await this.hub.createProject(String(body.name || '').trim(), body.gitUrl ? String(body.gitUrl) : undefined);
+      await this.hub.createProject(String(body.name || '').trim(), gitUrl);
     } catch (error: any) {
+      if (error?.needsToken && this.git.has(error.needsToken)) {
+        const accounts = this.git.list().filter((item) => item.host === error.needsToken).map((item) => item.username).join(', ');
+        throw new HttpError(400, `${error.needsToken} refused access to this repository with the saved account (${accounts}). That token cannot read it: give the token this repository on ${error.needsToken} (repository selected, Contents permission), or add or choose another account.`);
+      }
       if (error?.needsToken) return sendJson(context.response, 400, { error: error.message, needsToken: error.needsToken, hasToken: this.git.has(error.needsToken) });
       throw new HttpError(400, error?.message || String(error));
     }
@@ -480,6 +493,7 @@ export class ArzenoServer {
       await new Promise<void>((resolve, reject) => out.end((error?: Error | null) => (error ? reject(error) : resolve())));
       const result = await this.archives.extract(incoming, folder, '');
       this.archives.liftSingleFolder(folder);
+      await this.hub.setTrusted(name, false);
       log(`server: project ${name} created from an archive (${result.files} files)`);
       this.hub.refreshProjectLists();
       sendJson(context.response, 200, { ok: true, name, files: result.files });
@@ -547,9 +561,18 @@ export class ArzenoServer {
   }
 
   private removeGitCredential(context: Context): void {
-    this.git.remove(context.params[0]);
-    log(`server: Git access token removed for ${context.params[0]}`);
+    const user = context.url.searchParams.get('user') || undefined;
+    this.git.remove(context.params[0], user);
+    log(`server: Git access token removed for ${context.params[0]}${user ? ` (${user})` : ''}`);
     sendJson(context.response, 200, { credentials: this.git.list() });
+  }
+
+  private async projectTrust(context: Context): Promise<void> {
+    const body = await readJsonBody<{ trusted?: boolean }>(context.request);
+    if (!this.hub.projectPath(context.params[0])) throw new HttpError(404, `There is no project named ${context.params[0]}.`);
+    await this.hub.setTrusted(context.params[0], body.trusted !== false);
+    log(`server: project ${context.params[0]} ${body.trusted === false ? 'marked untrusted' : 'trusted'}`);
+    sendJson(context.response, 200, { ok: true });
   }
 
   private async trashProject(context: Context): Promise<void> {

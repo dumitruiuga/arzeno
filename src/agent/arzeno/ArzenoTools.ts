@@ -464,9 +464,22 @@ export const EXIT_PLAN_MODE_SCHEMA: ToolDefinition = {
   }
 };
 
+/** Offered only while some MCP tools are deferred: finds them by keyword and makes them callable. */
+export const TOOL_SEARCH_SCHEMA: ToolDefinition = {
+  name: 'tool_search',
+  description: 'Find additional tools that are not listed yet (from MCP servers) by keyword. Returns their names and descriptions and makes the matches available to call from your next step. Use it when the task needs an integration that none of the listed tools covers.',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: 'Keywords describing what you need, e.g. "github issues" or "database query".' }
+    },
+    required: ['query']
+  }
+};
+
 /** Tools that never change files, run commands, or reach the network: auto-approved and safe to run in parallel. */
 export const ARZENO_READ_ONLY_TOOLS = new Set([
-  'read_file', 'glob', 'grep', 'list_directory', 'shell_output', 'todo_write', 'list_skills', 'load_skill', 'search_skills', 'ask_user', 'task', 'exit_plan_mode', 'lsp', 'goal'
+  'read_file', 'glob', 'grep', 'list_directory', 'shell_output', 'todo_write', 'list_skills', 'load_skill', 'search_skills', 'ask_user', 'task', 'exit_plan_mode', 'lsp', 'goal', 'tool_search'
 ]);
 
 /** Tools that can run concurrently within one model response. */

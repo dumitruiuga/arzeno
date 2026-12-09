@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { detectRuntimes, Runtimes, servePageAdvice } from './Runtimes';
+import { isProjectTrusted } from './ProjectTrust';
 
 export interface SystemPromptContext {
   projectRoot: string;
@@ -31,8 +32,9 @@ const MAX_INSTRUCTION_CHARS = 20000;
 
 /** Loads project and user instruction files (AGENTS.md), so each repository can teach the agent its conventions. */
 export function loadProjectInstructions(projectRoot: string): string {
+  // The project's own files are skipped until the project is trusted (a clone or an upload is not, at first).
   const sources = [
-    ...PROJECT_INSTRUCTION_FILES.map((file) => ({ label: `project (${file})`, filePath: path.join(projectRoot, file) })),
+    ...(isProjectTrusted(projectRoot) ? PROJECT_INSTRUCTION_FILES : []).map((file) => ({ label: `project (${file})`, filePath: path.join(projectRoot, file) })),
     { label: 'user (~/.arzeno/AGENTS.md)', filePath: path.join(os.homedir(), '.arzeno', 'AGENTS.md') }
   ];
   const parts: string[] = [];

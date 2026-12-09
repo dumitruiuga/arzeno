@@ -10,7 +10,11 @@ export interface McpTool {
   description: string;
   parameters: Record<string, any>;
   serverId: string;
+  deferred: boolean;
 }
+
+/** A server with more tools than this is deferred unless its exposure says otherwise. */
+export const MCP_AUTO_DEFER_ABOVE = 8;
 
 export class McpBridge {
   private clients = new Map<string, Client>();
@@ -33,12 +37,14 @@ export class McpBridge {
         await client.connect(transport);
 
         const response = await client.listTools();
+        const deferred = server.exposure === 'deferred' || (server.exposure !== 'direct' && response.tools.length > MCP_AUTO_DEFER_ABOVE);
         for (const tool of response.tools) {
           const mcpTool: McpTool = {
             name: tool.name,
             description: tool.description || `MCP tool from ${server.name}`,
             parameters: (tool.inputSchema as Record<string, any>) || { type: 'object', properties: {} },
-            serverId: server.id
+            serverId: server.id,
+            deferred
           };
           this.tools.set(mcpTool.name, mcpTool);
         }
@@ -54,7 +60,8 @@ export class McpBridge {
     return Array.from(this.tools.values()).map((tool) => ({
       name: tool.name,
       description: tool.description,
-      parameters: tool.parameters
+      parameters: tool.parameters,
+      ...(tool.deferred ? { deferred: true } : {})
     }));
   }
 

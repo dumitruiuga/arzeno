@@ -160,7 +160,7 @@ describe('first run and sessions over HTTP', () => {
     const other = client();
     expect((await other.call('POST', '/api/auth/login', { username: 'admin', password: 'nope nope nope' })).status).toBe(401);
     expect((await other.call('POST', '/api/auth/login', { username: 'admin', password: PASSWORD })).status).toBe(200);
-    expect((await other.call('GET', '/api/projects')).data.projects).toEqual([{ name: 'demo', working: false, hidden: false }]);
+    expect((await other.call('GET', '/api/projects')).data.projects).toEqual([{ name: 'demo', working: false, hidden: false, trusted: true }]);
     expect((await other.call('POST', '/api/auth/refresh', {})).status).toBe(200);
     expect((await other.call('POST', '/api/auth/logout', {})).status).toBe(200);
     expect((await other.call('GET', '/api/projects')).status).toBe(401);

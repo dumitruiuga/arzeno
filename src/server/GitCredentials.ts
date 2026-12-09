@@ -9,6 +9,10 @@ import { writePrivateFile } from './files';
  *
  * The agent's user can read this file by design (it has to, to push); use tokens limited to the repositories the
  * agent should reach. The server never returns a stored token, only the hosts and user names.
+ *
+ * A host can hold several accounts (tokens), told apart by their user name, which then also serves as the label.
+ * Git uses the first line of a host when a repository address names no user, so the account saved last comes first
+ * and is the default; a clone can name another account by putting its user name in the address.
  */
 export interface GitCredential { host: string; username: string }
 
@@ -27,8 +31,8 @@ export class GitCredentials {
     return this.entries().map(({ host, username }) => ({ host, username }));
   }
 
-  has(host: string): boolean {
-    return this.entries().some((entry) => entry.host === host.toLowerCase());
+  has(host: string, username?: string): boolean {
+    return this.entries().some((entry) => entry.host === host.toLowerCase() && (username === undefined || entry.username === username));
   }
 
   save(host: string, username: string, token: string): void {
@@ -39,12 +43,15 @@ export class GitCredentials {
     // GitHub accepts any user name with a token; x-access-token is the documented one.
     const cleanUser = String(username || '').trim() || 'x-access-token';
     if (/\s/.test(cleanUser) || cleanUser.length > 100) throw new Error('The user name cannot contain spaces.');
-    const others = this.entries().filter((entry) => entry.host !== cleanHost);
-    this.write([...others, { host: cleanHost, username: cleanUser, token: cleanToken }]);
+    // The same host and user replace each other; another user is another account. The newest one is the default.
+    const others = this.entries().filter((entry) => !(entry.host === cleanHost && entry.username === cleanUser));
+    this.write([{ host: cleanHost, username: cleanUser, token: cleanToken }, ...others]);
   }
 
-  remove(host: string): void {
-    this.write(this.entries().filter((entry) => entry.host !== String(host || '').toLowerCase()));
+  /** Removes one account of a host, or every account of it when no user name is given. */
+  remove(host: string, username?: string): void {
+    const cleanHost = String(host || '').toLowerCase();
+    this.write(this.entries().filter((entry) => !(entry.host === cleanHost && (username === undefined || entry.username === username))));
   }
 
   private entries(): Array<GitCredential & { token: string }> {
@@ -79,6 +86,14 @@ export class GitCredentials {
     fs.writeFileSync(this.config, current + addition, { mode: 0o644 });
     this.ownForAgent?.(this.config);
   }
+}
+
+/** The repository address with a user name in it (https://user@github.com/...), which makes git pick that user's token. */
+export function withUser(url: string, username: string): string {
+  const parsed = new URL(url.trim());
+  parsed.username = username;
+  parsed.password = '';
+  return parsed.toString();
 }
 
 /** The host of an https repository address (github.com), for matching it with a stored token. */

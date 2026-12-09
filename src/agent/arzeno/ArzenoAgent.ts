@@ -10,7 +10,7 @@ import { browserActionHost, browserActionKind, describeBrowserCall } from '../br
 import { estimateTokens } from '../../utils/TokenCounter';
 import { ModelTranscriptLogger, log } from '../../utils/Logger';
 import { appendText, ArzenoToolExecutor, startsLikeWholeFile, TodoItem } from './ArzenoToolExecutor';
-import { ARZENO_CONCURRENCY_SAFE_TOOLS, ARZENO_READ_ONLY_TOOLS, ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, EXPLORE_TOOL_NAMES, READ_ONLY_TASK_SCHEMA } from './ArzenoTools';
+import { ARZENO_CONCURRENCY_SAFE_TOOLS, ARZENO_READ_ONLY_TOOLS, ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, EXPLORE_TOOL_NAMES, READ_ONLY_TASK_SCHEMA, TOOL_SEARCH_SCHEMA } from './ArzenoTools';
 import { buildSystemPrompt, loadProjectInstructions } from './ArzenoSystemPrompt';
 import { BackgroundShellManager, describeShell, hasShellMetacharacters } from './ShellRunner';
 import { spillLargeOutput } from './ToolOutputSpill';
@@ -93,6 +93,9 @@ export class ArzenoAgent {
   private readonly provider: IModelProvider;
   private readonly executor: ArzenoToolExecutor;
   private readonly additionalTools: ToolDefinition[];
+  /** Deferred MCP tools the model has found with tool_search in this run. */
+  private readonly foundDeferredTools = new Set<string>();
+  private deferredToolsFound = false;
   private readonly additionalToolExecutor?: ArzenoAgentOptions['additionalToolExecutor'];
   private readonly hostName?: string;
   private readonly otherProjects?: () => Array<{ name: string; path: string }>;
@@ -472,6 +475,13 @@ ${hook.output}</system-reminder>`);
           finishedNormally = true;
           break;
         }
+        if (this.deferredToolsFound) {
+          // tool_search made more tools callable: offer them from the next request on.
+          this.deferredToolsFound = false;
+          ({ tools, toolNames, systemPrompt } = prepare(mode));
+          this.rememberFixedContext(systemPrompt, tools);
+          this.allowedToolNames = new Set(toolNames);
+        }
         if (this.pendingModeSwitch && this.pendingModeSwitch !== mode) {
           mode = this.pendingModeSwitch;
           this.pendingModeSwitch = undefined;
@@ -585,7 +595,7 @@ ${text}`;
   private toolsForMode(mode: ChatMode): ToolDefinition[] {
     if (this.subagentType === 'explore') return ARZENO_TOOL_SCHEMAS.filter((tool) => EXPLORE_TOOL_NAMES.includes(tool.name));
     if (this.subagentType === 'general-purpose') {
-      return [...ARZENO_TOOL_SCHEMAS.filter((tool) => !['task', 'todo_write', 'ask_user', 'install_skill', 'search_skills', 'goal', 'schedule'].includes(tool.name)), ...this.additionalTools];
+      return [...ARZENO_TOOL_SCHEMAS.filter((tool) => !['task', 'todo_write', 'ask_user', 'install_skill', 'search_skills', 'goal', 'schedule'].includes(tool.name)), ...this.offeredAdditionalTools()];
     }
     // Ask: answer questions about the code. The model may read and search the workspace, never change it.
     // (Without any tool it kept "announcing" reads it could not do, and some servers then buffered its output.)
@@ -598,7 +608,32 @@ ${text}`;
       // Verification and web testing run commands (tests, the dev server) and use the browser, but edit nothing.
       return ARZENO_TOOL_SCHEMAS.filter((tool) => [...READ_ONLY_MODE_TOOLS, 'run_terminal', 'shell_output', 'kill_shell'].includes(tool.name));
     }
-    return [...ARZENO_TOOL_SCHEMAS, ...this.additionalTools];
+    return [...ARZENO_TOOL_SCHEMAS, ...this.offeredAdditionalTools()];
+  }
+
+  /** MCP tools shown to the model: the direct ones, the deferred ones it has found, and tool_search while some remain hidden. */
+  private offeredAdditionalTools(): ToolDefinition[] {
+    const hidden = this.additionalTools.filter((tool) => tool.deferred && !this.foundDeferredTools.has(tool.name));
+    const shown = this.additionalTools.filter((tool) => !tool.deferred || this.foundDeferredTools.has(tool.name));
+    return hidden.length ? [...shown, TOOL_SEARCH_SCHEMA] : shown;
+  }
+
+  private searchDeferredTools(query: string): ToolResult {
+    const words = String(query || '').toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 1);
+    const hidden = this.additionalTools.filter((tool) => tool.deferred && !this.foundDeferredTools.has(tool.name));
+    const scored = hidden
+      .map((tool) => {
+        const text = `${tool.name} ${tool.description}`.toLowerCase();
+        return { tool, score: words.reduce((sum, word) => sum + (text.includes(word) ? (tool.name.toLowerCase().includes(word) ? 2 : 1) : 0), 0) };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8);
+    if (!scored.length) return { success: true, output: `No hidden tool matches "${query}". ${hidden.length} hidden tools remain; try other keywords.` };
+    for (const { tool } of scored) this.foundDeferredTools.add(tool.name);
+    this.deferredToolsFound = true;
+    const lines = scored.map(({ tool }) => `- ${tool.name}: ${tool.description.split('\n')[0].slice(0, 200)}`);
+    return { success: true, output: `Now available to call:\n${lines.join('\n')}` };
   }
 
   // ===== Model calls =====
@@ -987,6 +1022,7 @@ ${text}`;
       if (call.name === 'ask_user') result = await this.askUser(call, callbacks);
       else if (call.name === 'exit_plan_mode') result = await this.exitPlanMode(call, callbacks, mode);
       else if (call.name === 'task') result = await this.runSubagent(call, callbacks, mode);
+      else if (call.name === 'tool_search') result = this.searchDeferredTools(String(call.parameters?.query || ''));
       else result = await this.withToolTimeout(call, (signal) => {
         if (this.additionalTools.some((tool) => tool.name === call.name) && this.additionalToolExecutor) {
           return this.additionalToolExecutor(call).then((value) => value || { success: false, output: '', error: `No executor available for ${call.name}.` });
@@ -1129,7 +1165,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
 
   private validate(call: ToolCall): string | undefined {
     if (call.parameters.__invalid_json !== undefined) return `InputValidationError: the arguments for ${call.name} were not valid JSON. Send a JSON object matching the tool schema.`;
-    const schema = [...ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, ...this.additionalTools].find((tool) => tool.name === call.name);
+    const schema = [...ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, TOOL_SEARCH_SCHEMA, ...this.additionalTools].find((tool) => tool.name === call.name);
     if (!schema) return `Unknown tool: ${call.name}. Use only the tools in your tool definitions.`;
     if (this.allowedToolNames.size > 0 && !this.allowedToolNames.has(call.name)) {
       return `${call.name} is not available in ${this.modeLabel} mode. Use only the tools in your current tool definitions${this.modeLabel === 'plan' ? ', and present your plan instead of making changes' : ''}.`;

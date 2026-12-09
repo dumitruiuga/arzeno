@@ -56,4 +56,4 @@ export async function api<T = any>(method: 'GET' | 'POST' | 'DELETE', url: strin
 }
 
 export interface AuthState { setupRequired: boolean; authenticated: boolean; username?: string; insecureHttp?: boolean }
-export interface ProjectRow { name: string; working: boolean; hidden: boolean }
+export interface ProjectRow { name: string; working: boolean; hidden: boolean; trusted?: boolean }

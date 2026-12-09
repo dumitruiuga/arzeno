@@ -580,6 +580,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
                   updateMcpServer(server.id, { env });
                 }}
               />
+              <select
+                className="settings-field"
+                title={t('settings.mcpExposureHint')}
+                value={server.exposure || 'auto'}
+                onChange={(e) => updateMcpServer(server.id, { exposure: e.target.value as McpServerConfig['exposure'] })}
+              >
+                <option value="auto">{t('settings.mcpExposureAuto')}</option>
+                <option value="direct">{t('settings.mcpExposureDirect')}</option>
+                <option value="deferred">{t('settings.mcpExposureDeferred')}</option>
+              </select>
               <label className="text-xs flex items-center space-x-2 cursor-pointer">
                 <input
                   type="checkbox"

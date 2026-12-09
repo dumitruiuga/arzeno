@@ -382,3 +382,35 @@ describe('sandbox on this system', () => {
     }
   });
 });
+
+describe('deferred MCP tools', () => {
+  it('hides deferred tools until tool_search finds them, then lets the model call them', async () => {
+    const { provider, calls } = scriptedProvider([
+      call('1', 'tool_search', { query: 'github issue' }),
+      call('2', 'gh_create_issue', { title: 'x' }),
+      { content: 'done' }
+    ]);
+    const executed: string[] = [];
+    const tools: ToolDefinition[] = [
+      { name: 'gh_create_issue', description: 'Create a GitHub issue', parameters: { type: 'object', properties: {} }, deferred: true },
+      { name: 'db_query', description: 'Run a SQL query', parameters: { type: 'object', properties: {} }, deferred: true },
+      { name: 'ping', description: 'Ping', parameters: { type: 'object', properties: {} } }
+    ];
+    const agent = new ArzenoAgent(root, settings(), [], [], {
+      provider: provider as any,
+      additionalTools: tools,
+      additionalToolExecutor: async (toolCall) => { executed.push(toolCall.name); return { success: true, output: 'created' }; }
+    });
+    await agent.run('open an issue', quiet({ onToolApprovalNeeded: async () => true }));
+    const first = (provider.invokeAsync.mock.calls[0][1] as ToolDefinition[]).map((tool) => tool.name);
+    expect(first).toContain('tool_search');
+    expect(first).toContain('ping');
+    expect(first).not.toContain('gh_create_issue');
+    expect(first).not.toContain('db_query');
+    const second = (provider.invokeAsync.mock.calls[1][1] as ToolDefinition[]).map((tool) => tool.name);
+    expect(second).toContain('gh_create_issue');
+    expect(second).not.toContain('db_query');
+    expect(executed).toEqual(['gh_create_issue']);
+    expect(calls.length).toBe(3);
+  });
+});

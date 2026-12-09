@@ -27,6 +27,11 @@ export interface McpServerConfig {
   args?: string[];
   env?: Record<string, string>;
   enabled: boolean;
+  /**
+   * How the server's tools reach the model: 'direct' lists them all, 'deferred' hides them until the model finds them
+   * with tool_search, 'auto' (default) defers a server with more than 8 tools.
+   */
+  exposure?: 'auto' | 'direct' | 'deferred';
 }
 
 export interface PermissionRule {

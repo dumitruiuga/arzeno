@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { isProjectTrusted } from './arzeno/ProjectTrust';
 
 export interface SkillInfo {
   name: string;
@@ -13,8 +14,7 @@ export class SkillStore {
 
   constructor(projectRoot: string) {
     this.folders = [
-      path.join(projectRoot, '.github', 'skills'),
-      path.join(projectRoot, '.arzeno', 'skills'),
+      ...(isProjectTrusted(projectRoot) ? [path.join(projectRoot, '.github', 'skills'), path.join(projectRoot, '.arzeno', 'skills')] : []),
       path.join(os.homedir(), '.arzeno', 'skills')
     ];
   }

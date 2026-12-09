@@ -57,6 +57,7 @@
 .aw-detail { margin: 0; max-height: 40vh; overflow: auto; padding: 10px; border-radius: var(--r-sm); background: var(--bg); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .aw-badge { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: var(--r-pill); background: var(--surface-3); color: var(--text-2); font-size: 10.5px; font-weight: 500; vertical-align: middle; }
 .aw-badge-working { background: color-mix(in srgb, var(--green) 18%, transparent); color: var(--green); }
+.aw-badge-warn { background: color-mix(in srgb, var(--amber, #d29922) 20%, transparent); color: var(--amber, #d29922); }
 .aw-origin { align-self: flex-start; margin: 0; }
 
 .aw-pick-list { display: flex; flex-direction: column; gap: 2px; max-height: 50vh; margin: 0; padding: 0; overflow: auto; list-style: none; }

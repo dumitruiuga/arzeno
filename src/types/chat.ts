@@ -14,6 +14,8 @@ export interface ToolDefinition {
   name: string;
   description: string;
   parameters: Record<string, any>;
+  /** Not offered to the model until it finds the tool with tool_search (large MCP servers keep the prompt small this way). */
+  deferred?: boolean;
 }
 
 export interface FileChange {
