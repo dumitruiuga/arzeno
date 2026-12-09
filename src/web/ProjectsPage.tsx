@@ -109,6 +109,11 @@ function GitAccess({ refresh, onChanged }: { refresh: number; onChanged: () => v
   const text = useTexts();
   const [items, setItems] = useState<Array<{ host: string; username: string }> | undefined>();
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [host, setHost] = useState('github.com');
+  const [user, setUser] = useState('');
+  const [token, setToken] = useState('');
+  const [saving, setSaving] = useState(false);
   const load = () => api<{ credentials: Array<{ host: string; username: string }> }>('GET', '/api/git-credentials').then((result) => setItems(result.credentials), (failure) => setError(failure?.message || String(failure)));
   // Reloaded whenever the new-project form saves a token, so both show the same list.
   useEffect(() => { void load(); }, [refresh]);
@@ -116,11 +121,43 @@ function GitAccess({ refresh, onChanged }: { refresh: number; onChanged: () => v
     <h2>{text('gitAccess')}</h2>
     <p className="aw-muted aw-small">{text('gitAccessIntro')}</p>
     {error && <p className="aw-error">{error}</p>}
+    {notice && <p className="aw-muted">{notice}</p>}
     {items?.length === 0 && <p className="aw-muted">{text('noGitAccess')}</p>}
     {items?.map((item) => <div key={item.host} className="aw-git-row">
       <span><strong>{item.host}</strong> <span className="aw-muted">{item.username}</span></span>
       <button className="btn btn-small btn-quiet" onClick={() => api('DELETE', `/api/git-credentials/${encodeURIComponent(item.host)}`).then(onChanged, (failure) => setError(failure?.message || String(failure)))}>{text('remove')}</button>
     </div>)}
+    <form className="aw-access aw-git-add" onSubmit={async (event) => {
+      event.preventDefault();
+      const cleanHost = host.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+      setSaving(true);
+      setError('');
+      setNotice('');
+      try {
+        await api('POST', '/api/git-credentials', { host: cleanHost, username: user.trim(), token: token.trim() });
+        setToken('');
+        setNotice(text('gitAccessSaved', { host: cleanHost }));
+        onChanged();
+      } catch (failure: any) {
+        setError(failure?.message || String(failure));
+      } finally {
+        setSaving(false);
+      }
+    }}>
+      <strong>{text('addGitAccess')}</strong>
+      <label>{text('gitHostLabel')}<input value={host} onChange={(event) => setHost(event.target.value)} spellCheck={false} autoComplete="off" placeholder="github.com" /></label>
+      <label>{text('gitUser')}<input value={user} onChange={(event) => setUser(event.target.value)} spellCheck={false} autoComplete="off" placeholder="x-access-token" /></label>
+      <label>{text('gitToken')}<input type="password" value={token} onChange={(event) => setToken(event.target.value)} spellCheck={false} autoComplete="new-password" placeholder="github_pat_..." /></label>
+      <p className="aw-muted aw-small">{text('gitTokenHint', { host: host.trim() || 'github.com' })}</p>
+      <div><button className="btn btn-small btn-primary" disabled={saving || !host.trim() || !token.trim()}>{text('saveGitAccess')}</button></div>
+    </form>
+    <details className="aw-git-help">
+      <summary>{text('gitHelpTitle')}</summary>
+      <p>{text('gitHelpGithub')} <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noreferrer noopener">github.com/settings/personal-access-tokens/new</a></p>
+      <p>{text('gitHelpGitlab')} <a href="https://gitlab.com/-/user_settings/personal_access_tokens" target="_blank" rel="noreferrer noopener">gitlab.com/-/user_settings/personal_access_tokens</a></p>
+      <p>{text('gitHelpAzure')}</p>
+      <p>{text('gitHelpOther')}</p>
+    </details>
   </section>;
 }
 

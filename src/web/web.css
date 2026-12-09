@@ -89,6 +89,11 @@
 .aw-new-project .btn { align-self: flex-start; }
 .aw-access { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px dashed var(--border-strong); border-radius: var(--r-sm); }
 .aw-git-access { margin-top: 16px; }
+.aw-git-add { margin-top: 12px; }
+.aw-git-help { margin-top: 12px; font-size: 13px; }
+.aw-git-help summary { cursor: pointer; font-weight: 600; }
+.aw-git-help p { margin: 8px 0 0; line-height: 1.5; color: var(--text-2); }
+.aw-git-help a { color: var(--accent); overflow-wrap: anywhere; }
 .aw-git-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px solid var(--border); }
 
 /* Toasts */
