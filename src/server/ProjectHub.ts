@@ -5,8 +5,9 @@ import { spawn } from 'child_process';
 import { ChatController } from '../agent/ChatController';
 import { agentSpawnOptions } from '../agent/AgentRuntime';
 import { HostStorage, ProjectInfo } from '../host/HostAdapter';
-import { deleteStoredConversations } from '../settings';
-import { ExtensionMessage, WebviewMessage } from '../types';
+import { readStoredProjects, searchConversations, summarizeProjects } from '../agent/ConversationSearch';
+import { deleteStoredConversations, storeActiveConversation, workspaceIdFor } from '../settings';
+import { ConversationSearchHit, ExtensionMessage, ProjectSummary, WebviewMessage } from '../types';
 import { log } from '../utils/Logger';
 import { isInside, realPathOf } from './files';
 import { getBrowser } from '../agent/browser/BrowserSession';
@@ -227,6 +228,24 @@ export class ProjectHub {
 
   existingController(name: string): ProjectController | undefined {
     return this.controllers.get(name);
+  }
+
+  /** Conversations of every project matching the query, and one row per project (the search on the projects page). */
+  searchHistory(query: string): { results: ConversationSearchHit[]; projects: ProjectSummary[] } {
+    const names = this.projectNames();
+    const stored = readStoredProjects(this.options.storage, names.map((name) => path.join(this.root, name)));
+    const open = names.map((name) => ({ path: path.join(this.root, name), active: false, working: this.controllers.get(name)?.isWorking() || false }));
+    return { results: searchConversations(stored, query), projects: summarizeProjects(stored, open) };
+  }
+
+  /** Makes a conversation the one a project shows when it opens (a running project switches to it at once). */
+  async selectConversation(name: string, conversationId: string): Promise<boolean> {
+    const folder = this.projectPath(name);
+    if (!folder || typeof conversationId !== 'string' || !conversationId) return false;
+    await storeActiveConversation(this.options.storage, workspaceIdFor(folder), conversationId);
+    this.controllers.get(name)?.openConversation(conversationId);
+    await this.setHidden(name, false);
+    return true;
   }
 
   private dropController(name: string): void {

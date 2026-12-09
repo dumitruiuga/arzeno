@@ -462,6 +462,8 @@ ${hook.output}</system-reminder>`);
               continue;
             }
           }
+          // A message the user sent while the answer was being written has not been seen yet: answer it too.
+          if (!finalStep && !this.stopRequested && this.guidanceQueue.length > 0) continue;
           finishedNormally = true;
           break;
         }
@@ -664,6 +666,8 @@ ${text}`;
       const forwardAbort = () => requestAbort.abort();
       this.abortController?.signal.addEventListener('abort', forwardAbort, { once: true });
       let runaway: RunawayReasoning | undefined;
+      // The user sent a message while the model was reasoning or writing a reply: the request is stopped and sent again with it.
+      let interrupted = false;
       let checkedAt = 0;
       let lastProgress: ToolCallProgress | undefined;
       let partCheckedAt = 0;
@@ -708,6 +712,12 @@ ${text}`;
               callbacks.onThinking?.(reasoning, true);
             }
             if (content) callbacks.onAgentMessage?.(content, true);
+            // A message from the user waits for the next request, which can be minutes away for a model that reasons
+            // at length: stop this one now and ask again with the message. Never while a tool call is being written.
+            if (!interrupted && this.guidanceQueue.length > 0 && !toolProgress && !lastProgress && (reasoning || content)) {
+              interrupted = true;
+              requestAbort.abort();
+            }
             // Checked every ~2000 characters, not on every token: the reasoning can grow to hundreds of KB.
             if (guardTokens && !runaway && reasoning && !content && reasoning.length - checkedAt >= 2000) {
               checkedAt = reasoning.length;
@@ -729,6 +739,13 @@ ${text}`;
         this.liveRequest = undefined;
         const stoppedReasoning = streamedReasoning;
         endThinking();
+        if (interrupted && !this.stopRequested && !this.abortController?.signal.aborted) {
+          this.transcript.append('GUIDANCE INTERRUPT', { reasoningChars: stoppedReasoning.length });
+          callbacks.onThinking?.('A message from you arrived: starting this step again with it.');
+          this.drainGuidance();
+          request.messages = [{ role: 'system', content: systemPrompt }, ...prepareImagesForModel(this.history, resolveModelVision(this.settings))] as ChatMessage[];
+          continue;
+        }
         if (oversized && !this.stopRequested && !this.abortController?.signal.aborted) {
           // Handled like a reply cut off at the output limit: the run saves the complete lines and asks for the rest.
           const response: ChatCompletionResponse = {

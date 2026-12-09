@@ -1,4 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ConversationSearchData, ConversationSearchPanel, ConversationSearchTab } from '../webview/ConversationSearch';
+import { IconSearch } from '../webview/Icons';
+import { ConversationSearchHit, ProjectSummary, WebviewMessage } from '../types';
 import { api, ApiError, ProjectRow } from './api';
 import { useTexts } from './texts';
 
@@ -182,6 +185,43 @@ export function NewProjectDialog({ onClose }: { onClose: () => void }) {
   </div>;
 }
 
+/** Folder name of a project path given by the server (its last segment, whichever separator it uses). */
+function projectOfPath(projectPath?: string): string {
+  return (projectPath || '').split(/[\\/]/).filter(Boolean).pop() || '';
+}
+
+/**
+ * The same search over every project's conversations as inside a project (Ctrl+Shift+F), here on the projects page:
+ * the shared panel, answered by the server's /api/search instead of a running chat.
+ */
+function ProjectsSearch({ initialTab, onClose }: { initialTab: ConversationSearchTab; onClose: () => void }) {
+  const [data, setData] = useState<ConversationSearchData | undefined>();
+  const latest = useRef('');
+  const search = async (query: string) => {
+    latest.current = query;
+    try {
+      const result = await api<{ results: ConversationSearchHit[]; projects: ProjectSummary[] }>('GET', `/api/search?q=${encodeURIComponent(query)}`);
+      if (latest.current === query) setData({ query, results: result.results, projects: result.projects });
+    } catch {
+      if (latest.current === query) setData({ query, results: [], projects: [] });
+    }
+  };
+  const onMessage = (message: WebviewMessage) => {
+    if (message.type === 'conversation-search') {
+      void search(message.query);
+    } else if (message.type === 'conversation-open') {
+      const name = projectOfPath(message.projectPath);
+      if (name) void api('POST', `/api/projects/${encodeURIComponent(name)}/conversation`, { conversationId: message.conversationId }).then(() => openProject(name), () => undefined);
+    } else if (message.type === 'project-switch') {
+      const name = projectOfPath(message.path);
+      if (name) openProject(name);
+    } else if (message.type === 'project-delete') {
+      void api('POST', '/api/history/delete', { workspaceId: message.workspaceId, projectPath: message.projectPath }).then(() => search(latest.current), () => undefined);
+    }
+  };
+  return <ConversationSearchPanel data={data} initialTab={initialTab} activeConversationId="" onMessage={onMessage} onClose={onClose} />;
+}
+
 /** The project list: open, create (empty or cloned), show again in the sidebar, or move to the trash. */
 export function ProjectsPage({ header }: { header: React.ReactNode }) {
   const text = useTexts();
@@ -193,6 +233,17 @@ export function ProjectsPage({ header }: { header: React.ReactNode }) {
   /** Bumped when a token is saved or removed: the form and the Git access list both reload. */
   const [gitVersion, setGitVersion] = useState(0);
   const gitChanged = () => setGitVersion((value) => value + 1);
+  const [searchTab, setSearchTab] = useState<ConversationSearchTab | undefined>();
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        setSearchTab((current) => current || 'conversations');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const load = async () => {
     try {
@@ -221,6 +272,9 @@ export function ProjectsPage({ header }: { header: React.ReactNode }) {
       <h1>{text('projects')}</h1>
       {root && <p className="aw-muted">{text('projectsIntro', { root })}</p>}
       {error && <p className="aw-error">{error}</p>}
+      <button type="button" className="aw-search-trigger" onClick={() => setSearchTab('conversations')}>
+        <IconSearch size={16} /><span>{text('searchConversations')}</span><kbd>Ctrl ⇧ F</kbd>
+      </button>
       <ul className="aw-project-list">
         {projects?.length === 0 && <li className="aw-muted">{text('noProjects')}</li>}
         {projects?.map((project) => <li key={project.name} className="aw-project">
@@ -245,6 +299,7 @@ export function ProjectsPage({ header }: { header: React.ReactNode }) {
       </section>
       <GitAccess refresh={gitVersion} onChanged={gitChanged} />
     </main>
+    {searchTab && <ProjectsSearch initialTab={searchTab} onClose={() => { setSearchTab(undefined); void load(); }} />}
     {deleting && <div className="aw-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) setDeleting(undefined); }}>
       <form className="aw-card aw-dialog" onSubmit={(event) => {
         event.preventDefault();

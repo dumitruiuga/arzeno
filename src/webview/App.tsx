@@ -419,6 +419,9 @@ const AgentBody: React.FC<{ node: AgentNode; onOpenFile: OpenPath; renderMarkdow
   </div>;
 };
 
+/** Tokens a second of a reply in progress; unknown (0) in its first second, when a single chunk would give an absurd figure. */
+const liveSpeed = (tokens: number, sinceFirstTokenMs: number): number => (sinceFirstTokenMs >= 1000 ? tokens / (sinceFirstTokenMs / 1000) : 0);
+
 const WorkingIndicator: React.FC<{ status: string; startedAt?: number; metrics?: GenerationMetrics; toolProgress?: ToolCallProgress }> = ({ status, startedAt, metrics, toolProgress }) => {
   const { t } = useI18n();
   const [now, setNow] = useState(Date.now());
@@ -667,8 +670,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       setLiveMetrics((current) => {
         if (!current || !liveStartedAt.current) return current;
         const durationMs = Date.now() - liveStartedAt.current;
-        const streaming = liveFirstTokenAt.current ? (Date.now() - liveFirstTokenAt.current) / 1000 : 0;
-        return { ...current, durationMs, tokensPerSecond: streaming > 0 ? current.tokens / Math.max(streaming, 0.001) : 0 };
+        return { ...current, durationMs, tokensPerSecond: liveFirstTokenAt.current ? liveSpeed(current.tokens, Date.now() - liveFirstTokenAt.current) : 0 };
       });
     }, 250);
     return () => window.clearInterval(timer);
@@ -735,7 +737,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
             const tokens = Math.max(1, Math.ceil((liveThinkingChars.current + String(msg.content || '').length) / 4));
             setLiveMetrics(() => {
               const now = Date.now();
-              return { tokens, durationMs: now - liveStartedAt.current!, tokensPerSecond: tokens / Math.max((now - liveFirstTokenAt.current!) / 1000, 0.001) };
+              return { tokens, durationMs: now - liveStartedAt.current!, tokensPerSecond: liveSpeed(tokens, now - liveFirstTokenAt.current!) };
             });
           } else if (msg.role === 'agent' && !msg.streaming) {
             liveStartedAt.current = undefined;
@@ -749,7 +751,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
             liveThinkingChars.current = chars;
             if (chars > 0) liveFirstTokenAt.current ??= now;
             const tokens = Math.ceil(chars / 4);
-            setLiveMetrics({ tokens, durationMs: now - liveStartedAt.current, tokensPerSecond: liveFirstTokenAt.current ? tokens / Math.max((now - liveFirstTokenAt.current) / 1000, 0.001) : 0 });
+            setLiveMetrics({ tokens, durationMs: now - liveStartedAt.current, tokensPerSecond: liveFirstTokenAt.current ? liveSpeed(tokens, now - liveFirstTokenAt.current) : 0 });
           }
           setTimeline((prev) => {
             // Keep the latest thinking entry visible after fast completions.

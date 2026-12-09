@@ -1354,3 +1354,65 @@ describe('code drafted in the reasoning', () => {
 function lastMessageText(request: ChatRequest): string {
   return request.messages.map((message) => typeof message.content === 'string' ? message.content : '').join('\n');
 }
+
+describe('messages sent while the agent works', () => {
+  const streamingProvider = (script: (request: ChatRequest, index: number, onContent: (content: string, metrics?: any, reasoning?: string) => void, signal?: AbortSignal) => Promise<ChatCompletionResponse>) => {
+    const requests: ChatRequest[] = [];
+    const provider = {
+      providerName: 'mock',
+      modelId: 'mock-model',
+      invokeAsync: vi.fn(async () => ({ content: 'unused', tool_calls: [], stop_reason: 'stop' })),
+      invokeStreamAsync: vi.fn(async (request: ChatRequest, _tools: ToolDefinition[], onContent: (content: string, metrics?: any, reasoning?: string) => void, signal?: AbortSignal) => {
+        requests.push({ ...request, messages: [...request.messages] });
+        return script(request, requests.length, onContent, signal);
+      }),
+      testConnectionAsync: vi.fn(async () => true),
+      listModelsAsync: vi.fn(async () => [])
+    };
+    return { provider, requests };
+  };
+
+  it('stops a request that is only reasoning and asks again with the message', async () => {
+    let agent: ArzenoAgent;
+    const { provider, requests } = streamingProvider(async (_request, index, onContent, signal) => {
+      if (index === 1) {
+        let reasoning = '';
+        for (let i = 0; i < 50; i++) {
+          if (signal?.aborted) throw new Error('Request aborted.');
+          reasoning += `thinking ${i} `;
+          onContent('', undefined, reasoning);
+          if (i === 3) agent.addGuidance('Use the word PINEAPPLE.');
+          await Promise.resolve();
+        }
+        return { content: 'too late', tool_calls: [], stop_reason: 'stop' };
+      }
+      onContent('PINEAPPLE');
+      return { content: 'PINEAPPLE', tool_calls: [], stop_reason: 'stop' };
+    });
+    agent = new ArzenoAgent(root, baseSettings({ streamResponses: true, reasoning: 'off' }), [], [], { provider: provider as any });
+    const cb = callbacks();
+    await agent.run('say a fruit', cb);
+    expect(requests.length).toBe(2);
+    expect(JSON.stringify(requests[1].messages)).toContain('Use the word PINEAPPLE.');
+    expect(cb.messages[cb.messages.length - 1]).toBe('PINEAPPLE');
+  });
+
+  it('answers a message that arrived while the final answer was being written', async () => {
+    let agent: ArzenoAgent;
+    const { provider, requests } = streamingProvider(async (_request, index, onContent) => {
+      if (index === 1) {
+        agent.addGuidance('Also say PINEAPPLE.');
+        // The reply is already complete when the message lands: it is not stopped, but it is answered next.
+        return { content: 'First answer.', tool_calls: [], stop_reason: 'stop' };
+      }
+      onContent('Second answer.');
+      return { content: 'Second answer.', tool_calls: [], stop_reason: 'stop' };
+    });
+    agent = new ArzenoAgent(root, baseSettings({ streamResponses: true }), [], [], { provider: provider as any });
+    const cb = callbacks();
+    await agent.run('hello', cb);
+    expect(requests.length).toBe(2);
+    expect(JSON.stringify(requests[1].messages)).toContain('Also say PINEAPPLE.');
+    expect(cb.messages[cb.messages.length - 1]).toBe('Second answer.');
+  });
+});

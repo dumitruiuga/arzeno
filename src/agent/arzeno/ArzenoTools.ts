@@ -311,8 +311,8 @@ export const ARZENO_TOOL_SCHEMAS: ToolDefinition[] = [
   },
   {
     name: 'install_skill',
-    description: 'Installs a skills.sh skill after user approval and returns its instructions.',
-    parameters: { type: 'object', properties: { skill_id: { type: 'string' } }, required: ['skill_id'] }
+    description: 'Installs a skills.sh skill after user approval and returns its instructions. skill_id must be copied exactly from a search_skills result, including the "skills.sh:" prefix; never invent ids.',
+    parameters: { type: 'object', properties: { skill_id: { type: 'string', description: 'Exact id from search_skills, e.g. skills.sh:owner/repo/skill' } }, required: ['skill_id'] }
   },
   {
     name: 'apply_patch',

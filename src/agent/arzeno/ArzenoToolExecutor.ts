@@ -653,8 +653,13 @@ export class ArzenoToolExecutor {
 
   private async installSkill(skillId: unknown): Promise<ToolResult> {
     if (typeof skillId !== 'string' || !skillId.trim()) return { success: false, output: '', error: 'skill_id is required. Use search_skills first.' };
+    let id = skillId.trim();
+    if (!id.startsWith('skills.sh:')) {
+      if (!id.includes('/')) return { success: false, output: '', error: `Invalid skill_id "${id}". Call search_skills and use an id exactly as listed (e.g. skills.sh:owner/repo/skill).` };
+      id = `skills.sh:${id}`;
+    }
     try {
-      const skill = await this.agentStore.install(skillId.trim());
+      const skill = await this.agentStore.install(id);
       const activated = this.skillStore.load(skill.fileName);
       return {
         success: true,

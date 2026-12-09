@@ -150,6 +150,9 @@ export class ArzenoServer {
       { method: 'POST', pattern: /^\/api\/auth\/logout-all$/, handler: (context) => this.logoutAll(context) },
       { method: 'POST', pattern: /^\/api\/auth\/password$/, handler: (context) => this.changePassword(context) },
       { method: 'GET', pattern: /^\/api\/projects$/, handler: (context) => this.listProjects(context) },
+      { method: 'GET', pattern: /^\/api\/search$/, handler: (context) => sendJson(context.response, 200, this.hub.searchHistory((context.url.searchParams.get('q') || '').slice(0, 200))) },
+      { method: 'POST', pattern: /^\/api\/history\/delete$/, handler: (context) => this.deleteHistory(context) },
+      { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/conversation$/, handler: (context) => this.selectConversation(context) },
       { method: 'POST', pattern: /^\/api\/projects$/, handler: (context) => this.createProject(context) },
       { method: 'POST', pattern: /^\/api\/projects\/import$/, handler: (context) => this.importProject(context) },
       { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/archive$/, handler: (context) => this.downloadArchive(context) },
@@ -572,6 +575,20 @@ export class ArzenoServer {
     if (!this.hub.projectPath(context.params[0])) throw new HttpError(404, `There is no project named ${context.params[0]}.`);
     await this.hub.setTrusted(context.params[0], body.trusted !== false);
     log(`server: project ${context.params[0]} ${body.trusted === false ? 'marked untrusted' : 'trusted'}`);
+    sendJson(context.response, 200, { ok: true });
+  }
+
+  private async deleteHistory(context: Context): Promise<void> {
+    const body = await readJsonBody<{ workspaceId?: string; projectPath?: string }>(context.request);
+    const workspaceId = String(body.workspaceId || '');
+    if (!/^[0-9a-f]{16}$/.test(workspaceId)) throw new HttpError(400, 'Not a project id.');
+    await this.hub.deleteHistory(workspaceId, typeof body.projectPath === 'string' ? body.projectPath : undefined);
+    sendJson(context.response, 200, { ok: true });
+  }
+
+  private async selectConversation(context: Context): Promise<void> {
+    const body = await readJsonBody<{ conversationId?: string }>(context.request);
+    if (!await this.hub.selectConversation(context.params[0], String(body.conversationId || ''))) throw new HttpError(404, `There is no project named ${context.params[0]}.`);
     sendJson(context.response, 200, { ok: true });
   }
 
