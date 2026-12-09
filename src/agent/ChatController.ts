@@ -2014,11 +2014,16 @@ export class ChatController {
           { role: 'user', content: transcript }
         ],
         temperature: Math.min(this.settings.temperature, 0.3),
-        max_tokens: 120
+        // No thinking: a model that reasons first would spend the whole budget on it and answer with nothing.
+        reasoning: 'off',
+        max_tokens: 200
       });
       const suggestion = response.content.replace(/^["'`]+|["'`]+$/g, '').split('\n')[0].trim();
       // Stale if the user moved on while the model was thinking.
-      if (!suggestion || suggestion.length > 200) return;
+      if (!suggestion || suggestion.length > 200) {
+        log(`Next-prompt suggestion skipped: the model returned ${suggestion ? 'too long a text' : 'nothing'}.`);
+        return;
+      }
       if (this.activeConversationId !== conversationId || this.conversation.length !== length || this.status !== 'idle') return;
       this.postMessage({ type: 'prompt-suggestion', content: suggestion });
     } catch (error: any) {
