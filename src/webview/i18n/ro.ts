@@ -62,6 +62,7 @@ const ro: Translation = {
   'mode.ask': 'Întreabă',
   'mode.plan': 'Plan',
   'composer.placeholderIdle': 'Scrie o cerere… (@ pentru fișiere, / pentru unelte)',
+  'composer.useSuggestion': 'Folosește această sugestie',
   'composer.noVision': 'Modelul curent nu acceptă imagini: va primi o notă în locul imaginii. Alege un model cu vision în Setări ca să trimiți imagini.',
   'composer.placeholderBusy': 'Agentul este ocupat…',
   'composer.send': 'Trimite',

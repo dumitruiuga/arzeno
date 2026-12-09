@@ -83,7 +83,7 @@ export type ExtensionMessage =
   | { type: 'conversation'; messages: ConversationMessage[]; events?: ConversationEvent[] }
   | { type: 'draft'; content: string; attachments: PromptAttachment[] }
   | { type: 'enhanced-prompt'; content: string }
-  | { type: 'prompt-suggestion'; content: string }
+  | { type: 'prompt-suggestion'; suggestions: string[] }
   | { type: 'conversation-list'; conversations: Array<Pick<Conversation, 'id' | 'title' | 'updatedAt'>>; activeId: string }
   | { type: 'conversation-work'; conversationId: string; messageIndex: number; active: boolean; startedAt?: number }
   | { type: 'attachments'; attachments: PromptAttachment[] }

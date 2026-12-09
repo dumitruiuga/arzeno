@@ -64,6 +64,7 @@ const en: Translation = {
   'mode.ask': 'Ask',
   'mode.plan': 'Plan',
   'composer.placeholderIdle': 'Type a request… (@ for files, / for tools)',
+  'composer.useSuggestion': 'Use this suggestion',
   'composer.noVision': 'The current model does not accept images: it will get a note instead of the image. Pick a vision model in Settings to send images.',
   'composer.placeholderBusy': 'Agent is busy…',
   'composer.send': 'Send',

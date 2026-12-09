@@ -465,7 +465,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [input, setInput] = useState('');
   const [isEnhancingPrompt, setIsEnhancingPrompt] = useState(false);
   /** The model's guess at the next request, shown in the empty input once a run ends; Tab accepts it. */
-  const [promptSuggestion, setPromptSuggestion] = useState('');
+  const [promptSuggestions, setPromptSuggestion] = useState<string[]>([]);
   const [mode, setMode] = useState<ChatMode>('agent');
   const [customAgents, setCustomAgents] = useState<CustomAgentInfo[]>([]);
   const [storeItems, setStoreItems] = useState<StoreItem[]>([]);
@@ -796,10 +796,10 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           });
           break;
         case 'prompt-suggestion':
-          setPromptSuggestion(String(msg.content || ''));
+          setPromptSuggestion(Array.isArray(msg.suggestions) ? msg.suggestions.map(String).filter(Boolean).slice(0, 2) : []);
           break;
         case 'agent-status':
-          if (msg.status !== 'idle' && msg.status !== 'error') setPromptSuggestion('');
+          if (msg.status !== 'idle' && msg.status !== 'error') setPromptSuggestion([]);
           if (msg.status === 'idle' || msg.status === 'error') {
             setTimeline((prev) => {
               const withoutStepThinking = prev;
@@ -918,7 +918,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           setProviderStatus((previous) => ({ ...previous, [msg.providerId]: { state: msg.state, message: msg.message } }));
           break;
         case 'conversation':
-          setPromptSuggestion('');
+          setPromptSuggestion([]);
           setTimeline((msg.events || (msg.messages || []).map((message: any) => ({ type: 'message', role: message.role, content: message.content, references: message.references, metrics: message.metrics })))
             .map(sanitizeTimelineItem)
             .filter((item: any): item is TimelineItem => Boolean(item)));
@@ -1028,7 +1028,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       .map((attachment) => attachment.path);
     const content = [input.trim(), pastedText, ...pastedMarkers].filter(Boolean).join('\n');
     setInput('');
-    setPromptSuggestion('');
+    setPromptSuggestion([]);
     setCompletionNotice(false);
     if (status !== 'idle' && status !== 'error') {
       onMessage({ type: 'agent-guidance', content });
@@ -1620,6 +1620,15 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           {modelVision === false && attachments.some((attachment) => attachment.kind === 'image') && (
             <div className="composer-warning" role="status">{t('composer.noVision')}</div>
           )}
+          {promptSuggestions.length > 0 && !input && (status === 'idle' || status === 'error') && (
+            <div className="composer-suggestions">
+              {promptSuggestions.map((suggestion, index) => (
+                <button key={suggestion} type="button" className="composer-suggestion" title={t('composer.useSuggestion')} onClick={() => { setInput(suggestion); setPromptSuggestion([]); composerInputRef.current?.focus(); }}>
+                  <IconSparkles size={12} /><span>{suggestion}</span>{index === 0 && <kbd>Tab</kbd>}
+                </button>
+              ))}
+            </div>
+          )}
           <textarea
             ref={composerInputRef}
             value={input}
@@ -1633,13 +1642,13 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
               setMentionIndex(0);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Tab' && !e.shiftKey && !input && promptSuggestion && (status === 'idle' || status === 'error')) {
+              if (e.key === 'Tab' && !e.shiftKey && !input && promptSuggestions.length > 0 && (status === 'idle' || status === 'error')) {
                 e.preventDefault();
-                setInput(promptSuggestion);
-                setPromptSuggestion('');
+                setInput(promptSuggestions[0]);
+                setPromptSuggestion([]);
                 return;
               }
-              if (e.key === 'Escape') { setPromptSuggestion(''); setShowMentionMenu(false); setFileSearch(''); }
+              if (e.key === 'Escape') { setPromptSuggestion([]); setShowMentionMenu(false); setFileSearch(''); }
               if (showMentionMenu && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
                 e.preventDefault();
                 setMentionIndex((index) => Math.max(0, Math.min(matchingFiles.length - 1, index + (e.key === 'ArrowDown' ? 1 : -1))));
@@ -1655,7 +1664,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
               }
             }}
             onPaste={handlePaste}
-            placeholder={status === 'idle' || status === 'error' ? (promptSuggestion ? `${promptSuggestion}  ⇥ Tab` : t('composer.placeholderIdle')) : t('composer.placeholderBusy')}
+            placeholder={status === 'idle' || status === 'error' ? t('composer.placeholderIdle') : t('composer.placeholderBusy')}
             className="composer-input"
             rows={1}
           />

@@ -2009,23 +2009,27 @@ export class ChatController {
         messages: [
           {
             role: 'system',
-            content: 'You predict what the user will type next in a coding-agent chat. Reply with ONE short follow-up request (at most 12 words) that the user is most likely to want next, written as the user would write it, in the language the user has been using. Return only that request: no quotes, no preamble, no explanation. If no natural follow-up exists, return nothing.'
+            content: 'You predict what the user will type next in a coding-agent chat. Reply with TWO short follow-up requests (at most 12 words each) the user is most likely to want next, written as the user would write it, in the language the user has been using. Make them different directions (for example one refining the work just done, one a new step). One per line: no numbering, no quotes, no preamble, no explanation. If only one natural follow-up exists, return one line; if none, return nothing.'
           },
           { role: 'user', content: transcript }
         ],
         temperature: Math.min(this.settings.temperature, 0.3),
         // No thinking: a model that reasons first would spend the whole budget on it and answer with nothing.
         reasoning: 'off',
-        max_tokens: 200
+        max_tokens: 300
       });
-      const suggestion = response.content.replace(/^["'`]+|["'`]+$/g, '').split('\n')[0].trim();
-      // Stale if the user moved on while the model was thinking.
-      if (!suggestion || suggestion.length > 200) {
-        log(`Next-prompt suggestion skipped: the model returned ${suggestion ? 'too long a text' : 'nothing'}.`);
+      const suggestions = response.content.split('\n')
+        .map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').replace(/^["'`]+|["'`]+$/g, '').trim())
+        .filter((line) => line && line.length <= 200)
+        .filter((line, index, all) => all.indexOf(line) === index)
+        .slice(0, 2);
+      if (!suggestions.length) {
+        log('Next-prompt suggestion skipped: the model returned nothing usable.');
         return;
       }
+      // Stale if the user moved on while the model was thinking.
       if (this.activeConversationId !== conversationId || this.conversation.length !== length || this.status !== 'idle') return;
-      this.postMessage({ type: 'prompt-suggestion', content: suggestion });
+      this.postMessage({ type: 'prompt-suggestion', suggestions });
     } catch (error: any) {
       log(`Next-prompt suggestion skipped: ${error?.message || error}`);
     }
