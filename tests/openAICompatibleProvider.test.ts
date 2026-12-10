@@ -165,3 +165,43 @@ describe('reasoning levels with no thinking switch', () => {
     expect(openRouter.knownEfforts()).toBeUndefined();
   });
 });
+
+describe('cancelling a request', () => {
+  const closedWhen = async (stream: boolean, answerHeadersFirst: boolean) => {
+    const http = await import('http');
+    let closed = 0;
+    const server = http.createServer((req, res) => {
+      req.on('data', () => undefined);
+      res.on('close', () => { if (!res.writableFinished) closed++; });
+      // A server still reading a long context: it sends nothing (or only the headers) until it is done.
+      if (answerHeadersFirst) res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (answerHeadersFirst) res.flushHeaders();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as any).port;
+    const provider = new OpenAICompatibleProvider(`http://127.0.0.1:${port}/v1`, 'm');
+    const controller = new AbortController();
+    const request = { messages: [{ role: 'user' as const, content: 'hi' }] };
+    const call = stream
+      ? provider.invokeStreamAsync(request, [], () => undefined, controller.signal)
+      : provider.invokeAsync(request, [], controller.signal);
+    const outcome = call.then(() => 'answered', () => 'rejected');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    controller.abort();
+    const result = await Promise.race([outcome, new Promise((resolve) => setTimeout(() => resolve('still waiting'), 1500))]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    return { result, closed };
+  };
+
+  it('closes the connection while the server has sent nothing yet (streaming)', async () => {
+    expect(await closedWhen(true, false)).toEqual({ result: 'rejected', closed: 1 });
+  });
+  it('closes the connection after the headers, before the first token (streaming)', async () => {
+    expect(await closedWhen(true, true)).toEqual({ result: 'rejected', closed: 1 });
+  });
+  it('closes the connection of a non-streaming request', async () => {
+    expect(await closedWhen(false, false)).toEqual({ result: 'rejected', closed: 1 });
+  });
+});

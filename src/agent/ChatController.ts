@@ -2003,6 +2003,8 @@ export class ChatController {
       if (this.status !== 'idle') return;
       const recent = this.conversation.filter((m) => m.role !== 'thinking').slice(-4);
       if (recent.length < 2 || recent[recent.length - 1].role !== 'agent') return;
+      // A run the user stopped asks for nothing more: no model call, no suggestions.
+      if (recent[recent.length - 1].content === 'Stopped by user.') return;
       const transcript = recent.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 1500)}`).join('\n\n');
       const provider = ProviderFactory.createProvider(this.settings);
       const response = await provider.invokeAsync({

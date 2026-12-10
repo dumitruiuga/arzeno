@@ -1002,6 +1002,29 @@ describe('paths outside the workspace', () => {
 });
 
 describe('the Stop button', () => {
+  it('shows nothing of a reply that arrives after Stop (the server was still reading the context)', async () => {
+    const provider = {
+      providerName: 'mock',
+      modelId: 'mock-model',
+      // Ignores the abort signal and answers late, like a server that finishes reading a long context first.
+      invokeAsync: vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return { content: 'late answer', tool_calls: [{ id: 'w1', name: 'write_file', parameters: { file_path: 'late.txt', content: 'x' } }], stop_reason: 'stop' };
+      }),
+      testConnectionAsync: vi.fn(async () => true),
+      listModelsAsync: vi.fn(async () => [])
+    };
+    const cb = callbacks();
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider: provider as any, conversationId: 'c1' });
+    const running = engine.run('citește tot', cb);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    engine.stopEverything();
+    await running;
+    expect(cb.messages).toEqual(['Stopped by user.']);
+    expect(cb.logs.some(([tool]) => tool === 'write_file')).toBe(false);
+    expect(fs.existsSync(path.join(root, 'late.txt'))).toBe(false);
+  });
+
   it('does not wait for a sub-agent stuck in a long step', async () => {
     let calls = 0;
     const provider = {

@@ -345,6 +345,8 @@ ${hook.output}</system-reminder>`);
           if (!this.stopRequested) return;
           break;
         }
+        // Stop was pressed while the server was still reading the context: the reply that arrives now is discarded, not shown.
+        if (this.stopRequested) break;
         this.checkToolsReachedModel(response, finalStep ? [] : tools, callbacks);
 
         let toolCalls = finalStep ? [] : this.normalizeToolCalls(response, toolNames);
@@ -684,6 +686,8 @@ ${text}`;
         const stream = this.settings.streamResponses && !!this.provider.invokeStreamAsync && !this.subagentType;
         const response = stream
           ? await this.provider.invokeStreamAsync!(request, tools, (content, metrics, reasoning, toolProgress) => {
+            // After Stop, text still arriving from the server is not shown.
+            if (this.stopRequested) return;
             if (metrics) callbacks.onMetrics?.(metrics);
             // Reported about every 100 tokens, or when the tool or its file changes.
             if (toolProgress && (toolProgress.name !== lastProgress?.name || toolProgress.target !== lastProgress?.target || toolProgress.tokens - (lastProgress?.tokens ?? 0) >= 100)) {
