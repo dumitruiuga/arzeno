@@ -137,7 +137,7 @@ function GitAccess({ refresh, onChanged }: { refresh: number; onChanged: () => v
     {items?.length === 0 && <p className="aw-muted">{text('noGitAccess')}</p>}
     {items?.map((item) => <div key={`${item.host} ${item.username}`} className="aw-git-row">
       <span><strong>{item.host}</strong> <span className="aw-muted">{item.username}</span></span>
-      <button className="btn btn-small btn-quiet" onClick={() => api('DELETE', `/api/git-credentials/${encodeURIComponent(item.host)}?user=${encodeURIComponent(item.username)}`).then(onChanged, (failure) => setError(failure?.message || String(failure)))}>{text('remove')}</button>
+      <button className="btn btn-small btn-quiet" onClick={() => { if (window.confirm(text('removeTokenConfirm', { host: item.host }))) void api('DELETE', `/api/git-credentials/${encodeURIComponent(item.host)}?user=${encodeURIComponent(item.username)}`).then(onChanged, (failure) => setError(failure?.message || String(failure))); }}>{text('remove')}</button>
     </div>)}
     <form className="aw-access aw-git-add" onSubmit={async (event) => {
       event.preventDefault();

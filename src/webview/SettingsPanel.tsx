@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { LANGUAGE_OPTIONS, useI18n } from './i18n';
 import { IconX } from './Icons';
+import { ConfirmModal, ConfirmRequest } from './ConfirmModal';
 import { DEFAULT_REDACTION, REDACTION_CATEGORIES, RedactionCategory, RedactionConfig } from '../types/settings';
 import { guessVisionFromName, InstalledItem, StoreItem, AppSettings, ProviderConfig, McpServerConfig, PermissionRule, ProviderType, ReasoningMode, SandboxMode, UpdateInfo, WebSearchConfig, WebSearchProvider } from '../types';
 
@@ -93,6 +94,8 @@ const JsonSetting: React.FC<{ label: string; hint: string; invalid: string; valu
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, providerModels, storeItems, installedItems = [], providerStatus = {}, storeUpdates = {}, storeStatus, updateInfo, onMessage, onClose }) => {
   const { lang, setLang, t } = useI18n();
   const [activeCategory, setActiveCategory] = useState('interface');
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
+  const askRemove = (title: string, detail: string, confirmLabel: string, onConfirm: () => void) => setConfirmRequest({ title, detail, confirmLabel, onConfirm });
   // The About section asks for the update status when it is opened (a recent check is reused by the host).
   useEffect(() => {
     if (activeCategory === 'about') onMessage({ type: 'check-update' });
@@ -341,7 +344,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
                 {item.source === 'skills.sh' && item.installed && <button type="button" className="settings-button" onClick={() => onMessage({ type: 'check-store-update', id: item.id })}>{t('settings.checkUpdates')}</button>}
                 {item.source === 'skills.sh' && storeUpdates[item.id] && <button type="button" className="settings-button" onClick={() => onMessage({ type: 'update-store-item', id: item.id })}>{t('settings.update')}</button>}
                 {(item.source !== 'skills.sh' || !item.installed) && <button type="button" className="settings-button" onClick={() => onMessage({ type: 'install-store-item', id: item.id })}>{t('settings.install')}</button>}
-                {item.installed && <><span className="store-installed-badge">{t('settings.installed')}</span><button type="button" className="settings-button settings-button-danger" onClick={() => onMessage({ type: 'uninstall-store-item', id: item.id })}>{t('settings.uninstall')}</button></>}
+                {item.installed && <><span className="store-installed-badge">{t('settings.installed')}</span><button type="button" className="settings-button settings-button-danger" onClick={() => askRemove(t('confirm.uninstallTitle', { name: item.name || item.id }), t('confirm.uninstallDetail'), t('settings.uninstall'), () => onMessage({ type: 'uninstall-store-item', id: item.id }))}>{t('settings.uninstall')}</button></>}
               </div>
             </article>
           ))}
@@ -377,7 +380,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
                   {t('settings.use')}
                 </button>
                 <button
-                  onClick={() => removeProvider(provider.id)}
+                  onClick={() => askRemove(t('confirm.removeProviderTitle', { name: provider.name || provider.baseUrl }), t('confirm.removeProviderDetail'), t('settings.remove'), () => removeProvider(provider.id))}
                   className="settings-button"
                   title={t('settings.removeTitle')}
                 >
@@ -545,7 +548,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
                   <option value="deny">{t('settings.deny')}</option>
                 </select>
                 <button
-                  onClick={() => removePermissionRule(index)}
+                  onClick={() => askRemove(t('confirm.removeRuleTitle'), t('confirm.removeRuleDetail'), t('settings.remove'), () => removePermissionRule(index))}
                   className="settings-button"
                   title={t('settings.removeRuleTitle')}
                 >
@@ -657,7 +660,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
                 type="button"
                 className="settings-button"
                 title={t('settings.removeServerTitle')}
-                onClick={() => removeMcpServer(server.id)}
+                onClick={() => askRemove(t('confirm.removeServerTitle', { name: server.name || server.id }), t('confirm.removeServerDetail'), t('settings.remove'), () => removeMcpServer(server.id))}
               >
                 {t('settings.remove')}
               </button>
@@ -955,6 +958,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
         <JsonSetting label={t('settings.lspJson')} hint={t('settings.lspJsonHint')} invalid={t('settings.jsonInvalid')} examples={LSP_EXAMPLES} examplesTitle={t('settings.examples')} value={settings.lspServers || {}} onValid={(value) => setSettings((prev) => ({ ...prev, lspServers: value }))} />
         </div>
       </section>
+
+      <ConfirmModal request={confirmRequest} cancelLabel={t('app.cancel')} onClose={() => setConfirmRequest(null)} />
 
       {/* Save */}
       <button

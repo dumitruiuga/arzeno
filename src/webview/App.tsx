@@ -14,6 +14,7 @@ import {
   IconPlus, IconPuzzle, IconQuestion, IconRefresh, IconSearch, IconSettings, IconShield, IconSparkles, IconStop, IconSun, IconTerminal,
   IconTrash, IconUndo, IconX
 } from './Icons';
+import { ConfirmModal, ConfirmRequest } from './ConfirmModal';
 import { AppSettings, BackgroundShellInfo, ChatMode, Conversation, CustomAgentInfo, ExtensionMessage, FileChange, GenerationMetrics, InstalledItem, PromptAttachment, ReasoningMode, StoreItem, ToolCallProgress, UpdateInfo, WebviewMessage, WorkspaceFileEntry } from '../types';
 import { useI18n, applyThemeToRoot } from './i18n';
 import { DesktopInspector, DesktopProject, DesktopSidebar } from './DesktopChrome';
@@ -509,6 +510,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
     setShowHistory(false);
     setShowHeaderMenu(false);
   };
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = useState<
     | { kind: 'conversation'; id: string; title: string }
     | { kind: 'message'; role: 'user' | 'agent' | 'thinking'; content: string }
@@ -1411,6 +1413,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
         />
       )}
 
+      <ConfirmModal request={confirmRequest} cancelLabel={t('app.cancel')} onClose={() => setConfirmRequest(null)} />
       {deleteConfirmation && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDeleteConfirmation(null); }}>
           <div className="modal" role="dialog" aria-modal="true" aria-labelledby="delete-confirmation-title">
@@ -1517,7 +1520,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
                           onMessage({ type: 'user-message', content: prompt, mode, attachments: [] });
                         }}
                         onFork={() => onMessage({ type: 'message-action', action: 'fork', role: item.role as 'user' | 'agent' | 'thinking', content: item.content })}
-                        onRewind={() => onMessage({ type: 'message-action', action: 'rewind', role: item.role as 'user' | 'agent' | 'thinking', content: item.content })}
+                        onRewind={() => setConfirmRequest({ title: t('confirm.rewindTitle'), detail: t('confirm.rewindDetail'), confirmLabel: t('confirm.rewind'), onConfirm: () => onMessage({ type: 'message-action', action: 'rewind', role: item.role as 'user' | 'agent' | 'thinking', content: item.content }) })}
                         onDelete={() => setDeleteConfirmation({ kind: 'message', role: item.role as 'user' | 'agent' | 'thinking', content: item.content })}
                       />
                     </div>
@@ -1584,7 +1587,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
                 <span>{t('changes.filesChanged', { count: pendingModifiedFiles.length })}</span>
                 <span className="diff-stat"><b>+{modifiedTotals.added}</b><i>−{modifiedTotals.removed}</i></span>
               </button>
-              <button className="btn btn-quiet btn-small" onClick={() => decideAllModifiedFiles('undone')}><IconUndo size={13} />{t('changes.undoAll')}</button>
+              <button className="btn btn-quiet btn-small" onClick={() => setConfirmRequest({ title: t('confirm.undoAllTitle'), detail: t('confirm.undoAllDetail'), confirmLabel: t('changes.undoAll'), onConfirm: () => decideAllModifiedFiles('undone') })}><IconUndo size={13} />{t('changes.undoAll')}</button>
               <button className="btn btn-primary btn-small" onClick={() => decideAllModifiedFiles('kept')}><IconCheck size={13} />{t('changes.keepAll')}</button>
             </div>
             {!changesCollapsed && (
@@ -1838,7 +1841,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       projects={projects}
       activeWorking={isAgentWorking}
       onSwitchProject={(projectPath) => onMessage({ type: 'project-switch', path: projectPath })}
-      onRemoveProject={(projectPath) => onMessage({ type: 'project-remove', path: projectPath })}
+      onRemoveProject={(projectPath) => setConfirmRequest({ title: t('confirm.removeProjectTitle', { name: projectPath.split(/[\\/]/).filter(Boolean).pop() || projectPath }), detail: t('confirm.removeProjectDetail'), confirmLabel: t('settings.remove'), onConfirm: () => onMessage({ type: 'project-remove', path: projectPath }) })}
       onSearch={() => openConversationSearch()}
       onManageProjects={() => openConversationSearch('projects')}
     />
