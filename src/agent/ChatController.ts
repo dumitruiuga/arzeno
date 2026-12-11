@@ -595,6 +595,7 @@ export class ChatController {
       let children: fs.Dirent[];
       try { children = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const entry of children) {
+        if (entries.length >= 200) return;
         if (['node_modules', '.git', 'out', '.arzeno'].includes(entry.name)) continue;
         const fullPath = path.join(dir, entry.name);
         entries.push(path.relative(absolutePath, fullPath) + (entry.isDirectory() ? '/' : ''));
@@ -1865,6 +1866,7 @@ export class ChatController {
     const walk = (dir: string, depth: number) => {
       if (depth > 3 || entries.length >= 200) return;
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entries.length >= 200) return;
         if (entry.isDirectory() && isIgnoredDirectoryName(entry.name)) continue;
         const fullPath = path.join(dir, entry.name);
         entries.push(path.relative(folder, fullPath) + (entry.isDirectory() ? '/' : ''));
@@ -1877,9 +1879,16 @@ export class ChatController {
 
   /** Files and folders offered by @-mentions and the workspace search. */
   private workspaceFilesRun: Promise<void> | undefined;
+  private workspaceFilesCache: { at: number; root: string | undefined; entries: WorkspaceFileEntry[] } | undefined;
 
   /** One index at a time: the window asks again on every reload and while typing, and a second walk must not start on top of the first. */
   private sendWorkspaceFiles(): Promise<void> {
+    // The @ picker asks again on every keystroke: a list built in the last few seconds is sent as it is.
+    const cached = this.workspaceFilesCache;
+    if (cached && Date.now() - cached.at < 8000 && cached.root === this.host.workspaceRoot()) {
+      this.postMessage({ type: 'workspace-files', entries: cached.entries });
+      return Promise.resolve();
+    }
     this.workspaceFilesRun ??= this.indexAndSendWorkspaceFiles().finally(() => { this.workspaceFilesRun = undefined; });
     return this.workspaceFilesRun;
   }
@@ -1935,6 +1944,7 @@ export class ChatController {
       }
     }
     const entries = Array.from(entryMap.values()).sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') || a.path.localeCompare(b.path));
+    this.workspaceFilesCache = { at: Date.now(), root: this.host.workspaceRoot(), entries };
     this.postMessage({ type: 'workspace-files', entries });
   }
 
