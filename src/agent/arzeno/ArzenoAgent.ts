@@ -14,6 +14,7 @@ import { ARZENO_CONCURRENCY_SAFE_TOOLS, ARZENO_READ_ONLY_TOOLS, ARZENO_TOOL_SCHE
 import { buildSystemPrompt, loadProjectInstructions } from './ArzenoSystemPrompt';
 import { BackgroundShellManager, describeShell, hasShellMetacharacters } from './ShellRunner';
 import { spillLargeOutput } from './ToolOutputSpill';
+import { compactToolOutput } from './OutputCompactor';
 import { hooksFor, runHooks } from './HookRunner';
 import { configureSandbox } from './Sandbox';
 
@@ -1053,6 +1054,12 @@ ${text}`;
       });
     } catch (error: any) {
       result = { success: false, output: '', error: error?.message || String(error) };
+    }
+
+    // Terminal noise (colour codes, progress redraws, repeated lines) is removed first, so less is spilled and kept.
+    if (this.settings.compactToolOutput !== false) {
+      if (result.success) result = { ...result, output: compactToolOutput(call.name, result.output) };
+      else if (result.error) result = { ...result, error: compactToolOutput(call.name, result.error) };
     }
 
     // A very long result is saved to a file and replaced by its start and end, with the path to read the rest from.

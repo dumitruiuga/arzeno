@@ -414,3 +414,12 @@ describe('deferred MCP tools', () => {
     expect(calls.length).toBe(3);
   });
 });
+
+describe('terminal output compaction', () => {
+  it('removes colour codes, progress redraws, blank runs and repeated lines from terminal tools only', async () => {
+    const { compactToolOutput } = await import('../src/agent/arzeno/OutputCompactor');
+    const raw = '\u001b[32mok\u001b[0m   \n10%\r50%\r100%\n\n\n\nwarn\nwarn\nwarn\nwarn\nend';
+    expect(compactToolOutput('run_terminal', raw)).toBe('ok\n100%\n\nwarn\n[previous line repeated 3 more times]\nend');
+    expect(compactToolOutput('read_file', raw)).toBe(raw);
+  });
+});

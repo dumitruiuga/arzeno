@@ -147,6 +147,8 @@ export interface AppSettings {
   toolTimeoutSeconds?: number;
   /** Tool output longer than this many characters is saved to a file and replaced by its start, end and the file's path (0 = never). */
   spillThresholdChars?: number;
+  /** Strip colour codes, progress redraws and repeated lines from terminal output before it enters the conversation (default on). */
+  compactToolOutput?: boolean;
 }
 
 /**
@@ -206,6 +208,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lspServers: {},
   sandbox: 'off',
   toolTimeoutSeconds: 600,
-  spillThresholdChars: 30000
+  spillThresholdChars: 30000,
+  compactToolOutput: true
 };
 
