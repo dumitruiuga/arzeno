@@ -116,7 +116,7 @@ export async function main(argv: string[]): Promise<number> {
   // The app learns which reasoning levels the model's template accepts before the first request; so does the CLI.
   const provider = ProviderFactory.createProvider(settings);
   if (provider instanceof OpenAICompatibleProvider && !provider.knownEfforts()) await provider.detectEfforts().catch(() => false);
-  const agent = new ArzenoAgent(parsed.cwd, settings, [], [], { hostName: 'the Arzeno command line', provider });
+  const agent = new ArzenoAgent(parsed.cwd, settings, [], [], { hostName: 'the Arzeno command line', provider, onSensitiveNotice: (message) => process.stderr.write(`${message}\n`) });
   process.once('SIGINT', () => agent.stop());
   let failed = false;
   let lastAnswer = '';

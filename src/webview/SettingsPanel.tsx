@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { LANGUAGE_OPTIONS, useI18n } from './i18n';
-import { guessVisionFromName, InstalledItem, StoreItem, AppSettings, ProviderConfig, McpServerConfig, PermissionRule, ProviderType, ReasoningMode, UpdateInfo } from '../types';
+import { IconX } from './Icons';
+import { DEFAULT_REDACTION, REDACTION_CATEGORIES, RedactionCategory, RedactionConfig } from '../types/settings';
+import { guessVisionFromName, InstalledItem, StoreItem, AppSettings, ProviderConfig, McpServerConfig, PermissionRule, ProviderType, ReasoningMode, SandboxMode, UpdateInfo, WebSearchConfig, WebSearchProvider } from '../types';
 
 type SettingsData = AppSettings;
 
@@ -37,6 +39,56 @@ const withStandardProviderUrls = (value: SettingsData): SettingsData => ({
     baseUrl: provider.baseUrl || STANDARD_PROVIDER_URLS[provider.type] || provider.baseUrl
   }))
 });
+
+/** Ready-made values the user can load into a field and then edit. */
+interface SettingExample { label: string; value: string }
+
+const HOOK_EXAMPLES: SettingExample[] = [
+  { label: 'Block dangerous commands', value: JSON.stringify({ PreToolUse: [{ matcher: 'run_terminal', command: "node -e \"let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{if(/rm -rf|git push --force|DROP TABLE/i.test(s)){console.error('Blocked: dangerous command');process.exit(2)}})\"", timeout: 10 }] }, null, 2) },
+  { label: 'Format after edits', value: JSON.stringify({ PostToolUse: [{ matcher: 'edit_file|write_file|multi_replace_string_in_file', command: 'npx prettier --write .', timeout: 60 }] }, null, 2) },
+  { label: 'Run tests when the agent stops', value: JSON.stringify({ Stop: [{ command: 'npm test --silent', timeout: 300 }] }, null, 2) }
+];
+
+const LSP_EXAMPLES: SettingExample[] = [
+  { label: 'C# (csharp-ls)', value: JSON.stringify({ csharp: { command: 'csharp-ls', extensions: ['.cs'], languageId: 'csharp' } }, null, 2) },
+  { label: 'C / C++ (clangd)', value: JSON.stringify({ clangd: { command: 'clangd', extensions: ['.c', '.h', '.cpp', '.hpp'] } }, null, 2) },
+  { label: 'PHP (intelephense)', value: JSON.stringify({ php: { command: 'intelephense', args: ['--stdio'], extensions: ['.php'], languageId: 'php' } }, null, 2) }
+];
+
+const REDACTION_EXAMPLES: SettingExample[] = [
+  { label: 'Client or company name', value: 'ClientCorp' },
+  { label: 'Internal servers (srv-12)', value: '/srv-\\d+/' },
+  { label: 'Internal addresses (10.x.x.x)', value: '/\\b10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\b/' },
+  { label: 'Customer ids (CUST-000123)', value: '/CUST-\\d{6}/' }
+];
+
+/** Buttons that load an example into a field; it stays editable. */
+const Examples: React.FC<{ title: string; items: SettingExample[]; onPick: (value: string) => void }> = ({ title, items, onPick }) => (
+  <div className="settings-examples">
+    <small>{title}</small>
+    {items.map((item) => <button key={item.label} type="button" className="settings-chip" title={item.value} onClick={() => onPick(item.value)}>{item.label}</button>)}
+  </div>
+);
+
+/** A JSON editor for a setting too structured for a form (hooks, language servers): only valid JSON is applied. */
+const JsonSetting: React.FC<{ label: string; hint: string; invalid: string; value: any; examples: SettingExample[]; examplesTitle: string; onValid: (value: any) => void }> = ({ label, hint, invalid, value, examples, examplesTitle, onValid }) => {
+  const [text, setText] = useState(() => JSON.stringify(value, null, 2));
+  const [error, setError] = useState(false);
+  const change = (next: string) => {
+    setText(next);
+    try { onValid(JSON.parse(next || '{}')); setError(false); } catch { setError(true); }
+  };
+  return (
+    <div className="settings-json-field">
+      <label className="text-xs block">
+        {label}
+        <textarea className="settings-field settings-json" rows={6} spellCheck={false} value={text} onChange={(event) => change(event.target.value)} />
+      </label>
+      <small className={`setting-hint setting-hint-block${error ? ' setting-error' : ''}`}>{error ? invalid : hint}</small>
+      <Examples title={examplesTitle} items={examples} onPick={change} />
+    </div>
+  );
+};
 
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, providerModels, storeItems, installedItems = [], providerStatus = {}, storeUpdates = {}, storeStatus, updateInfo, onMessage, onClose }) => {
   const { lang, setLang, t } = useI18n();
@@ -195,8 +247,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
     }));
   };
 
+  const redaction: RedactionConfig = { ...DEFAULT_REDACTION, ...settings.redaction, categories: { ...DEFAULT_REDACTION.categories, ...(settings.redaction?.categories || {}) }, customPatterns: settings.redaction?.customPatterns || [] };
+  const setRedaction = (patch: Partial<RedactionConfig>) => setSettings((prev) => ({ ...prev, redaction: { ...redaction, ...patch } }));
+
   const applySettings = () => {
-    onMessage({ type: 'settings-change', settings });
+    onMessage({ type: 'settings-change', settings: { ...settings, redaction: { ...redaction, customPatterns: redaction.customPatterns.map((line) => line.trim()).filter(Boolean) } } });
     onClose();
   };
 
@@ -204,8 +259,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
     <div className="settings-panel">
       <div className="settings-title">
         <span>{t('settings.title')}</span>
-        <button onClick={onClose} className="settings-button">
-          {t('settings.close')}
+        <button type="button" onClick={onClose} className="icon-btn" title={t('settings.close')} aria-label={t('settings.close')}>
+          <IconX size={14} />
         </button>
       </div>
 
@@ -669,6 +724,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
           </button>
         </div>
 
+        <div className="settings-group">
+          <div className="settings-group-title"><strong>{t('settings.groupExecution')}</strong><small>{t('settings.groupExecutionHint')}</small></div>
         <label className="text-xs block">
           {t('settings.maxIterations')}
           <input
@@ -686,6 +743,57 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
           />
         </label>
 
+        <label className="text-xs block">
+          {t('settings.timeout')}
+          <input
+            type="number"
+            className="settings-field"
+            value={settings.timeoutSeconds}
+            onChange={(e) =>
+              setSettings((prev) => ({
+                ...prev,
+                timeoutSeconds: parseInt(e.target.value, 10) || 30
+              }))
+            }
+          />
+        </label>
+
+        <label className="text-xs block">
+          {t('settings.toolTimeout')}
+          <input type="number" className="settings-field" min="0" max="86400" value={settings.toolTimeoutSeconds ?? 600} onChange={(e) => setSettings((prev) => ({ ...prev, toolTimeoutSeconds: Math.min(86400, Math.max(0, parseInt(e.target.value, 10) || 0)) }))} />
+          <small className="setting-hint setting-hint-block">{t('settings.toolTimeoutHint')}</small>
+        </label>
+
+        <label className="text-xs flex items-center space-x-2 cursor-pointer">
+          <input
+            type="checkbox"
+            className="bg-[#171717]"
+            checked={settings.autoApplyEdits}
+            onChange={(e) =>
+              setSettings((prev) => ({ ...prev, autoApplyEdits: e.target.checked }))
+            }
+          />
+          {t('settings.autoApplyEdits')}
+        </label>
+
+        <label className="text-xs flex items-center space-x-2 cursor-pointer">
+          <input type="checkbox" checked={Boolean(settings.autoApproveTools)} onChange={(e) => setSettings((prev) => ({ ...prev, autoApproveTools: e.target.checked }))} />
+          {t('settings.autoApproveTools')}
+        </label>
+
+        <label className="text-xs block">
+          {t('settings.sandbox')}
+          <select className="settings-field" value={settings.sandbox || 'off'} onChange={(e) => setSettings((prev) => ({ ...prev, sandbox: e.target.value as SandboxMode }))}>
+            <option value="off">{t('settings.sandboxOff')}</option>
+            <option value="workspace-write">{t('settings.sandboxWorkspace')}</option>
+            <option value="read-only">{t('settings.sandboxReadOnly')}</option>
+          </select>
+          <small className="setting-hint setting-hint-block">{t('settings.sandboxHint')}</small>
+        </label>
+        </div>
+
+        <div className="settings-group">
+          <div className="settings-group-title"><strong>{t('settings.groupContext')}</strong><small>{t('settings.groupContextHint')}</small></div>
         <label className="text-xs block">
           {t('settings.fallbackContext')}
           <input
@@ -721,20 +829,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
         </label>
 
         <label className="text-xs block">
-          {t('settings.timeout')}
-          <input
-            type="number"
-            className="settings-field"
-            value={settings.timeoutSeconds}
-            onChange={(e) =>
-              setSettings((prev) => ({
-                ...prev,
-                timeoutSeconds: parseInt(e.target.value, 10) || 30
-              }))
-            }
-          />
+          {t('settings.spillThreshold')}
+          <input type="number" className="settings-field" min="0" max="1000000" value={settings.spillThresholdChars ?? 30000} onChange={(e) => setSettings((prev) => ({ ...prev, spillThresholdChars: Math.min(1000000, Math.max(0, parseInt(e.target.value, 10) || 0)) }))} />
+          <small className="setting-hint setting-hint-block">{t('settings.spillThresholdHint')}</small>
         </label>
 
+        <label className="text-xs flex items-center space-x-2 cursor-pointer">
+          <input type="checkbox" checked={settings.compactToolOutput !== false} onChange={(e) => setSettings((prev) => ({ ...prev, compactToolOutput: e.target.checked }))} />
+          {t('settings.compactToolOutput')}
+        </label>
+        <small className="setting-hint setting-hint-block">{t('settings.compactToolOutputHint')}</small>
+        </div>
+
+        <div className="settings-group">
+          <div className="settings-group-title"><strong>{t('settings.groupModel')}</strong><small>{t('settings.groupModelHint')}</small></div>
         <label className="text-xs block">
           {t('settings.temperature')} <span className="setting-value">{settings.temperature.toFixed(2)}</span>
           <input
@@ -779,18 +887,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
         <label className="text-xs flex items-center space-x-2 cursor-pointer">
           <input
             type="checkbox"
-            className="bg-[#171717]"
-            checked={settings.autoApplyEdits}
-            onChange={(e) =>
-              setSettings((prev) => ({ ...prev, autoApplyEdits: e.target.checked }))
-            }
-          />
-          {t('settings.autoApplyEdits')}
-        </label>
-
-        <label className="text-xs flex items-center space-x-2 cursor-pointer">
-          <input
-            type="checkbox"
             checked={settings.streamResponses}
             onChange={(e) =>
               setSettings((prev) => ({ ...prev, streamResponses: e.target.checked }))
@@ -798,7 +894,66 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
           />
           {t('settings.streamResponses')}
         </label>
+        </div>
 
+        <div className="settings-group">
+          <div className="settings-group-title"><strong>{t('settings.groupSearch')}</strong><small>{t('settings.groupSearchHint')}</small></div>
+        <label className="text-xs block">
+          {t('settings.searchProvider')}
+          <select className="settings-field" value={settings.webSearch?.provider || 'duckduckgo'} onChange={(e) => setSettings((prev) => ({ ...prev, webSearch: { ...prev.webSearch, provider: e.target.value as WebSearchProvider } }))}>
+            <option value="duckduckgo">DuckDuckGo</option>
+            <option value="searxng">SearXNG</option>
+            <option value="brave">Brave</option>
+            <option value="tavily">Tavily</option>
+          </select>
+        </label>
+        {settings.webSearch?.provider === 'searxng' && (
+          <label className="text-xs block">
+            {t('settings.searxngUrl')}
+            <input className="settings-field" value={settings.webSearch.url || ''} placeholder="https://searx.example.org" onChange={(e) => setSettings((prev) => ({ ...prev, webSearch: { ...(prev.webSearch as WebSearchConfig), url: e.target.value } }))} />
+          </label>
+        )}
+        {(settings.webSearch?.provider === 'brave' || settings.webSearch?.provider === 'tavily') && (
+          <label className="text-xs block">
+            {t('settings.searchKeyEnv')}
+            <input className="settings-field" value={settings.webSearch.apiKeyEnv || ''} placeholder={settings.webSearch.provider === 'brave' ? 'BRAVE_API_KEY' : 'TAVILY_API_KEY'} onChange={(e) => setSettings((prev) => ({ ...prev, webSearch: { ...(prev.webSearch as WebSearchConfig), apiKeyEnv: e.target.value } }))} />
+            <small className="setting-hint setting-hint-block">{t('settings.searchKeyEnvHint')}</small>
+          </label>
+        )}
+        </div>
+
+        <div className="settings-group">
+          <div className="settings-group-title"><strong>{t('settings.groupPrivacy')}</strong><small>{t('settings.groupPrivacyHint')}</small></div>
+          <label className="text-xs flex items-center space-x-2 cursor-pointer">
+            <input type="checkbox" checked={redaction.enabled} onChange={(e) => setRedaction({ enabled: e.target.checked })} />
+            {t('settings.redactionEnabled')}
+          </label>
+          <label className="text-xs flex items-center space-x-2 cursor-pointer">
+            <input type="checkbox" checked={redaction.externalOnly} disabled={!redaction.enabled} onChange={(e) => setRedaction({ externalOnly: e.target.checked })} />
+            {t('settings.redactionExternalOnly')}
+          </label>
+          <small className="setting-hint setting-hint-block">{t('settings.redactionExternalOnlyHint')}</small>
+          <div className="settings-checks">
+            {REDACTION_CATEGORIES.map((category) => (
+              <label key={category} className="text-xs flex items-center space-x-2 cursor-pointer">
+                <input type="checkbox" checked={redaction.categories[category]} disabled={!redaction.enabled} onChange={(e) => setRedaction({ categories: { ...redaction.categories, [category]: e.target.checked } })} />
+                {t(`settings.redaction.${category}`)}
+              </label>
+            ))}
+          </div>
+          <label className="text-xs block">
+            {t('settings.redactionCustom')}
+            <textarea className="settings-field settings-json" rows={4} spellCheck={false} disabled={!redaction.enabled} value={redaction.customPatterns.join('\n')} placeholder="ClientCorp&#10;/srv-\d+/" onChange={(e) => setRedaction({ customPatterns: e.target.value.split('\n') })} />
+          </label>
+          <small className="setting-hint setting-hint-block">{t('settings.redactionCustomHint')}</small>
+          <Examples title={t('settings.examplesAdd')} items={REDACTION_EXAMPLES} onPick={(value) => setRedaction({ customPatterns: [...redaction.customPatterns.filter((line) => line.trim() && line !== value), value] })} />
+        </div>
+
+        <div className="settings-group">
+          <div className="settings-group-title"><strong>{t('settings.groupAdvanced')}</strong><small>{t('settings.groupAdvancedHint')}</small></div>
+        <JsonSetting label={t('settings.hooksJson')} hint={t('settings.hooksJsonHint')} invalid={t('settings.jsonInvalid')} examples={HOOK_EXAMPLES} examplesTitle={t('settings.examples')} value={settings.hooks || {}} onValid={(value) => setSettings((prev) => ({ ...prev, hooks: value }))} />
+        <JsonSetting label={t('settings.lspJson')} hint={t('settings.lspJsonHint')} invalid={t('settings.jsonInvalid')} examples={LSP_EXAMPLES} examplesTitle={t('settings.examples')} value={settings.lspServers || {}} onValid={(value) => setSettings((prev) => ({ ...prev, lspServers: value }))} />
+        </div>
       </section>
 
       {/* Save */}

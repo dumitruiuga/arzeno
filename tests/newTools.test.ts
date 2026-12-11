@@ -423,3 +423,92 @@ describe('terminal output compaction', () => {
     expect(compactToolOutput('read_file', raw)).toBe(raw);
   });
 });
+
+describe('redaction', () => {
+  const config = async (overrides: Record<string, boolean> = {}, custom: string[] = []) => {
+    const { DEFAULT_REDACTION } = await import('../src/types');
+    return { ...DEFAULT_REDACTION, customPatterns: custom, categories: { ...DEFAULT_REDACTION.categories, ...overrides } };
+  };
+
+  it('hides keys, tokens and passwords, and puts them back for tools', async () => {
+    const { Redactor } = await import('../src/agent/arzeno/Redactor');
+    const redactor = new Redactor(await config(), root);
+    const key = 'sk-abcdefghijklmnopqrstuvwxyz123456';
+    const text = `use ${key} and postgres://admin:hunter2pass@db.local/app and token = "ab12cd34ef56"`;
+    const masked = redactor.mask(text, 'your message');
+    expect(masked).not.toContain(key);
+    expect(masked).not.toContain('hunter2pass');
+    expect(masked).not.toContain('ab12cd34ef56');
+    expect(masked).toContain('[REDACTED_API_KEYS_1]');
+    expect(redactor.mask(text)).toBe(masked);
+    expect(redactor.unmask(masked)).toBe(text);
+    const notice = redactor.takeNotice()!;
+    expect(notice).toMatch(/2 API keys/);
+    expect(notice).toMatch(/1 password in a connection string/);
+    expect(notice).toMatch(/your message/);
+    expect(redactor.takeNotice()).toBeUndefined();
+  });
+
+  it('leaves code that only names a secret, and personal data unless asked', async () => {
+    const { Redactor } = await import('../src/agent/arzeno/Redactor');
+    const off = new Redactor(await config(), root);
+    const code = 'password = loadPassword(); token: process.env.TOKEN; mail ana@example.com';
+    expect(off.mask(code)).toBe(code);
+    const on = new Redactor(await config({ email: true, iban: true, cnp: true, card: true }), root);
+    const out = on.mask('ana@example.com RO49AAAA1B31007593840000 1800101221144 4111 1111 1111 1111 1234567890123');
+    expect(out).not.toMatch(/ana@example|RO49AAAA|1800101221144|4111/);
+    expect(out).toContain('1234567890123');
+  });
+
+  it('hides values from .env files and custom entries', async () => {
+    fs.writeFileSync(path.join(root, '.env'), 'DB_PASSWORD=correct-horse-battery\nPORT=3000\n');
+    const { Redactor } = await import('../src/agent/arzeno/Redactor');
+    const redactor = new Redactor(await config({}, ['ClientCorp', '/srv-\\d+/']), root);
+    const out = redactor.mask('pw correct-horse-battery for clientcorp on srv-42, port 3000');
+    expect(out).not.toMatch(/correct-horse|clientcorp|srv-42/i);
+    expect(out).toContain('3000');
+  });
+
+  it('masks a request, restores the reply and its tool arguments, and skips local endpoints', async () => {
+    const { withRedaction, isLocalEndpoint } = await import('../src/agent/arzeno/Redactor');
+    expect(isLocalEndpoint('http://localhost:8080/v1')).toBe(true);
+    expect(isLocalEndpoint('http://192.168.1.5:8080/v1')).toBe(true);
+    expect(isLocalEndpoint('https://api.openai.com/v1')).toBe(false);
+    let seen = '';
+    const inner: any = {
+      providerName: 'x', modelId: 'm',
+      async invokeAsync(request: any) {
+        seen = JSON.stringify(request.messages);
+        const placeholder = /\[REDACTED_API_KEYS_1\]/.exec(seen)![0];
+        return { content: `ok ${placeholder}`, tool_calls: [{ id: '1', name: 'run_terminal', parameters: { command: `curl -H "k: ${placeholder}"` } }], stop_reason: 'stop' };
+      },
+      testConnectionAsync: async () => true, listModelsAsync: async () => []
+    };
+    const notices: string[] = [];
+    const key = 'sk-abcdefghijklmnopqrstuvwxyz123456';
+    const wrapped = withRedaction(inner, undefined, 'https://api.openai.com/v1', root, (message) => notices.push(message));
+    const response = await wrapped.invokeAsync({ messages: [{ role: 'user', content: `key ${key}` }] } as any);
+    expect(seen).not.toContain(key);
+    expect(response.content).toBe(`ok ${key}`);
+    expect(response.tool_calls[0].parameters.command).toContain(key);
+    expect(notices).toHaveLength(1);
+    expect(withRedaction(inner, undefined, 'http://localhost:11434/v1', root, () => undefined)).toBe(inner);
+  });
+});
+
+describe('redaction of random-looking strings', () => {
+  it('hides a long mixed token but not hashes, ids or long names', async () => {
+    const { Redactor } = await import('../src/agent/arzeno/Redactor');
+    const { DEFAULT_REDACTION } = await import('../src/types');
+    const redactor = new Redactor(DEFAULT_REDACTION, root);
+    const token = '9ft1KjlhyI3oGY91wkaskhRvGQTvtzXL6HkL2g0COAE66i1BkrzGQ1Jz0TBGKy3R';
+    const sha = 'da39a3ee5e6b4b0d3255bfef95601890afd80709';
+    const uuid = '123e4567-e89b-12d3-a456-426614174000';
+    const name = 'getUserSubscriptionPaymentMethodConfigurationFactory';
+    const out = redactor.mask(`${token} ${sha} ${uuid} ${name} /usr/local/lib/node_modules/some-package-name-here/index.js`);
+    expect(out).not.toContain(token);
+    expect(out).toContain('[REDACTED_ENTROPY_1]');
+    for (const keep of [sha, uuid, name, '/usr/local/lib/node_modules/some-package-name-here/index.js']) expect(out).toContain(keep);
+    expect(redactor.maskQuiet(`again ${token}`)).toContain('[REDACTED_ENTROPY_1]');
+  });
+});

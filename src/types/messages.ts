@@ -96,7 +96,7 @@ export type ExtensionMessage =
   | { type: 'workspace-files'; entries: WorkspaceFileEntry[] }
   | { type: 'file-change'; change: FileChange }
   | { type: 'context-info'; usedTokens: number; maxTokens: number; reservedTokens: number; messagesTokens: number; toolTokens: number; systemTokens: number; vision?: boolean; reasoningLevels?: ReasoningMode[] }
-  | { type: 'context-snapshot'; content: string; agent?: string; running?: boolean; stats?: { usedTokens: number; maxTokens: number; reservedTokens: number; messagesTokens: number; toolTokens: number; systemTokens: number } }
+  | { type: 'context-snapshot'; content: string; agent?: string; running?: boolean; redacting?: boolean; stats?: { usedTokens: number; maxTokens: number; reservedTokens: number; messagesTokens: number; toolTokens: number; systemTokens: number } }
   | { type: 'ready' }
   | { type: 'host-info'; kind: 'vscode' | 'desktop' | 'web'; workspace?: string }
   | { type: 'background-tasks'; shells: BackgroundShellInfo[] }
@@ -132,7 +132,7 @@ export type WebviewMessage =
   | { type: 'open-diff'; change: FileChange }
   | { type: 'stop-agent' }
   | { type: 'compress-context' }
-  | { type: 'context-snapshot-request'; agent?: string }
+  | { type: 'context-snapshot-request'; agent?: string; masked?: boolean }
   | { type: 'background-tasks-request' }
   | { type: 'background-shell-kill'; id: string }
   | { type: 'approve'; id: string; scope?: 'once' | 'session'; scopeKey?: string }

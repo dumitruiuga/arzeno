@@ -2,8 +2,22 @@ import { AppSettings, ProviderConfig } from '../types';
 import { IModelProvider } from './IModelProvider';
 import { OpenAICompatibleProvider } from './OpenAICompatibleProvider';
 import { OpenRouterProvider } from './OpenRouterProvider';
+import { withRedaction } from '../agent/arzeno/Redactor';
 
 export class ProviderFactory {
+  /** The address the active provider is reached at, with each type's standard address when none is set. */
+  static baseUrlOf(settings: AppSettings): string {
+    const config = settings.providers.find((p) => p.id === settings.activeProviderId) ?? settings.providers[0];
+    if (!config) return 'http://localhost:11434/v1';
+    if (config.baseUrl) return config.baseUrl;
+    return config.type === 'OpenAICompatible' ? 'http://localhost:11434/v1' : 'https://external.invalid/v1';
+  }
+
+  /** The active provider with sensitive values masked (when the Redaction setting applies to its address). */
+  static createGuarded(settings: AppSettings, projectRoot: string, onNotice: (message: string) => void): IModelProvider {
+    return withRedaction(ProviderFactory.createProvider(settings), settings.redaction, ProviderFactory.baseUrlOf(settings), projectRoot, onNotice);
+  }
+
   static createProvider(settings: AppSettings): IModelProvider {
     const active = settings.providers.find((p) => p.id === settings.activeProviderId);
     const config: ProviderConfig = active ?? settings.providers[0] ?? {

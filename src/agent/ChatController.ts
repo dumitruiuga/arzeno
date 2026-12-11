@@ -22,6 +22,7 @@ import { AgentStore } from './AgentStore';
 import { InstallScope, installFromPath, listInstalled, removeInstalled } from './LocalInstaller';
 import { PermissionRulesStore } from '../tools/PermissionRulesStore';
 import { ProviderFactory } from '../providers/ProviderFactory';
+import { IModelProvider } from '../providers/IModelProvider';
 import { isIgnoredDirectoryName, isIgnoredWorkspacePath } from '../utils/WorkspaceFilters';
 import { readAttachment, readAttachmentFile } from './attachments/DocumentReader';
 import { getBrowser } from './browser/BrowserSession';
@@ -230,6 +231,7 @@ export class ChatController {
       additionalTools: mcpTools.length > 0 ? mcpTools : undefined,
       additionalToolExecutor: mcpTools.length > 0 ? (toolCall) => this.mcpBridge.executeTool(toolCall) : undefined,
       conversationId,
+      onSensitiveNotice: (message) => this.notifySensitive(message),
       hostName: HOST_NAMES[this.host.kind],
       reservedPorts: this.host.reservedPorts?.(),
       otherProjects: () => (this.host.listProjects?.() || []).filter((project) => !project.active).map(({ name, path: projectPath }) => ({ name, path: projectPath }))
@@ -668,13 +670,14 @@ export class ChatController {
         break;
       case 'context-snapshot-request': {
         if (!message.agent) {
-          this.postMessage({ type: 'context-snapshot', content: this.agent.getContextSnapshot() });
+          const snapshot = this.agent.getContextSnapshot();
+          this.postMessage({ type: 'context-snapshot', content: message.masked ? this.agent.maskForView(snapshot) : snapshot, redacting: this.agent.isRedacting() });
           break;
         }
         // A sub-agent's own context (same viewer, its own token counts).
         const sub = this.agent.getSubagentContext(message.agent);
         this.postMessage(sub
-          ? { type: 'context-snapshot', agent: message.agent, content: sub.snapshot, running: sub.running, stats: { ...sub.stats, maxTokens: sub.maxTokens, reservedTokens: 4096, usedTokens: sub.stats.messagesTokens + sub.stats.toolTokens + sub.stats.systemTokens } }
+          ? { type: 'context-snapshot', agent: message.agent, content: message.masked ? this.agent.maskForView(sub.snapshot) : sub.snapshot, redacting: this.agent.isRedacting(), running: sub.running, stats: { ...sub.stats, maxTokens: sub.maxTokens, reservedTokens: 4096, usedTokens: sub.stats.messagesTokens + sub.stats.toolTokens + sub.stats.systemTokens } }
           : { type: 'context-snapshot', agent: message.agent, content: 'The context of this sub-agent is no longer available: it is kept only while the app runs and the conversation is open.' });
         break;
       }
@@ -1617,6 +1620,21 @@ export class ChatController {
     });
   }
 
+  /** The active provider with sensitive values masked, for the helper calls (commit message, title, suggestions). */
+  private guardedProvider(): IModelProvider {
+    return ProviderFactory.createGuarded(this.settings, this.getProjectRoot(), (message) => this.notifySensitive(message));
+  }
+
+  private lastSensitiveNotice = { text: '', at: 0 };
+
+  /** The run and its helper calls (suggestions, title) each find the same values: tell the user once. */
+  private notifySensitive(message: string): void {
+    const now = Date.now();
+    if (message === this.lastSensitiveNotice.text && now - this.lastSensitiveNotice.at < 60000) return;
+    this.lastSensitiveNotice = { text: message, at: now };
+    this.host.notify('warning', message);
+  }
+
   /** The active model's provider when it is one that can learn the reasoning levels its template accepts. */
   private activeModelProvider(): OpenAICompatibleProvider | undefined {
     if (this.settings.providers.length === 0) return undefined;
@@ -1980,7 +1998,7 @@ export class ChatController {
 
   /** A commit message for the given changes, written with the active model (the Git panel's Suggest button). */
   async suggestCommitMessage(changes: string): Promise<string> {
-    const provider = ProviderFactory.createProvider(this.settings);
+    const provider = this.guardedProvider();
     const response = await provider.invokeAsync({
       messages: [
         {
@@ -2006,7 +2024,7 @@ export class ChatController {
       // A run the user stopped asks for nothing more: no model call, no suggestions.
       if (recent[recent.length - 1].content === 'Stopped by user.') return;
       const transcript = recent.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 1500)}`).join('\n\n');
-      const provider = ProviderFactory.createProvider(this.settings);
+      const provider = this.guardedProvider();
       const response = await provider.invokeAsync({
         messages: [
           {
@@ -2041,7 +2059,7 @@ export class ChatController {
     const prompt = String(content || '').trim();
     if (!prompt) return;
     try {
-      const provider = ProviderFactory.createProvider(this.settings);
+      const provider = this.guardedProvider();
       const response = await provider.invokeAsync({
         messages: [
           {

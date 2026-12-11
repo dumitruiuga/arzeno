@@ -15,6 +15,7 @@ import { buildSystemPrompt, loadProjectInstructions } from './ArzenoSystemPrompt
 import { BackgroundShellManager, describeShell, hasShellMetacharacters } from './ShellRunner';
 import { spillLargeOutput } from './ToolOutputSpill';
 import { compactToolOutput } from './OutputCompactor';
+import { RedactingProvider, withRedaction } from './Redactor';
 import { hooksFor, runHooks } from './HookRunner';
 import { configureSandbox } from './Sandbox';
 
@@ -92,6 +93,7 @@ export class ArzenoAgent {
   private readonly projectRoot: string;
   private settings: AppSettings;
   private readonly provider: IModelProvider;
+  private readonly onSensitiveNotice?: (message: string) => void;
   private readonly executor: ArzenoToolExecutor;
   private readonly additionalTools: ToolDefinition[];
   /** Deferred MCP tools the model has found with tool_search in this run. */
@@ -178,7 +180,8 @@ export class ArzenoAgent {
     this.shellOwner = options.shellOwner || options.conversationId || `agent-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     this.subagentType = options.subagentType;
     this.reservedPorts = options.reservedPorts || [];
-    this.provider = options.provider || ProviderFactory.createProvider(settings);
+    this.onSensitiveNotice = options.onSensitiveNotice;
+    this.provider = withRedaction(options.provider || ProviderFactory.createProvider(settings), settings.redaction, ProviderFactory.baseUrlOf(settings), this.projectRoot, options.onSensitiveNotice || (() => undefined));
     const builtInNames = new Set(ARZENO_TOOL_SCHEMAS.map((tool) => tool.name));
     this.additionalTools = (options.additionalTools || []).filter((tool) => !builtInNames.has(tool.name));
     this.additionalToolExecutor = options.additionalToolExecutor;
@@ -1352,6 +1355,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
     const label = subagentLabel(call);
     const child = new ArzenoAgent(this.projectRoot, { ...this.settings, streamResponses: false }, [], [], {
       provider: this.provider,
+      onSensitiveNotice: this.onSensitiveNotice,
       hostName: this.hostName,
       otherProjects: this.otherProjects,
       shellOwner: this.shellOwner,
@@ -1733,6 +1737,16 @@ ${source}
     const child = this.subagentsByLabel.get(label);
     if (!child) return undefined;
     return { snapshot: child.getContextSnapshot(), stats: child.getContextStats(), maxTokens: child.getContextWindow(), running: this.activeChildren.has(child) };
+  }
+
+  /** Whether what leaves for the model is masked (see the Redaction setting and the provider's address). */
+  isRedacting(): boolean {
+    return this.provider instanceof RedactingProvider;
+  }
+
+  /** The text as the model receives it: sensitive values replaced by their placeholders. */
+  maskForView(text: string): string {
+    return this.provider instanceof RedactingProvider ? this.provider.maskText(text) : text;
   }
 
   /** Everything the model receives, in order, plus the reply being generated right now. */

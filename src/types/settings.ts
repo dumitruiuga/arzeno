@@ -123,6 +123,27 @@ export interface LspServerConfig {
 /** How shell commands are confined: 'off' runs them as the user; the others need bubblewrap (Linux, the Docker server). */
 export type SandboxMode = 'off' | 'workspace-write' | 'read-only';
 
+/** What to look for. Secrets are on by default; personal data is opt-in because masking it can break a task. */
+export interface RedactionConfig {
+  enabled: boolean;
+  /** Only mask what goes to providers outside this machine and its local network (default on). */
+  externalOnly: boolean;
+  categories: Record<RedactionCategory, boolean>;
+  /** Extra things to hide: plain text, or a regular expression written as /pattern/. */
+  customPatterns: string[];
+}
+
+export type RedactionCategory = 'apiKeys' | 'privateKeys' | 'connectionStrings' | 'envValues' | 'email' | 'phone' | 'iban' | 'cnp' | 'card' | 'entropy';
+
+export const REDACTION_CATEGORIES: RedactionCategory[] = ['apiKeys', 'privateKeys', 'connectionStrings', 'envValues', 'email', 'phone', 'iban', 'cnp', 'card', 'entropy'];
+
+export const DEFAULT_REDACTION: RedactionConfig = {
+  enabled: true,
+  externalOnly: true,
+  categories: { apiKeys: true, privateKeys: true, connectionStrings: true, envValues: true, email: false, phone: false, iban: false, cnp: false, card: false, entropy: true },
+  customPatterns: []
+};
+
 export interface AppSettings {
   activeProviderId: string;
   providers: ProviderConfig[];
@@ -149,6 +170,8 @@ export interface AppSettings {
   spillThresholdChars?: number;
   /** Strip colour codes, progress redraws and repeated lines from terminal output before it enters the conversation (default on). */
   compactToolOutput?: boolean;
+  /** Hides keys, tokens and personal data from the model (see Redactor). */
+  redaction?: RedactionConfig;
 }
 
 /**
@@ -209,6 +232,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sandbox: 'off',
   toolTimeoutSeconds: 600,
   spillThresholdChars: 30000,
-  compactToolOutput: true
+  compactToolOutput: true,
+  redaction: DEFAULT_REDACTION
 };
 

@@ -66,6 +66,8 @@ export interface ArzenoAgentOptions {
   shellOwner?: string;
   /** Ports the app's own server listens on (the web server): the agent must not start servers on them or open them. */
   reservedPorts?: number[];
+  /** Told when values were hidden from the model (keys, tokens, personal data), so the user knows what was not sent. */
+  onSensitiveNotice?: (message: string) => void;
 }
 
 /** Output budget for one model reply: a quarter of the context window, between 2K and 32K tokens. */

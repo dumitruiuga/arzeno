@@ -61,6 +61,7 @@ export function TopBar({ project, connection, username, view, onView, canSplit }
       <div className="aw-menu-wrap">
         <button className="btn btn-small btn-quiet" onClick={() => setMenu(!menu)} aria-expanded={menu}>{username || text('account')} ▾</button>
         {menu && <div className="aw-menu" onMouseLeave={() => setMenu(false)}>
+          {project && <button onClick={() => { setMenu(false); window.dispatchEvent(new CustomEvent('arzeno-open-settings')); }}>{text('settings')}</button>}
           <button onClick={() => { setMenu(false); setPassword(true); }}>{text('changePassword')}</button>
           <button onClick={() => void signOut(false)}>{text('signOut')}</button>
           <button onClick={() => void signOut(true)}>{text('signOutEverywhere')}</button>

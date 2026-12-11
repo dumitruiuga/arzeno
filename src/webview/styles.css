@@ -863,3 +863,23 @@ body.dragging-window, body.dragging-window * { cursor: grabbing !important; user
 .reasoning-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: var(--r-xs); background: var(--surface-3); color: var(--text-2); font-size: 10.5px; font-weight: 500; }
 .reasoning-badge-warn { background: color-mix(in srgb, var(--yellow) 16%, transparent); color: var(--yellow); }
 .reasoning-check { margin-left: auto; color: var(--accent); }
+
+.settings-group { margin: 0 0 12px; padding: 8px 10px 4px; border: 1px solid var(--border); border-radius: 6px; background: color-mix(in srgb, var(--bg) 55%, transparent); }
+.settings-group-title { margin: 0 0 6px; padding-bottom: 6px; border-bottom: 1px dashed var(--border); }
+.settings-group-title strong { display: block; color: var(--accent); font-size: 10px; letter-spacing: .05em; text-transform: uppercase; }
+.settings-group-title small { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; }
+.settings-json { min-height: 70px; font-family: "Cascadia Code", Consolas, monospace; resize: vertical; }
+.setting-error { color: var(--vscode-accent-red, #f14c4c); }
+.settings-checks { display: grid; grid-template-columns: 1fr; gap: 2px; margin: 6px 0; }
+
+.settings-panel textarea { display: block; width: 100%; margin-top: 4px; padding: 6px 7px; border: 1px solid var(--border); border-radius: 4px; outline: none; background: var(--input-bg); color: var(--text); font-size: 11px; line-height: 1.45; box-sizing: border-box; }
+.settings-panel textarea:focus { border-color: var(--accent); }
+.settings-panel label.flex { display: flex; align-items: center; gap: 8px; }
+.settings-panel input[type="checkbox"] { width: 14px; height: 14px; margin: 0; flex: 0 0 auto; accent-color: var(--accent); }
+.settings-json { min-height: 110px; tab-size: 2; white-space: pre; overflow: auto; }
+.settings-examples { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 4px 0 10px; }
+.settings-examples small { flex: 0 0 100%; color: var(--muted); font-size: 10px; }
+.settings-chip { padding: 3px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel-raised); color: var(--text); cursor: pointer; font-size: 10px; }
+.settings-chip:hover { border-color: var(--accent); color: var(--accent); }
+/* The settings title bar (with the close button) stays visible while the panel scrolls. */
+.settings-panel .settings-title { position: sticky; top: -12px; z-index: 5; margin: -12px -12px 10px; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--bg); box-shadow: 0 4px 10px rgb(0 0 0 / 18%); }

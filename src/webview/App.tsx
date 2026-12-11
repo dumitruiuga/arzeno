@@ -545,6 +545,8 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [popouts, setPopouts] = useState<Array<PopOut & { z: number }>>([]);
   const topZ = useRef(60);
   const [contextSnapshot, setContextSnapshot] = useState('');
+  const [contextMasked, setContextMasked] = useState(false);
+  const [contextRedacting, setContextRedacting] = useState(false);
   const [contextLive, setContextLive] = useState(true);
   /** Sub-agent whose context the panel shows (its card label); undefined for the main agent. */
   const [contextAgent, setContextAgent] = useState<string | undefined>(undefined);
@@ -606,10 +608,10 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
 
   useEffect(() => {
     if (!showContext || !contextLive) return;
-    const refreshContext = () => onMessage({ type: 'context-snapshot-request', agent: contextAgentRef.current });
+    const refreshContext = () => onMessage({ type: 'context-snapshot-request', agent: contextAgentRef.current, masked: contextMasked });
     const timer = window.setInterval(refreshContext, 5000);
     return () => window.clearInterval(timer);
-  }, [contextLive, onMessage, showContext]);
+  }, [contextLive, contextMasked, onMessage, showContext]);
 
   useEffect(() => {
     if (!previewImage && !previewText) return;
@@ -622,7 +624,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
 
   const refreshContextSnapshot = () => {
     setContextSnapshot('Loading current context...');
-    onMessage({ type: 'context-snapshot-request', agent: contextAgentRef.current });
+    onMessage({ type: 'context-snapshot-request', agent: contextAgentRef.current, masked: contextMasked });
   };
 
   const selectContextAgent = (agent: string | undefined) => {
@@ -630,6 +632,13 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
     setContextAgent(agent);
     setAgentContextStats(undefined);
   };
+
+  // The account menu of the web page asks for the settings panel.
+  useEffect(() => {
+    const open = () => { setShowSettings(true); setShowHistory(false); setShowContext(false); setShowHeaderMenu(false); };
+    window.addEventListener('arzeno-open-settings', open);
+    return () => window.removeEventListener('arzeno-open-settings', open);
+  }, []);
 
   const toggleContext = () => {
     if (showContext && !contextAgent) {
@@ -881,6 +890,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           // A late answer for the other agent (main vs a sub-agent) must not replace what the panel shows.
           if ((msg.agent || undefined) !== contextAgentRef.current) break;
           setContextSnapshot(msg.content || '(Context is empty.)');
+          setContextRedacting(Boolean(msg.redacting));
           if (msg.agent) setAgentContextStats(msg.stats);
           setShowContext(true);
           break;
@@ -1342,6 +1352,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
             <strong>{contextAgent ? t('context.agentTitle', { label: contextAgent }) : t('app.currentContext')}</strong>
             <div className="panel-actions">
               <IconButton label={t('app.refreshContext')} onClick={refreshContextSnapshot}><IconRefresh size={14} /></IconButton>
+              {contextRedacting && <button className={`pill-toggle${contextMasked ? ' pill-toggle-on' : ''}`} title={t('context.sentViewHint')} aria-pressed={contextMasked} onClick={() => { const next = !contextMasked; setContextMasked(next); setContextSnapshot('Loading current context...'); onMessage({ type: 'context-snapshot-request', agent: contextAgentRef.current, masked: next }); }}>{t('context.sentView')}</button>}
               <button className={`pill-toggle${contextLive ? ' pill-toggle-on' : ''}`} onClick={() => setContextLive((live) => !live)}>{contextLive ? t('app.stopLive') : t('app.startLive')}</button>
               <IconButton label={t('app.closeContext')} onClick={() => setShowContext(false)}><IconX size={14} /></IconButton>
             </div>
