@@ -1001,10 +1001,11 @@ ${text}`;
     }
 
     const signature = `${call.name}:${JSON.stringify(call.parameters)}`;
+    // The browser shows a page that changes between two identical calls (a screenshot returns the same text whatever the image): never a repeat.
     const previous = this.callCounts.get(signature);
     const shell = call.name === 'run_terminal';
     const repeatLimit = shell ? MAX_IDENTICAL_SHELL_CALLS : MAX_IDENTICAL_CALLS;
-    if (previous && previous.count >= repeatLimit - 1 && call.name !== 'shell_output' && (!shell || previous.generation === this.stateGeneration)) {
+    if (previous && previous.count >= repeatLimit - 1 && call.name !== 'shell_output' && call.name !== 'browser' && (!shell || previous.generation === this.stateGeneration)) {
       if (!this.isResultVisible(previous.toolCallId)) {
         // The earlier result was cleared by compaction, so the model cannot "use the earlier result": let it run again.
         this.callCounts.delete(signature);

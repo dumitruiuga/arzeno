@@ -1001,6 +1001,24 @@ describe('paths outside the workspace', () => {
   });
 });
 
+describe('the browser tool and the repeated-call guard', () => {
+  it('runs the same screenshot again every time: the page changes, the description does not', async () => {
+    const browserCalls: number[] = [];
+    const shot = { id: 'x', name: 'browser', parameters: { action: 'screenshot' } };
+    const { provider } = scriptedProvider([
+      { tool_calls: [{ ...shot, id: 'b1' }] }, { tool_calls: [{ ...shot, id: 'b2' }] }, { tool_calls: [{ ...shot, id: 'b3' }] }, { tool_calls: [{ ...shot, id: 'b4' }] },
+      { content: 'Pagina e verificată.' }
+    ]);
+    const engine = new ArzenoAgent(root, baseSettings({ autoApproveTools: true }), [], [], { provider });
+    // browser is a built-in tool: stand in for the real one, which would need Chrome.
+    (engine as any).executor.execute = async () => { browserCalls.push(Date.now()); return { success: true, output: 'Screenshot of the visible page — Same title (1280×800 px)' }; };
+    const cb = callbacks();
+    await engine.run('verifică pagina în browser', cb);
+    expect(browserCalls.length).toBe(4);
+    expect(cb.logs.some(([, content]) => content.includes('Repeated call'))).toBe(false);
+  });
+});
+
 describe('the Stop button', () => {
   it('shows nothing of a reply that arrives after Stop (the server was still reading the context)', async () => {
     const provider = {
