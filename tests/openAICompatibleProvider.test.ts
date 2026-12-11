@@ -205,3 +205,51 @@ describe('cancelling a request', () => {
     expect(await closedWhen(false, false)).toEqual({ result: 'rejected', closed: 1 });
   });
 });
+
+describe('a base URL saved without /v1', () => {
+  const serve = async (paths: string[]) => {
+    const seen: string[] = [];
+    const server = http.createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      req.on('data', () => undefined);
+      req.on('end', () => {
+        if (req.url === '/v1/chat/completions') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
+        } else {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'not found' }));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return { server, seen, port: (server.address() as any).port as number };
+  };
+
+  it('retries the chat request under /v1 on a 404 and keeps /v1 afterwards', async () => {
+    const { server, seen, port } = await serve([]);
+    try {
+      const provider = new OpenAICompatibleProvider(`http://127.0.0.1:${port}/`, 'm');
+      const request = { messages: [{ role: 'user' as const, content: 'hi' }] };
+      expect((await provider.invokeAsync(request)).content).toBe('ok');
+      expect(seen).toEqual(['POST /chat/completions', 'POST /v1/chat/completions']);
+      seen.length = 0;
+      await provider.invokeAsync(request);
+      expect(seen).toEqual(['POST /v1/chat/completions']);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('names the address in the error when /v1 is already there and the server still answers 404', async () => {
+    const { server, port } = await serve([]);
+    try {
+      const provider = new OpenAICompatibleProvider(`http://127.0.0.1:${port}/api/v1`, 'm');
+      await expect(provider.invokeAsync({ messages: [{ role: 'user', content: 'hi' }] })).rejects.toThrow(/\/api\/v1\/chat\/completions/);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});

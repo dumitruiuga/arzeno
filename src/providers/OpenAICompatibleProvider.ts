@@ -202,6 +202,37 @@ export class OpenAICompatibleProvider implements IModelProvider {
     return /ollama/i.test(this.baseUrl);
   }
 
+  /**
+   * POST /chat/completions. A base URL saved without /v1 (http://host:8085/) answers 404 there while the models list
+   * may still load: on a 404 the same request is tried once under /v1, and the base URL keeps /v1 when that works.
+   */
+  private async postChat(payload: Record<string, any>, config: Record<string, any>): Promise<any> {
+    const first = `${this.baseUrl}/chat/completions`;
+    try {
+      return await httpClient.post(first, payload, config);
+    } catch (error: any) {
+      if (error?.response?.status !== 404) throw error;
+      if (/\/v\d+$/.test(this.baseUrl)) {
+        error.requestedUrl = first;
+        throw error;
+      }
+      const second = `${this.baseUrl}/v1/chat/completions`;
+      try {
+        const response = await httpClient.post(second, payload, config);
+        this.baseUrl = `${this.baseUrl}/v1`;
+        return response;
+      } catch (retry: any) {
+        if (retry?.response?.status === 404) retry.requestedUrl = second;
+        throw retry;
+      }
+    }
+  }
+
+  /** " (POST <address>)" for a 404, so the error says which address does not exist. */
+  private whereNotFound(error: any): string {
+    return error?.response?.status === 404 && error.requestedUrl ? ` (POST ${error.requestedUrl} was not found: check the base URL, it usually ends with /v1, and the model name)` : '';
+  }
+
   async invokeAsync(request: ChatRequest, tools: ToolDefinition[] = [], signal?: AbortSignal): Promise<ChatCompletionResponse> {
     await this.probeEfforts(request.reasoning);
     const startedAt = Date.now();
@@ -241,7 +272,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
         payload.tool_choice = 'none';
       }
 
-      const response = await httpClient.post(`${this.baseUrl}/chat/completions`, payload, {
+      const response = await this.postChat(payload, {
         headers,
         timeout: this.timeoutMs,
         signal
@@ -261,7 +292,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
     } catch (error: any) {
       const detail = this.extractErrorDetail(error);
       if (this.learnSupportedEfforts(detail || '')) return this.invokeAsync(request, tools, signal);
-      throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}`);
+      throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}${this.whereNotFound(error)}`);
     }
   }
 
@@ -360,7 +391,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
 
     let response;
     try {
-      response = await httpClient.post(`${this.baseUrl}/chat/completions`, payload, {
+      response = await this.postChat(payload, {
         headers,
         timeout: this.timeoutMs,
         signal,
@@ -369,7 +400,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
     } catch (error: any) {
       const detail = await this.readErrorDetail(error);
       if (this.learnSupportedEfforts(detail || '')) return this.invokeStreamAsync(request, tools, onContent, signal);
-      throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}`);
+      throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}${this.whereNotFound(error)}`);
     }
     return new Promise((resolve, reject) => {
       let buffer = '';
