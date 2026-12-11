@@ -244,10 +244,10 @@ header { position: sticky; top: 0; padding: 10px 14px; background: var(--bg); bo
     return globFiles(this.folder, include)
       .filter((file) => {
         const relative = path.relative(this.folder, file).replace(/\\/g, '/');
-        if (excludeMatcher && excludeMatcher.test(relative)) return false;
-        return fs.existsSync(file);
+        return !(excludeMatcher && excludeMatcher.test(relative));
       })
-      .slice(0, maxResults);
+      .slice(0, maxResults)
+      .filter((file) => fs.existsSync(file));
   }
 
   openDocuments(): string[] {

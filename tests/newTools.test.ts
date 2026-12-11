@@ -512,3 +512,29 @@ describe('redaction of random-looking strings', () => {
     expect(redactor.maskQuiet(`again ${token}`)).toContain('[REDACTED_ENTROPY_1]');
   });
 });
+
+describe('workspace index', () => {
+  it('is bounded, skips dependency folders, lists top levels first and yields to the event loop', async () => {
+    const { indexWorkspace } = await import('../src/agent/arzeno/WorkspaceIndex');
+    fs.mkdirSync(path.join(root, 'node_modules', 'pkg'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'node_modules', 'pkg', 'x.js'), '');
+    fs.writeFileSync(path.join(root, 'top.txt'), '');
+    for (let d = 0; d < 20; d++) {
+      const dir = path.join(root, 'src', `d${d}`, 'deep');
+      fs.mkdirSync(dir, { recursive: true });
+      for (let f = 0; f < 30; f++) fs.writeFileSync(path.join(dir, `f${f}.ts`), '');
+    }
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 1);
+    const all = await indexWorkspace(root, { maxEntries: 5000 });
+    const limited = await indexWorkspace(root, { maxEntries: 50 });
+    clearInterval(timer);
+    const relative = all.map((entry) => path.relative(root, entry.path).replace(/\\/g, '/'));
+    expect(relative).toContain('top.txt');
+    expect(relative.some((item) => item.startsWith('node_modules'))).toBe(false);
+    expect(relative.indexOf('top.txt')).toBeLessThan(relative.indexOf('src/d0/deep/f0.ts'));
+    expect(all.filter((entry) => entry.kind === 'file')).toHaveLength(601);
+    expect(limited).toHaveLength(50);
+    expect(ticks).toBeGreaterThan(0);
+  });
+});

@@ -22,6 +22,7 @@ import { AgentStore } from './AgentStore';
 import { InstallScope, installFromPath, listInstalled, removeInstalled } from './LocalInstaller';
 import { PermissionRulesStore } from '../tools/PermissionRulesStore';
 import { ProviderFactory } from '../providers/ProviderFactory';
+import { indexWorkspace } from './arzeno/WorkspaceIndex';
 import { IModelProvider } from '../providers/IModelProvider';
 import { isIgnoredDirectoryName, isIgnoredWorkspacePath } from '../utils/WorkspaceFilters';
 import { readAttachment, readAttachmentFile } from './attachments/DocumentReader';
@@ -1875,7 +1876,15 @@ export class ChatController {
   }
 
   /** Files and folders offered by @-mentions and the workspace search. */
-  private async sendWorkspaceFiles(): Promise<void> {
+  private workspaceFilesRun: Promise<void> | undefined;
+
+  /** One index at a time: the window asks again on every reload and while typing, and a second walk must not start on top of the first. */
+  private sendWorkspaceFiles(): Promise<void> {
+    this.workspaceFilesRun ??= this.indexAndSendWorkspaceFiles().finally(() => { this.workspaceFilesRun = undefined; });
+    return this.workspaceFilesRun;
+  }
+
+  private async indexAndSendWorkspaceFiles(): Promise<void> {
     const paths = new Set<string>();
     const addPath = (absolutePath: string, kind: 'file' | 'folder', root?: string) => {
       const relativePath = (root ? path.relative(root, absolutePath) : this.host.relativePath(absolutePath)).replace(/\\/g, '/');
@@ -1883,19 +1892,12 @@ export class ChatController {
         paths.add(`${kind}:|${relativePath}`);
       }
     };
-    const walk = (directory: string, depth: number, root: string) => {
-      if (depth > 6 || paths.size >= 1500) return;
-      let children: fs.Dirent[];
-      try { children = fs.readdirSync(directory, { withFileTypes: true }); } catch { return; }
-      for (const entry of children) {
-        if (entry.isDirectory() && isIgnoredDirectoryName(entry.name)) continue;
-        const fullPath = path.join(directory, entry.name);
-        addPath(fullPath, entry.isDirectory() ? 'folder' : 'file', root);
-        if (entry.isDirectory()) walk(fullPath, depth + 1, root);
-      }
+    // Asynchronous and bounded: a project with hundreds of thousands of files must not freeze the app.
+    const walk = async (directory: string, root: string) => {
+      for (const entry of await indexWorkspace(directory)) addPath(entry.path, entry.kind, root);
     };
     const workspaceRoot = this.host.workspaceRoot();
-    if (workspaceRoot) walk(workspaceRoot, 0, workspaceRoot);
+    if (workspaceRoot) await walk(workspaceRoot, workspaceRoot);
 
     if (paths.size === 0) {
       // No folder open: offer the open documents and the project around the active one.
@@ -1905,7 +1907,7 @@ export class ChatController {
         let directory = path.dirname(openDocuments[0]);
         while (directory !== path.dirname(directory)) {
           if (fs.existsSync(path.join(directory, 'package.json')) || fs.existsSync(path.join(directory, '.git'))) {
-            walk(directory, 0, directory);
+            await walk(directory, directory);
             break;
           }
           directory = path.dirname(directory);
@@ -1914,7 +1916,8 @@ export class ChatController {
     }
 
     try {
-      for (const file of await this.host.findFiles('**/*', '**/{.git,node_modules,out,.arzeno}/**', 1500)) addPath(file, 'file');
+      // VS Code has its own fast, native file search; the other hosts were indexed above.
+      if (this.host.kind === 'vscode') for (const file of await this.host.findFiles('**/*', '**/{.git,node_modules,out,.arzeno}/**', 1500)) addPath(file, 'file');
     } catch (error: any) {
       log(`Could not index workspace files: ${error?.message || error}`);
     }
