@@ -114,7 +114,7 @@ export interface ShellCardProps {
 const SHELL_PREVIEW_LINES = 12;
 
 /** A shell command and what it printed, both visible at once (like a file change card), with the output scrollable. */
-export const ShellCard: React.FC<ShellCardProps> = ({ icon, name, command, output, isError = false }) => {
+export const ShellCard: React.FC<ShellCardProps> = ({ icon, name, command, output, isError: reportedError = false }) => {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState<'command' | 'output' | undefined>();
@@ -123,6 +123,7 @@ export const ShellCard: React.FC<ShellCardProps> = ({ icon, name, command, outpu
   const long = lines.length > SHELL_PREVIEW_LINES;
   const shown = expanded || !long ? text : lines.slice(0, SHELL_PREVIEW_LINES).join('\n');
   const exit = text.match(/\bexit(?:ed with)?(?: code)?:?\s*([1-9]\d*)\b/i)?.[1];
+  const isError = reportedError || Boolean(exit);
   const copy = async (what: 'command' | 'output') => {
     try { await navigator.clipboard.writeText(what === 'command' ? command : text); setCopied(what); window.setTimeout(() => setCopied(undefined), 1400); } catch { setCopied(undefined); }
   };

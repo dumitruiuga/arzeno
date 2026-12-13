@@ -911,7 +911,7 @@ body.dragging-window, body.dragging-window * { cursor: grabbing !important; user
 .shell-exit { padding: 1px 6px; border-radius: var(--r-pill); background: var(--red-soft); color: var(--red); font-size: 10.5px; font-weight: 600; }
 .shell-head .tool-row-status { margin-left: auto; }
 .shell-block { position: relative; border-top: 1px solid var(--border); }
-.shell-block pre { margin: 0; padding: 8px 34px 8px 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.shell-block pre { font-variant-ligatures: none; margin: 0; padding: 8px 34px 8px 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
 .shell-cmd { background: color-mix(in srgb, var(--text) 4%, var(--surface)); color: var(--text); }
 .shell-prompt { color: var(--green); user-select: none; }
 .shell-out pre { color: var(--text-2); }
