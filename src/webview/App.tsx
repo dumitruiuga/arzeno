@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm';
 import { SettingsPanel } from './SettingsPanel';
 import { ReasoningPicker } from './ReasoningPicker';
 import { DiffViewer } from './DiffViewer';
-import { ToolChip, ToolChipTone, copyText } from './ToolChip';
+import { ShellCard, ToolChip, ToolChipTone, copyText } from './ToolChip';
 import { diffStats } from './diff';
 import { ApprovalCard, ApprovalRequest, DiffBody, PlanCard, QuestionCard, QuestionRequest, diffCounts } from './Prompts';
 import {
@@ -287,9 +287,11 @@ const ToolEntry: React.FC<{ tool: string; content: string; isLatestTodo: boolean
     detail = baseName(filePath);
     subtitle = [folderOf(filePath), rangeMatch ? `${rangeMatch[1]}-${rangeMatch[2]} / ${rangeMatch[3]}` : ''].filter(Boolean).join(' · ') || undefined;
   } else if (body.startsWith('$ ')) {
-    const [first, ...rest] = body.split('\n');
-    detail = first.slice(2);
-    body = rest.join('\n');
+    // The command (one or more leading "$ " lines) and what it printed: shown together as a shell card.
+    const all = body.split('\n');
+    let count = 0;
+    while (count < all.length && all[count].startsWith('$ ')) count++;
+    return <div className="timeline-tool"><ShellCard icon={icon} name={label} command={all.slice(0, count).map((line) => line.slice(2)).join('\n')} output={all.slice(count).join('\n')} isError={isError} /></div>;
   } else if (todos) {
     detail = t('todo.updated', { done: todos.filter((item) => item.status === 'done').length, total: todos.length });
   } else {

@@ -595,3 +595,24 @@ describe('turn snapshots, rare tools and environment scrubbing', () => {
     expect(Object.keys(out).sort()).toEqual(['HOME', 'PATH', 'SSH_AUTH_SOCK']);
   });
 });
+
+describe('user shell', () => {
+  it('runs commands and keeps its state between them', async () => {
+    const { UserShell } = await import('../src/server/UserShell');
+    const fsx = await import('fs');
+    const osx = await import('os');
+    const pathx = await import('path');
+    const dir = fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'arz-shell-'));
+    let out = '';
+    const exited = new Promise<void>((resolve) => {
+      const shell = new UserShell(dir, (data) => { out += data; }, () => resolve());
+      shell.start();
+      shell.write('$env:ARZ_T = "kept"; $x = 1\n'.replace('$env:ARZ_T = "kept"; $x = 1', process.platform === 'win32' ? '$global:v = "kept"' : 'v=kept'));
+      shell.write(process.platform === 'win32' ? 'Write-Output "got-$global:v"\n' : 'echo got-$v\n');
+      shell.write('exit\n');
+    });
+    await exited;
+    expect(out).toContain('got-kept');
+    fsx.rmSync(dir, { recursive: true, force: true });
+  }, 20000);
+});

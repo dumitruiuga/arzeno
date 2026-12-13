@@ -101,3 +101,58 @@ export const ToolChip: React.FC<ToolChipProps> = ({ icon, name, detail, subtitle
     </div>
   );
 };
+
+export interface ShellCardProps {
+  icon: React.ReactNode;
+  name: string;
+  /** The command, as the model wrote it (may span several lines). */
+  command: string;
+  output: string;
+  isError?: boolean;
+}
+
+const SHELL_PREVIEW_LINES = 12;
+
+/** A shell command and what it printed, both visible at once (like a file change card), with the output scrollable. */
+export const ShellCard: React.FC<ShellCardProps> = ({ icon, name, command, output, isError = false }) => {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState<'command' | 'output' | undefined>();
+  const text = output.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+  const lines = text ? text.split('\n') : [];
+  const long = lines.length > SHELL_PREVIEW_LINES;
+  const shown = expanded || !long ? text : lines.slice(0, SHELL_PREVIEW_LINES).join('\n');
+  const exit = text.match(/\bexit(?:ed with)?(?: code)?:?\s*([1-9]\d*)\b/i)?.[1];
+  const copy = async (what: 'command' | 'output') => {
+    try { await navigator.clipboard.writeText(what === 'command' ? command : text); setCopied(what); window.setTimeout(() => setCopied(undefined), 1400); } catch { setCopied(undefined); }
+  };
+  return (
+    <div className={`shell-card${isError ? ' shell-card-error' : ''}`}>
+      <div className="shell-head">
+        <span className="tool-row-icon">{icon}</span>
+        <span className="tool-row-name">{name}</span>
+        {exit && <span className="shell-exit">{t('tool.exitCode', { code: exit })}</span>}
+        <span className={`tool-row-status ${isError ? 'tool-row-status-error' : 'tool-row-status-ok'}`} aria-label={isError ? 'failed' : 'done'}>
+          {isError ? <IconX size={12} strokeWidth={2.2} /> : <IconCheck size={12} strokeWidth={2.2} />}
+        </span>
+      </div>
+      <div className="shell-block shell-cmd">
+        <pre><span className="shell-prompt" aria-hidden="true">$ </span>{command}</pre>
+        <button type="button" className="shell-copy" onClick={() => void copy('command')} title={t('tool.copy')} aria-label={t('tool.copy')}>
+          {copied === 'command' ? <IconCheck size={13} /> : <IconCopy size={13} />}
+        </button>
+      </div>
+      {text ? (
+        <div className="shell-block shell-out">
+          <pre className={expanded ? 'shell-scroll' : undefined}>{shown}</pre>
+          <button type="button" className="shell-copy" onClick={() => void copy('output')} title={t('tool.copy')} aria-label={t('tool.copy')}>
+            {copied === 'output' ? <IconCheck size={13} /> : <IconCopy size={13} />}
+          </button>
+          {long && <button type="button" className="shell-more" onClick={() => setExpanded(!expanded)}>
+            {expanded ? t('tool.showLess') : t('tool.moreLines', { count: lines.length - SHELL_PREVIEW_LINES })}
+          </button>}
+        </div>
+      ) : <div className="shell-block shell-empty">{t('tool.noOutput')}</div>}
+    </div>
+  );
+};

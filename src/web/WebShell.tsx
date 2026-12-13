@@ -7,14 +7,15 @@ import { ChangePasswordDialog } from './AuthPages';
 import { Bridge, ConnectionState } from './bridge';
 import { DiffDialog, HostDialogView, PendingDialog } from './HostDialogs';
 import { BrowserView } from './BrowserView';
+import { ShellView } from './ShellView';
 import { emit, FilesPane } from './files/FilesPane';
 import { NewProjectDialog } from './ProjectsPage';
 import { useTexts } from './texts';
 
 type ListDirResult = Extract<ServerToUi, { type: 'list-dir-result' }>;
-export type View = 'chat' | 'files' | 'browser' | 'split';
+export type View = 'chat' | 'files' | 'browser' | 'shell' | 'split';
 /** What "Both" shows beside the chat: the files and editor, or the agent's browser. */
-type Side = 'files' | 'browser';
+type Side = 'files' | 'browser' | 'shell';
 
 const VIEW_KEY = 'arzeno-web-view';
 const SIDE_KEY = 'arzeno-web-side';
@@ -53,8 +54,8 @@ export function TopBar({ project, connection, username, view, onView, canSplit }
       {connection && connection !== 'open' && connection !== 'failed' && <span className="aw-status">{text(connection === 'connecting' ? 'connecting' : 'reconnecting')}</span>}
       <span className="aw-grow" />
       {view && onView && <div className="aw-views" role="tablist">
-        {(['chat', 'files', 'browser', ...(canSplit ? ['split'] : [])] as View[]).map((item) => <button key={item} role="tab" aria-selected={view === item} className={view === item ? 'aw-view-on' : ''} onClick={() => onView(item)}>
-          {text(item === 'chat' ? 'viewChat' : item === 'files' ? 'viewFiles' : item === 'browser' ? 'viewBrowser' : 'viewBoth')}
+        {(['chat', 'files', 'browser', 'shell', ...(canSplit ? ['split'] : [])] as View[]).map((item) => <button key={item} role="tab" aria-selected={view === item} className={view === item ? 'aw-view-on' : ''} onClick={() => onView(item)}>
+          {text(item === 'chat' ? 'viewChat' : item === 'files' ? 'viewFiles' : item === 'browser' ? 'viewBrowser' : item === 'shell' ? 'viewShell' : 'viewBoth')}
         </button>)}
       </div>}
       {project && <a className="btn btn-small btn-quiet" href="/">{text('projects')}</a>}
@@ -95,7 +96,7 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
   const canSplit = width >= SPLIT_MIN_WIDTH;
   const shown: View = view === 'split' && !canSplit ? side : view;
   /** The pane left of the chat (or alone): files and editor, or the browser. */
-  const pane: Side = shown === 'files' || shown === 'browser' ? shown : side;
+  const pane: Side = shown === 'files' || shown === 'browser' || shown === 'shell' ? shown : side;
   const setSide = (next: Side) => {
     setSideState(next);
     store(SIDE_KEY, next);
@@ -103,7 +104,7 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
   const setView = (next: View) => {
     setViewState(next);
     store(VIEW_KEY, next);
-    if (next === 'files' || next === 'browser') setSide(next);
+    if (next === 'files' || next === 'browser' || next === 'shell') setSide(next);
   };
   const viewRef = useRef(view);
   viewRef.current = view;
@@ -176,6 +177,10 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
         case 'browser-frame':
           files.dispatchEvent(new CustomEvent('browser', { detail: message }));
           break;
+        case 'shell-data':
+        case 'shell-exit':
+          files.dispatchEvent(new CustomEvent('shell', { detail: message }));
+          break;
         case 'list-dir-result':
           dirRequests.current.get(message.requestId)?.(message);
           dirRequests.current.delete(message.requestId);
@@ -239,6 +244,9 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
         <div className="aw-pane" style={{ display: pane === 'browser' ? 'flex' : 'none' }}>
           <BrowserView visible={pane === 'browser' && shown !== 'chat'} bus={files} send={(message) => bridge.sendServer(message)}
             sendChat={(message) => bridge.sendChat(message)} onPicked={showChatAfterPick} />
+        </div>
+        <div className="aw-pane" style={{ display: pane === 'shell' ? 'flex' : 'none' }}>
+          <ShellView visible={pane === 'shell' && shown !== 'chat'} bus={files} send={(message) => bridge.sendServer(message)} />
         </div>
       </div>
       <div className="aw-divider" onPointerDown={startResize} role="separator" aria-orientation="vertical" />

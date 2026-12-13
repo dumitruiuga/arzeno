@@ -46,7 +46,9 @@ export type ServerToUi =
   | { type: 'open-file'; path: string; line?: number }
   | { type: 'reveal'; path: string }
   | { type: 'browser-state'; open: boolean; starting?: boolean; error?: string; tabs: BrowserTabInfo[] }
-  | { type: 'browser-frame'; data: string; width: number; height: number };
+  | { type: 'browser-frame'; data: string; width: number; height: number }
+  | { type: 'shell-data'; data: string }
+  | { type: 'shell-exit'; code: number | null; message?: string };
 
 export type UiToServer =
   | { type: 'host-dialog-answer'; id: string; result: unknown }
@@ -56,4 +58,8 @@ export type UiToServer =
   | { type: 'browser-input'; event: BrowserInput }
   | { type: 'browser-nav'; action: 'go' | 'back' | 'forward' | 'reload' | 'new-tab'; url?: string }
   | { type: 'browser-tab'; id: string }
-  | { type: 'browser-viewport'; mode: 'desktop' | 'phone' };
+  | { type: 'browser-viewport'; mode: 'desktop' | 'phone' }
+  | { type: 'shell-open' }
+  | { type: 'shell-input'; data: string }
+  | { type: 'shell-interrupt' }
+  | { type: 'shell-close' };

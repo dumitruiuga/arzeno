@@ -1146,7 +1146,7 @@ ${extra}`;
       : call.name === 'exit_plan_mode'
         ? `${result.success ? 'Plan approved' : 'Plan not approved'}\n\n${String(call.parameters.plan || '')}`
       : call.name === 'run_terminal' && typeof call.parameters.command === 'string'
-        ? `$ ${call.parameters.command}\n${resultText}`
+        ? `$ ${call.parameters.command.replace(/\r?\n/g, '\n$ ')}\n${resultText}`
         : call.name === 'grep' && typeof call.parameters.pattern === 'string' && result.success
           ? `${resultText.split('\n')[0]} · /${call.parameters.pattern}/\n${resultText.split('\n').slice(1).join('\n')}`
           : resultText;

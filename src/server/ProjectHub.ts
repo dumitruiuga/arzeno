@@ -1,3 +1,4 @@
+import { UserShell } from './UserShell';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -80,6 +81,8 @@ export class ProjectHub {
   private readonly watchers = new Map<string, FileWatcher>();
   private readonly browserWatchers = new Map<UiClient, { send: (message: ServerToUi) => void; backlog?: () => number }>();
   readonly browser: BrowserStream;
+  /** The Shell view's shell, one per connected tab (closed with the tab). */
+  private readonly shells = new Map<UiClient, UserShell>();
   readonly root: string;
   private readonly realRoot: string;
 
@@ -280,9 +283,32 @@ export class ProjectHub {
     for (const [id, pending] of this.dialogs) client.send({ ch: 'srv', msg: { type: 'host-dialog', id, project: pending.project, dialog: pending.dialog } });
   }
 
+  private openShell(client: UiClient): void {
+    if (this.shells.has(client)) return;
+    if (process.env.ARZENO_DISABLE_SHELL === '1') {
+      client.send({ ch: 'srv', msg: { type: 'shell-exit', code: null, message: 'The shell is turned off on this server (ARZENO_DISABLE_SHELL=1).' } });
+      return;
+    }
+    const cwd = this.projectPath(client.project);
+    if (!cwd) return;
+    const shell = new UserShell(cwd,
+      (data) => client.send({ ch: 'srv', msg: { type: 'shell-data', data } }),
+      (code) => { this.shells.delete(client); client.send({ ch: 'srv', msg: { type: 'shell-exit', code } }); });
+    this.shells.set(client, shell);
+    shell.start();
+  }
+
+  private closeShell(client: UiClient): void {
+    const shell = this.shells.get(client);
+    if (!shell) return;
+    this.shells.delete(client);
+    shell.close();
+  }
+
   detach(client: UiClient): void {
     // The agent keeps running: closing the browser is not stopping the work (unlike closing the desktop window).
     this.clients.delete(client);
+    this.closeShell(client);
     const watcher = this.browserWatchers.get(client);
     if (watcher) {
       this.browserWatchers.delete(client);
@@ -362,6 +388,10 @@ export class ProjectHub {
     }
     else if (message?.type === 'browser-input' && message.event && this.browserWatchers.has(client)) await this.browser.input(message.event);
     else if (message?.type === 'browser-nav' && this.browserWatchers.has(client)) await this.browser.navigate(message.action, typeof message.url === 'string' ? message.url.slice(0, 4000) : undefined);
+    else if (message?.type === 'shell-open') this.openShell(client);
+    else if (message?.type === 'shell-input' && typeof message.data === 'string') this.shells.get(client)?.write(message.data.slice(0, 100000));
+    else if (message?.type === 'shell-interrupt') this.shells.get(client)?.interrupt();
+    else if (message?.type === 'shell-close') this.closeShell(client);
     else if (message?.type === 'browser-viewport' && (message.mode === 'phone' || message.mode === 'desktop') && this.browserWatchers.has(client)) await this.browser.setViewport(message.mode);
     else if (message?.type === 'browser-tab' && typeof message.id === 'string' && this.browserWatchers.has(client)) await this.browser.focusTab(message.id);
     else if (message?.type === 'editor-state') {
