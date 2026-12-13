@@ -41,6 +41,7 @@ export class BrowserStream {
   /** The newest frame, for a tab that starts watching while nothing on the page moves (no new frame would come). */
   private lastFrame?: Extract<ServerToUi, { type: 'browser-frame' }>;
   private lastAck = 0;
+  private viewportMode: 'desktop' | 'phone' = 'desktop';
 
   constructor(private readonly browser: () => LiveBrowser) {}
 
@@ -75,6 +76,7 @@ export class BrowserStream {
           if (method === 'Page.screencastFrame' && sessionId === target.sessionId) this.frame(target.connection, sessionId, params);
         });
         this.streaming = { ...target, unsubscribe };
+        if (this.viewportMode === 'phone') await this.applyViewport(target.connection, target.sessionId);
         await target.connection.send('Page.startScreencast', { format: 'jpeg', quality: 65, maxWidth: 1600, maxHeight: 1200, everyNthFrame: 1 }, target.sessionId);
         this.lastError = undefined;
       } catch (error: any) {
@@ -85,6 +87,23 @@ export class BrowserStream {
       }
     })();
     return this.starting;
+  }
+
+  private async applyViewport(connection: CdpConnection, sessionId: string): Promise<void> {
+    if (this.viewportMode === 'phone') {
+      await connection.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, sessionId).catch(() => undefined);
+      await connection.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, sessionId).catch(() => undefined);
+    } else {
+      await connection.send('Emulation.clearDeviceMetricsOverride', {}, sessionId).catch(() => undefined);
+      await connection.send('Emulation.setTouchEmulationEnabled', { enabled: false }, sessionId).catch(() => undefined);
+    }
+  }
+
+  /** Phone mode shows (and lets the agent test) pages at a 390x844 touch screen; desktop mode restores the window size. */
+  async setViewport(mode: 'desktop' | 'phone'): Promise<void> {
+    this.viewportMode = mode;
+    const target = this.streaming;
+    if (target && !target.connection.closed) await this.applyViewport(target.connection, target.sessionId);
   }
 
   /** The agent or the user switched, opened or closed a tab: stream the new active one. */

@@ -10,7 +10,7 @@ import { browserActionHost, browserActionKind, describeBrowserCall } from '../br
 import { estimateTokens } from '../../utils/TokenCounter';
 import { ModelTranscriptLogger, log } from '../../utils/Logger';
 import { appendText, ArzenoToolExecutor, startsLikeWholeFile, TodoItem } from './ArzenoToolExecutor';
-import { ARZENO_CONCURRENCY_SAFE_TOOLS, ARZENO_READ_ONLY_TOOLS, ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, EXPLORE_TOOL_NAMES, READ_ONLY_TASK_SCHEMA, TOOL_SEARCH_SCHEMA } from './ArzenoTools';
+import { ARZENO_CONCURRENCY_SAFE_TOOLS, ARZENO_READ_ONLY_TOOLS, ARZENO_TOOL_SCHEMAS, EXIT_PLAN_MODE_SCHEMA, EXPLORE_TOOL_NAMES, RARE_BUILTIN_TOOLS, READ_ONLY_TASK_SCHEMA, TOOL_SEARCH_SCHEMA } from './ArzenoTools';
 import { buildSystemPrompt, loadProjectInstructions } from './ArzenoSystemPrompt';
 import { BackgroundShellManager, describeShell, hasShellMetacharacters } from './ShellRunner';
 import { spillLargeOutput } from './ToolOutputSpill';
@@ -18,6 +18,7 @@ import { compactToolOutput } from './OutputCompactor';
 import { RedactingProvider, withRedaction } from './Redactor';
 import { hooksFor, runHooks } from './HookRunner';
 import { configureSandbox } from './Sandbox';
+import { setShellEnvironmentScrub } from './ShellEnvironment';
 
 export type SubagentType = 'explore' | 'general-purpose';
 
@@ -99,6 +100,7 @@ export class ArzenoAgent {
   /** Deferred MCP tools the model has found with tool_search in this run. */
   private readonly foundDeferredTools = new Set<string>();
   private deferredToolsFound = false;
+  private runStartedAt = Date.now();
   private readonly additionalToolExecutor?: ArzenoAgentOptions['additionalToolExecutor'];
   private readonly hostName?: string;
   private readonly otherProjects?: () => Array<{ name: string; path: string }>;
@@ -181,6 +183,7 @@ export class ArzenoAgent {
     this.subagentType = options.subagentType;
     this.reservedPorts = options.reservedPorts || [];
     this.onSensitiveNotice = options.onSensitiveNotice;
+    setShellEnvironmentScrub(settings.scrubShellEnvironment === true);
     this.provider = withRedaction(options.provider || ProviderFactory.createProvider(settings), settings.redaction, ProviderFactory.baseUrlOf(settings), this.projectRoot, options.onSensitiveNotice || (() => undefined));
     const builtInNames = new Set(ARZENO_TOOL_SCHEMAS.map((tool) => tool.name));
     this.additionalTools = (options.additionalTools || []).filter((tool) => !builtInNames.has(tool.name));
@@ -259,6 +262,7 @@ export class ArzenoAgent {
       return;
     }
     this.running = true;
+    this.runStartedAt = Date.now();
     this.stopRequested = false;
     this.abortController = new AbortController();
     this.callCounts.clear();
@@ -616,19 +620,34 @@ ${text}`;
       // Verification and web testing run commands (tests, the dev server) and use the browser, but edit nothing.
       return ARZENO_TOOL_SCHEMAS.filter((tool) => [...READ_ONLY_MODE_TOOLS, 'run_terminal', 'shell_output', 'kill_shell'].includes(tool.name));
     }
-    return [...ARZENO_TOOL_SCHEMAS, ...this.offeredAdditionalTools()];
+    if (mode === 'builtin:lite') {
+      // Lite: the model gets a shell and nothing else (plus apply_patch where shell quoting makes edits fragile).
+      const names = ['run_terminal', 'shell_output', 'kill_shell', ...(process.platform === 'win32' ? ['apply_patch'] : [])];
+      return ARZENO_TOOL_SCHEMAS.filter((tool) => names.includes(tool.name));
+    }
+    return [...ARZENO_TOOL_SCHEMAS.filter((tool) => !this.isHiddenBuiltin(tool.name)), ...this.offeredAdditionalTools()];
+  }
+
+  private isHiddenBuiltin(name: string): boolean {
+    return this.settings.deferRareTools !== false && RARE_BUILTIN_TOOLS.includes(name) && !this.foundDeferredTools.has(name);
   }
 
   /** MCP tools shown to the model: the direct ones, the deferred ones it has found, and tool_search while some remain hidden. */
   private offeredAdditionalTools(): ToolDefinition[] {
     const hidden = this.additionalTools.filter((tool) => tool.deferred && !this.foundDeferredTools.has(tool.name));
     const shown = this.additionalTools.filter((tool) => !tool.deferred || this.foundDeferredTools.has(tool.name));
-    return hidden.length ? [...shown, TOOL_SEARCH_SCHEMA] : shown;
+    const hiddenBuiltins = ARZENO_TOOL_SCHEMAS.filter((tool) => this.isHiddenBuiltin(tool.name)).map((tool) => tool.name);
+    if (!hidden.length && !hiddenBuiltins.length) return shown;
+    const hint = hiddenBuiltins.length ? ` Not listed yet: ${hiddenBuiltins.join(', ')}${hidden.length ? ' and MCP tools' : ''}.` : '';
+    return [...shown, { ...TOOL_SEARCH_SCHEMA, description: TOOL_SEARCH_SCHEMA.description + hint }];
   }
 
   private searchDeferredTools(query: string): ToolResult {
     const words = String(query || '').toLowerCase().split(/[^a-z0-9]+/).filter((word) => word.length > 1);
-    const hidden = this.additionalTools.filter((tool) => tool.deferred && !this.foundDeferredTools.has(tool.name));
+    const hidden: ToolDefinition[] = [
+      ...ARZENO_TOOL_SCHEMAS.filter((tool) => this.isHiddenBuiltin(tool.name)),
+      ...this.additionalTools.filter((tool) => tool.deferred && !this.foundDeferredTools.has(tool.name))
+    ];
     const scored = hidden
       .map((tool) => {
         const text = `${tool.name} ${tool.description}`.toLowerCase();
@@ -984,6 +1003,13 @@ ${text}`;
         return listing;
       });
       this.history.push({ role: 'tool', content: content || '(no output)', tool_call_id: call.id, name: call.name });
+    }
+    // Lite mode: the model manages its own work, so it sees a meter after each round (context use and time).
+    if (this.modeLabel === 'lite' && runs.length > 0) {
+      const used = Math.round(estimateTokens(this.history) / 1000);
+      const window = Math.round(this.getContextWindow() / 1000);
+      const last = this.history[this.history.length - 1];
+      if (last && last.role === 'tool') last.content += `\n[meter: context ~${used}K${window ? ` of ${window}K` : ''} tokens, ${Math.round((Date.now() - this.runStartedAt) / 1000)}s elapsed]`;
     }
     const images = runs.flatMap((run) => (run.result.images || []).map((image) => ({ tool: run.call.name, ...image })));
     const imageMessage = canSeeImages ? toolImagesMessage(images) : undefined;

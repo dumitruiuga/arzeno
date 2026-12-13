@@ -118,6 +118,7 @@ export async function main(argv: string[]): Promise<number> {
   if (provider instanceof OpenAICompatibleProvider && !provider.knownEfforts()) await provider.detectEfforts().catch(() => false);
   const agent = new ArzenoAgent(parsed.cwd, settings, [], [], { hostName: 'the Arzeno command line', provider, onSensitiveNotice: (message) => process.stderr.write(`${message}\n`) });
   process.once('SIGINT', () => agent.stop());
+  const startedAt = Date.now();
   let failed = false;
   let lastAnswer = '';
   await agent.run(parsed.prompt, {
@@ -140,6 +141,8 @@ export async function main(argv: string[]): Promise<number> {
     onPlanApproval: undefined,
     onError: (message) => { failed = true; emit({ type: 'error', message }); process.stderr.write(`Error: ${message}\n`); }
   }, parsed.mode);
+  const stats = agent.getContextStats();
+  emit({ type: 'done', failed, seconds: Math.round((Date.now() - startedAt) / 100) / 10, contextTokens: stats.messagesTokens + stats.toolTokens + stats.systemTokens, systemTokens: stats.systemTokens, toolTokens: stats.toolTokens });
   agent.stopEverything();
   if (!parsed.json && lastAnswer) process.stdout.write(`${lastAnswer}\n`);
   return failed ? 1 : 0;

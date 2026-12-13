@@ -82,7 +82,19 @@ Answer the user's question. You can read and search the workspace with read_file
   return '';
 }
 
+/** Lite mode: a short, purely descriptive prompt. No rules about how to work: the model decides. */
+function buildLitePrompt(context: SystemPromptContext): string {
+  const now = context.now || new Date();
+  const parts = [
+    `You are a coding agent working in ${context.projectRoot} on ${process.platform}. Shell: ${context.shell}. Today is ${now.toISOString().slice(0, 10)}. You run inside a minimal framework: it sends this conversation to you, runs the tools you call and appends their results. How you approach the task, how you read and edit files, and how you check your work are all yours to decide; use the shell for everything. Take as few steps as the task needs and verify what you change.`,
+    `Tools: ${context.toolNames.join(', ')}. After each round the framework appends a meter with context use and elapsed time. When the task is done, reply without calling a tool, saying what was produced and where. Answer in the language the user writes in.`
+  ];
+  if (context.projectInstructions) parts.push(context.projectInstructions);
+  return parts.join('\n\n');
+}
+
 export function buildSystemPrompt(context: SystemPromptContext): string {
+  if (context.mode === 'builtin:lite') return buildLitePrompt(context);
   const now = context.now || new Date();
   const git = gitInfo(context.projectRoot);
   const has = (tool: string) => context.toolNames.includes(tool);

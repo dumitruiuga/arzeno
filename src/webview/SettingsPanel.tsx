@@ -842,6 +842,24 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
           {t('settings.compactToolOutput')}
         </label>
         <small className="setting-hint setting-hint-block">{t('settings.compactToolOutputHint')}</small>
+
+        <label className="text-xs flex items-center space-x-2 cursor-pointer">
+          <input type="checkbox" checked={settings.deferRareTools !== false} onChange={(e) => setSettings((prev) => ({ ...prev, deferRareTools: e.target.checked }))} />
+          {t('settings.deferRareTools')}
+        </label>
+        <small className="setting-hint setting-hint-block">{t('settings.deferRareToolsHint')}</small>
+
+        <label className="text-xs flex items-center space-x-2 cursor-pointer">
+          <input type="checkbox" checked={settings.scrubShellEnvironment === true} onChange={(e) => setSettings((prev) => ({ ...prev, scrubShellEnvironment: e.target.checked }))} />
+          {t('settings.scrubShellEnvironment')}
+        </label>
+        <small className="setting-hint setting-hint-block">{t('settings.scrubShellEnvironmentHint')}</small>
+
+        <label className="text-xs flex items-center space-x-2 cursor-pointer">
+          <input type="checkbox" checked={settings.turnSnapshots !== false} onChange={(e) => setSettings((prev) => ({ ...prev, turnSnapshots: e.target.checked }))} />
+          {t('settings.turnSnapshots')}
+        </label>
+        <small className="setting-hint setting-hint-block">{t('settings.turnSnapshotsHint')}</small>
         </div>
 
         <div className="settings-group">

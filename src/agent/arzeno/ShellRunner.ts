@@ -1,6 +1,7 @@
 import { ChildProcess, execFileSync, spawn, SpawnOptionsWithStdioTuple, StdioNull, StdioPipe } from 'child_process';
 import { agentSpawnOptions } from '../AgentRuntime';
 import { wrapForSandbox } from './Sandbox';
+import { shellEnvironment } from './ShellEnvironment';
 
 export const SHELL_OUTPUT_CHAR_LIMIT = 30000;
 export const DEFAULT_SHELL_TIMEOUT_MS = 120000;
@@ -177,7 +178,7 @@ function spawnShell(command: string, cwd: string): ChildProcess {
   const launch = wrapForSandbox(shell.program, shell.argsFor(command), cwd);
   const child = spawn(launch.program, launch.args, agentSpawnOptions<SpawnOptionsWithStdioTuple<StdioNull, StdioPipe, StdioPipe>>({
     cwd,
-    env: { ...process.env, CI: process.env.CI ?? '1', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1', FORCE_COLOR: '0' },
+    env: { ...shellEnvironment(), CI: process.env.CI ?? '1', GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1', FORCE_COLOR: '0' },
     windowsHide: true,
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe']

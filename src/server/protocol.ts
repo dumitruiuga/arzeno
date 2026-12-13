@@ -55,4 +55,5 @@ export type UiToServer =
   | { type: 'browser-watch'; on: boolean }
   | { type: 'browser-input'; event: BrowserInput }
   | { type: 'browser-nav'; action: 'go' | 'back' | 'forward' | 'reload' | 'new-tab'; url?: string }
-  | { type: 'browser-tab'; id: string };
+  | { type: 'browser-tab'; id: string }
+  | { type: 'browser-viewport'; mode: 'desktop' | 'phone' };

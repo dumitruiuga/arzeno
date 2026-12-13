@@ -50,6 +50,56 @@ export function BrowserView({ visible, bus, send, sendChat, onPicked }: {
   const frameScheduled = useRef(false);
   const lastMove = useRef(0);
   const pressed = useRef<'left' | 'middle' | 'right' | undefined>();
+  const root = useRef<HTMLDivElement>(null);
+  // Zoom and pan of the picture (the page keeps its own size); fullscreen; phone-sized page.
+  const [view, setView] = useState({ zoom: 1, x: 0, y: 0 });
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const [moveMode, setMoveMode] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [phone, setPhone] = useState(false);
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const gesture = useRef<{ distance: number; cx: number; cy: number } | undefined>();
+  const panning = useRef<{ x: number; y: number } | undefined>();
+
+  const clampView = (zoom: number, x: number, y: number) => {
+    const rect = surface.current?.getBoundingClientRect();
+    const z = Math.min(6, Math.max(1, zoom));
+    if (!rect) return { zoom: z, x, y };
+    return { zoom: z, x: Math.min(0, Math.max(rect.width * (1 - z), x)), y: Math.min(0, Math.max(rect.height * (1 - z), y)) };
+  };
+  /** Zoom to `zoom`, keeping the point (px, py) of the surface where it is. */
+  const zoomAt = (zoom: number, px: number, py: number) => {
+    const current = viewRef.current;
+    const z = Math.min(6, Math.max(1, zoom));
+    setView(clampView(z, px - (px - current.x) * (z / current.zoom), py - (py - current.y) * (z / current.zoom)));
+  };
+  const zoomCenter = (factor: number) => {
+    const rect = surface.current?.getBoundingClientRect();
+    if (rect) zoomAt(viewRef.current.zoom * factor, rect.width / 2, rect.height / 2);
+  };
+
+  const toggleFullscreen = () => {
+    const element = root.current;
+    if (!element) return;
+    if (document.fullscreenElement) { void document.exitFullscreen(); return; }
+    if (fullscreen) { setFullscreen(false); return; }
+    if (element.requestFullscreen) element.requestFullscreen().catch(() => setFullscreen(true));
+    else setFullscreen(true); // iOS Safari cannot fullscreen an element: fill the window instead
+  };
+  useEffect(() => {
+    const onChange = () => setFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+  useEffect(() => { setView((current) => clampView(current.zoom, current.x, current.y)); }, [fullscreen]);
+
+  const togglePhone = () => {
+    const next = !phone;
+    setPhone(next);
+    setView({ zoom: 1, x: 0, y: 0 });
+    send({ type: 'browser-viewport', mode: next ? 'phone' : 'desktop' });
+  };
 
   // Watch while visible; the server stops streaming when no tab watches.
   useEffect(() => {
@@ -111,21 +161,66 @@ export function BrowserView({ visible, bus, send, sendChat, onPicked }: {
 
   const buttonOf = (button: number) => (button === 1 ? 'middle' : button === 2 ? 'right' : 'left') as 'left' | 'middle' | 'right';
 
+  const surfacePoint = (clientX: number, clientY: number) => {
+    const rect = surface.current!.getBoundingClientRect();
+    return { x: clientX - rect.left, y: clientY - rect.top };
+  };
+  /** Two fingers: pinch to zoom and drag to move, never a click in the page. Returns true while a gesture is going. */
+  const trackGesture = (event: React.PointerEvent): boolean => {
+    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.current.size < 2) return false;
+    const [a, b] = [...pointers.current.values()];
+    const distance = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+    const middle = surfacePoint((a.x + b.x) / 2, (a.y + b.y) / 2);
+    const previous = gesture.current;
+    gesture.current = { distance, cx: middle.x, cy: middle.y };
+    if (previous) {
+      const current = viewRef.current;
+      const z = Math.min(6, Math.max(1, current.zoom * (distance / previous.distance)));
+      const factor = z / current.zoom;
+      setView(clampView(z, middle.x - (previous.cx - current.x) * factor, middle.y - (previous.cy - current.y) * factor));
+    }
+    return true;
+  };
+  const endPointer = (event: React.PointerEvent) => {
+    pointers.current.delete(event.pointerId);
+    if (pointers.current.size < 2) gesture.current = undefined;
+  };
+
   const onPointerDown = (event: React.PointerEvent) => {
     if (!image.current) return;
     event.preventDefault();
+    (event.target as Element).setPointerCapture?.(event.pointerId);
+    if (trackGesture(event)) {
+      if (pressed.current) { input({ kind: 'mouse', type: 'mouseReleased', ...pagePoint(event.clientX, event.clientY), button: pressed.current, clickCount: 1, modifiers: 0 }); pressed.current = undefined; }
+      return;
+    }
+    if (moveMode) { panning.current = { x: event.clientX, y: event.clientY }; return; }
     surface.current?.focus({ preventScroll: true });
     (event.target as Element).setPointerCapture?.(event.pointerId);
     pressed.current = buttonOf(event.button);
     input({ kind: 'mouse', type: 'mousePressed', ...pagePoint(event.clientX, event.clientY), button: pressed.current, clickCount: event.detail || 1, modifiers: modifiersOf(event) });
   };
   const onPointerUp = (event: React.PointerEvent) => {
-    if (!image.current) return;
+    const wasGesture = pointers.current.size >= 2;
+    endPointer(event);
+    if (panning.current) { panning.current = undefined; return; }
+    if (!image.current || wasGesture || !pressed.current) return;
     input({ kind: 'mouse', type: 'mouseReleased', ...pagePoint(event.clientX, event.clientY), button: buttonOf(event.button), clickCount: event.detail || 1, modifiers: modifiersOf(event) });
     pressed.current = undefined;
   };
   const onPointerMove = (event: React.PointerEvent) => {
     if (!image.current) return;
+    if (pointers.current.has(event.pointerId)) {
+      pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (pointers.current.size >= 2) { trackGesture(event); return; }
+    }
+    if (panning.current) {
+      const current = viewRef.current;
+      setView(clampView(current.zoom, current.x + event.clientX - panning.current.x, current.y + event.clientY - panning.current.y));
+      panning.current = { x: event.clientX, y: event.clientY };
+      return;
+    }
     const now = performance.now();
     if (now - lastMove.current < 40) return;
     lastMove.current = now;
@@ -133,6 +228,11 @@ export function BrowserView({ visible, bus, send, sendChat, onPicked }: {
   };
   const onWheel = (event: React.WheelEvent) => {
     if (!image.current) return;
+    if (event.ctrlKey) { // trackpad pinch or Ctrl + wheel: zoom the picture
+      const point = surfacePoint(event.clientX, event.clientY);
+      zoomAt(viewRef.current.zoom * Math.exp(-event.deltaY / 200), point.x, point.y);
+      return;
+    }
     input({ kind: 'mouse', type: 'mouseWheel', ...pagePoint(event.clientX, event.clientY), deltaX: event.deltaX, deltaY: event.deltaY, modifiers: modifiersOf(event) });
   };
 
@@ -171,7 +271,7 @@ export function BrowserView({ visible, bus, send, sendChat, onPicked }: {
   };
 
   const active = state.tabs.find((tab) => tab.active);
-  return <div className="bx-view">
+  return <div ref={root} className={`bx-view${fullscreen ? ' bx-full' : ''}`}>
     <form className="bx-bar" onSubmit={go}>
       <button type="button" className="btn btn-small btn-quiet" title={text('browserBack')} onClick={() => send({ type: 'browser-nav', action: 'back' })}>←</button>
       <button type="button" className="btn btn-small btn-quiet" title={text('browserForward')} onClick={() => send({ type: 'browser-nav', action: 'forward' })}>→</button>
@@ -186,6 +286,12 @@ export function BrowserView({ visible, bus, send, sendChat, onPicked }: {
         ⌖ <span className="bx-pick-label">{picking ? text('browserPickCancel') : text('browserPick')}</span>
       </button>
       <button type="button" className="btn btn-small btn-quiet" title={text('browserNewTab')} onClick={() => send({ type: 'browser-nav', action: 'new-tab' })}>＋</button>
+      <button type="button" className="btn btn-small btn-quiet" title={text('browserZoomOut')} onClick={() => zoomCenter(1 / 1.4)}>−</button>
+      <button type="button" className="btn btn-small btn-quiet bx-zoom" title={text('browserZoomReset')} onClick={() => setView({ zoom: 1, x: 0, y: 0 })}>{Math.round(view.zoom * 100)}%</button>
+      <button type="button" className="btn btn-small btn-quiet" title={text('browserZoomIn')} onClick={() => zoomCenter(1.4)}>+</button>
+      <button type="button" className={`btn btn-small ${moveMode ? 'btn-primary' : 'btn-quiet'}`} title={text('browserMove')} aria-pressed={moveMode} onClick={() => setMoveMode(!moveMode)}>✥</button>
+      <button type="button" className={`btn btn-small ${phone ? 'btn-primary' : 'btn-quiet'}`} title={text('browserPhone')} aria-pressed={phone} onClick={togglePhone}>📱</button>
+      <button type="button" className="btn btn-small btn-quiet" title={text('browserFullscreen')} onClick={toggleFullscreen}>{fullscreen ? '🗗' : '⛶'}</button>
       <button type="button" className="btn btn-small btn-quiet bx-keyboard" title={text('browserKeyboard')} onClick={() => keyboard.current?.focus()}>⌨</button>
     </form>
     {picking && <p className="aw-warning fx-banner">{text('browserPickHint')}</p>}
@@ -194,8 +300,10 @@ export function BrowserView({ visible, bus, send, sendChat, onPicked }: {
     <div ref={surface} className="bx-surface" tabIndex={0}
       onKeyDown={(event) => onKey(event, 'keyDown')} onKeyUp={(event) => onKey(event, 'keyUp')} onPaste={onPaste}
       onContextMenu={(event) => event.preventDefault()}>
-      <img ref={image} className="bx-frame" alt="" draggable={false} style={{ visibility: hasFrame ? 'visible' : 'hidden' }}
-        onPointerDown={onPointerDown} onPointerUp={onPointerUp} onPointerMove={onPointerMove} onWheel={onWheel} />
+      <div className="bx-zoomer" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.zoom})` }}>
+        <img ref={image} className="bx-frame" alt="" draggable={false} style={{ visibility: hasFrame ? 'visible' : 'hidden', cursor: moveMode ? 'grab' : 'default' }}
+          onPointerDown={onPointerDown} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onPointerMove={onPointerMove} onWheel={onWheel} />
+      </div>
       {!hasFrame && <div className="bx-empty aw-muted">{state.starting || !state.open ? text('browserStarting') : text('browserWaiting')}</div>}
       <textarea ref={keyboard} className="bx-mobile-keys" aria-label={text('browserKeyboard')} autoCapitalize="off" autoCorrect="off" spellCheck={false}
         onInput={onMobileInput} onKeyDown={(event) => { if (event.key === 'Backspace' || event.key === 'Enter') onKey(event, 'keyDown'); }} onKeyUp={(event) => { if (event.key === 'Backspace' || event.key === 'Enter') onKey(event, 'keyUp'); }} />

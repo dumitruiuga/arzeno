@@ -2,6 +2,7 @@ import { ChildProcess, spawn } from 'child_process';
 import { agentSpawnOptions } from '../AgentRuntime';
 import { capOutput, resolveShellForHooks } from './ShellRunner';
 import { wrapForSandbox } from './Sandbox';
+import { shellEnvironment } from './ShellEnvironment';
 
 interface Terminal {
   id: string;
@@ -36,7 +37,7 @@ export class TerminalManager {
     const launch = wrapForSandbox(shell.program, interactiveArgs, cwd);
     const child = spawn(launch.program, launch.args, agentSpawnOptions({
       cwd,
-      env: { ...process.env, CI: process.env.CI ?? '1', NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb', PS1: '' },
+      env: { ...shellEnvironment(), CI: process.env.CI ?? '1', NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb', PS1: '' },
       windowsHide: true,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe']

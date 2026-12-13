@@ -464,10 +464,13 @@ export const EXIT_PLAN_MODE_SCHEMA: ToolDefinition = {
   }
 };
 
-/** Offered only while some MCP tools are deferred: finds them by keyword and makes them callable. */
+/** Built-in tools that are rarely needed: with deferRareTools they are listed only after tool_search finds them. */
+export const RARE_BUILTIN_TOOLS = ['lsp', 'goal', 'schedule', 'worktree', 'terminal', 'install_skill', 'search_skills'];
+
+/** Offered only while some tools are deferred: finds them by keyword and makes them callable. */
 export const TOOL_SEARCH_SCHEMA: ToolDefinition = {
   name: 'tool_search',
-  description: 'Find additional tools that are not listed yet (from MCP servers) by keyword. Returns their names and descriptions and makes the matches available to call from your next step. Use it when the task needs an integration that none of the listed tools covers.',
+  description: 'Find additional tools that are not listed yet (built-in extras and MCP servers) by keyword. Returns their names and descriptions and makes the matches available to call from your next step. Use it when the task needs an integration that none of the listed tools covers.',
   parameters: {
     type: 'object',
     properties: {

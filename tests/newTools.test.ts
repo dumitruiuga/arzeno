@@ -256,6 +256,7 @@ function scriptedProvider(steps: Step[]) {
 }
 const settings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
   ...DEFAULT_SETTINGS,
+  deferRareTools: false,
   activeProviderId: 'p',
   providers: [{ id: 'p', name: 'p', type: 'OpenAICompatible', baseUrl: 'http://localhost', model: 'mock-model', apiKey: '' }],
   maxIterations: 30,
@@ -327,6 +328,28 @@ describe('agent loop', () => {
     await agent.run('hang', quiet());
     expect(lastToolResult(calls)).toContain('did not finish within 1 seconds');
   }, 15000);
+
+  it('lite mode offers only the shell and a very short prompt', async () => {
+    const lite = scriptedProvider([{ content: 'hi' }]);
+    await new ArzenoAgent(root, settings(), [], [], { provider: lite.provider as any }).run('hi', quiet(), 'builtin:lite');
+    const names = (lite.provider.invokeAsync.mock.calls[0][1] as ToolDefinition[]).map((tool) => tool.name);
+    expect(names).toEqual(expect.arrayContaining(['run_terminal', 'shell_output', 'kill_shell']));
+    expect(names).not.toContain('read_file');
+    expect(names).not.toContain('task');
+    const system = String((lite.calls[0] as any).messages[0].content);
+    expect(system.length).toBeLessThan(1500);
+    expect(system).toContain('minimal framework');
+  });
+
+  it('hides rare built-in tools until tool_search finds them', async () => {
+    const first = scriptedProvider([call('1', 'tool_search', { query: 'lsp diagnostics' }), { content: 'ok' }]);
+    await new ArzenoAgent(root, settings({ deferRareTools: true }), [], [], { provider: first.provider as any }).run('hi', quiet(), 'agent');
+    const before = (first.provider.invokeAsync.mock.calls[0][1] as ToolDefinition[]).map((tool) => tool.name);
+    const after = (first.provider.invokeAsync.mock.calls[1][1] as ToolDefinition[]).map((tool) => tool.name);
+    expect(before).toContain('tool_search');
+    expect(before).not.toContain('lsp');
+    expect(after).toContain('lsp');
+  });
 
   it('offers the new tools in agent mode and keeps them out of ask mode', async () => {
     const first = scriptedProvider([{ content: 'hi' }]);
@@ -536,5 +559,39 @@ describe('workspace index', () => {
     expect(all.filter((entry) => entry.kind === 'file')).toHaveLength(601);
     expect(limited).toHaveLength(50);
     expect(ticks).toBeGreaterThan(0);
+  });
+});
+
+describe('turn snapshots, rare tools and environment scrubbing', () => {
+  it('restores files changed and removes files created since a checkpoint', async () => {
+    const { TurnSnapshots } = await import('../src/agent/arzeno/TurnSnapshots');
+    const fsx = await import('fs');
+    const osx = await import('os');
+    const pathx = await import('path');
+    const root = fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'arz-snap-proj-'));
+    const data = fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'arz-snap-data-'));
+    fsx.writeFileSync(pathx.join(root, 'a.txt'), 'one');
+    fsx.writeFileSync(pathx.join(root, 'b.txt'), 'keep');
+    const snaps = new TurnSnapshots(root, data);
+    const id = await snaps.checkpoint('t1');
+    expect(id).toMatch(/^[0-9a-f]{40}$/);
+    fsx.writeFileSync(pathx.join(root, 'a.txt'), 'two');
+    fsx.writeFileSync(pathx.join(root, 'new.txt'), 'x');
+    fsx.rmSync(pathx.join(root, 'b.txt'));
+    const changes = await snaps.changedSince(id!);
+    expect(changes?.remove).toEqual(['new.txt']);
+    expect((changes?.restore || []).sort()).toEqual(['a.txt', 'b.txt']);
+    expect(await snaps.restore(id!)).toBe(3);
+    expect(fsx.readFileSync(pathx.join(root, 'a.txt'), 'utf8')).toBe('one');
+    expect(fsx.readFileSync(pathx.join(root, 'b.txt'), 'utf8')).toBe('keep');
+    expect(fsx.existsSync(pathx.join(root, 'new.txt'))).toBe(false);
+    fsx.rmSync(root, { recursive: true, force: true });
+    fsx.rmSync(data, { recursive: true, force: true });
+  });
+
+  it('drops secret-looking variables only', async () => {
+    const { scrubEnvironment } = await import('../src/agent/arzeno/ShellEnvironment');
+    const out = scrubEnvironment({ PATH: '/bin', OPENAI_API_KEY: 'x', GITHUB_TOKEN: 'y', DB_PASSWORD: 'z', SSH_AUTH_SOCK: '/s', HOME: '/h' });
+    expect(Object.keys(out).sort()).toEqual(['HOME', 'PATH', 'SSH_AUTH_SOCK']);
   });
 });

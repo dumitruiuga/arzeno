@@ -2,6 +2,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
 import { ArzenoAgent, killBackgroundShell, listBackgroundShells } from './arzeno/ArzenoAgent';
+import { TurnSnapshots } from './arzeno/TurnSnapshots';
 import { ScheduleStore } from './arzeno/ScheduleStore';
 import { ToolApprovalMeta } from './arzeno/types';
 import { AuditLog } from './AuditLog';
@@ -713,6 +714,7 @@ export class ChatController {
         }
         const runningAgent = this.agent;
         const specialistInstructions = this.getModeInstructions(message.mode);
+        await this.takeTurnCheckpoint(conversationIdAtStart, this.conversation.length - 1);
         void this.agent.run(this.buildPrompt(message.content, message.attachments), {
           onAskUser: (question, options, multiSelect) => this.activeConversationId !== conversationIdAtStart
             ? Promise.resolve(undefined)
@@ -1409,6 +1411,27 @@ export class ChatController {
    * Goes back to the moment before message `index`: the messages from it on are removed and the files the agent
    * changed after that point are put back as they were (the diffs it recorded are applied in reverse).
    */
+  private turnCheckpoints = new Map<string, Map<number, string>>();
+  private snapshotStore?: { root: string; store: TurnSnapshots };
+
+  private turnSnapshots(): TurnSnapshots | undefined {
+    if (this.settings.turnSnapshots === false) return undefined;
+    const root = this.getProjectRoot();
+    if (this.snapshotStore?.root !== root) this.snapshotStore = { root, store: new TurnSnapshots(root) };
+    return this.snapshotStore.store;
+  }
+
+  /** Saves the project's files before a turn runs (bounded wait; a failure just means no checkpoint). */
+  private async takeTurnCheckpoint(conversationId: string, messageIndex: number): Promise<void> {
+    const store = this.turnSnapshots();
+    if (!store) return;
+    const id = await store.checkpoint(`before message ${messageIndex}`).catch(() => undefined);
+    if (!id) return;
+    const map = this.turnCheckpoints.get(conversationId) || new Map<number, string>();
+    map.set(messageIndex, id);
+    this.turnCheckpoints.set(conversationId, map);
+  }
+
   private async rewindTo(index: number): Promise<void> {
     if (this.activeWork.size > 0) {
       this.postMessage({ type: 'agent-message', role: 'agent', content: 'Stop the agent before rewinding the conversation.' });
@@ -1427,8 +1450,13 @@ export class ChatController {
     const files = new Set(changes.map((event) => event.change.filePath));
     const removed = this.conversation.length - index;
     const detail = `${removed} message${removed === 1 ? '' : 's'} will be removed${files.size > 0 ? ` and ${files.size} file${files.size === 1 ? '' : 's'} changed since then will be restored: ${[...files].slice(0, 8).join(', ')}` : ''}.`;
-    if (!(await this.host.confirm('Rewind the conversation to before this message?', detail, 'Rewind'))) return;
+    const checkpoint = this.turnCheckpoints.get(this.activeConversationId)?.get(index);
+    const shellChanges = checkpoint ? await this.turnSnapshots()?.changedSince(checkpoint) : undefined;
+    const shellCount = shellChanges ? shellChanges.restore.length + shellChanges.remove.length : 0;
+    const fullDetail = shellCount > 0 ? `${detail} In total ${shellCount} file${shellCount === 1 ? '' : 's'} in the project differ from before this message (including changes made by commands) and will be put back.` : detail;
+    if (!(await this.host.confirm('Rewind the conversation to before this message?', fullDetail, 'Rewind'))) return;
     for (const event of [...changes].reverse()) this.agent.undoChange(event.change);
+    if (checkpoint && shellCount > 0) await this.turnSnapshots()?.restore(checkpoint);
     this.leaveConversation(this.activeConversationId);
     this.cancelPendingPrompts();
     this.conversation = this.conversation.slice(0, index);
@@ -1726,6 +1754,7 @@ export class ChatController {
 
     private getBuiltInAgentInstructions(mode: string): string {
       const instructions: Record<string, string> = {
+    'builtin:lite': '',
     'builtin:explore': `You are the Explore specialist. Map the relevant codebase before proposing a solution.
   Use only read-only tools. Identify the relevant files, entry points, dependencies, conventions, and risks.
   Do not edit files, install packages, or run commands. Finish with a concise findings report and recommended next steps.`,
@@ -1777,6 +1806,7 @@ export class ChatController {
       { prefix: 'arzeno', folders: [path.join(userProfile, '.arzeno', 'agents'), path.join(userProfile, '.arzeno')] }
     ];
     const agents: Array<{ id: string; name: string; description: string }> = [
+      { id: 'builtin:lite', name: 'Lite', description: 'Minimal prompt and a shell only: the model decides everything else. Best with strong models.' },
       { id: 'builtin:explore', name: 'Explore', description: 'Map the codebase and report relevant context without editing.' },
       { id: 'builtin:review', name: 'Review', description: 'Inspect code for bugs, risks, regressions, and test gaps.' },
       { id: 'builtin:implement', name: 'Implement', description: 'Implement a focused change and verify it.' },

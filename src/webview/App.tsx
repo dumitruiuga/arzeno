@@ -1520,7 +1520,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
                           onMessage({ type: 'user-message', content: prompt, mode, attachments: [] });
                         }}
                         onFork={() => onMessage({ type: 'message-action', action: 'fork', role: item.role as 'user' | 'agent' | 'thinking', content: item.content })}
-                        onRewind={() => setConfirmRequest({ title: t('confirm.rewindTitle'), detail: t('confirm.rewindDetail'), confirmLabel: t('confirm.rewind'), onConfirm: () => onMessage({ type: 'message-action', action: 'rewind', role: item.role as 'user' | 'agent' | 'thinking', content: item.content }) })}
+                        onRewind={() => onMessage({ type: 'message-action', action: 'rewind', role: item.role as 'user' | 'agent' | 'thinking', content: item.content })}
                         onDelete={() => setDeleteConfirmation({ kind: 'message', role: item.role as 'user' | 'agent' | 'thinking', content: item.content })}
                       />
                     </div>

@@ -362,6 +362,7 @@ export class ProjectHub {
     }
     else if (message?.type === 'browser-input' && message.event && this.browserWatchers.has(client)) await this.browser.input(message.event);
     else if (message?.type === 'browser-nav' && this.browserWatchers.has(client)) await this.browser.navigate(message.action, typeof message.url === 'string' ? message.url.slice(0, 4000) : undefined);
+    else if (message?.type === 'browser-viewport' && (message.mode === 'phone' || message.mode === 'desktop') && this.browserWatchers.has(client)) await this.browser.setViewport(message.mode);
     else if (message?.type === 'browser-tab' && typeof message.id === 'string' && this.browserWatchers.has(client)) await this.browser.focusTab(message.id);
     else if (message?.type === 'editor-state') {
       this.controllerFor(client.project);
