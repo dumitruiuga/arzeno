@@ -1603,12 +1603,14 @@ Continue working toward it with the tools. When it is met and verified, call goa
 1. Primary request and intent - every explicit user request, in detail.
 2. Key technical concepts - technologies, frameworks, conventions.
 3. Files and code sections - each file examined, modified or created, why it matters, and the important code snippets or exact changes.
-4. Errors and fixes - errors encountered, how they were fixed, and any user feedback.
-5. Problem solving - what was solved and what is still being investigated.
-6. All user messages - every user message (not tool results), verbatim when short.
-7. Pending tasks - what was asked and is not done yet.
-8. Current work - exactly what was being done immediately before this summary, with file names and code.
-9. Next step - the single next step that directly continues the current work, quoting the most recent instruction it serves.
+4. Collected data - every value, name, number, path, identifier, command or short passage that was read or computed and that the final result may need, copied EXACTLY (never described, never rounded), as compact "source: value" lines, one per item. This is what the next context cannot afford to re-read: if the task is to gather or transform information from many files, list the finished items here (for example "src/config.ts: timeout=30s" or "api/users.md: 14 endpoints"), and say which sources are still unread. Do not copy bulk text; copy only what the result depends on.
+5. Errors and fixes - errors encountered, how they were fixed, and any user feedback.
+6. Problem solving - what was solved and what is still being investigated.
+7. All user messages - every user message (not tool results), verbatim when short.
+8. Pending tasks - what was asked and is not done yet, naming the items still to do.
+9. Current work - exactly what was being done immediately before this summary, with file names and code.
+10. Next step - the single next step that directly continues the current work, quoting the most recent instruction it serves.
+Style: telegraphic and dense, to fit as much exact detail as possible in few tokens. Use short lines and lists; no filler, no repetition between sections, no restating the instructions above. For files that were only read, give one line (path, role, line ranges that matter) and do not paste their content, unless the content is collected data (section 4). Prefer exact identifiers, paths, numbers and error text over paraphrase.
 Write the summary in the same language as the user.
 
 <conversation>
