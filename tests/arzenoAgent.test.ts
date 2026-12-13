@@ -173,6 +173,20 @@ describe('ArzenoAgent', () => {
     expect(String(lastTool?.content)).toMatch(/This exact glob call was already made/);
   });
 
+  it('treats a shell command as repeated even when the model rewords its description each time', async () => {
+    const shell = (id: string, description: string) => ({ id, name: 'run_terminal', parameters: { command: 'node -e "console.log(41+1)"', description } });
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [shell('a', 'print the answer')] },
+      { tool_calls: [shell('b', 'show the number again')] },
+      { tool_calls: [shell('c', 'check the output once more')] },
+      { tool_calls: [shell('d', 'verify the result')] },
+      { content: 'done' }
+    ]);
+    await new ArzenoAgent(root, baseSettings({ autoApproveTools: true }), [], [], { provider }).run('check', callbacks());
+    const results = calls[4].request.messages.filter((message) => message.role === 'tool').map((message) => String(message.content));
+    expect(results[3]).toMatch(/This exact run_terminal call was already made 3 times/);
+  });
+
   it('stops a shell command repeated with nothing changed in between, but not one rerun after a change', async () => {
     const shell = (id: string) => ({ id, name: 'run_terminal', parameters: { command: 'node -e "console.log(41+1)"', description: 'print' } });
     const { provider, calls } = scriptedProvider([

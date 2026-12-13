@@ -1053,7 +1053,9 @@ ${text}`;
       return { success: false, output: '', error: validationError };
     }
 
-    const signature = `${call.name}:${JSON.stringify(call.parameters)}`;
+    // A shell command is the same command whatever the model writes in its description (it rewords it each time when it loops).
+    const identity = call.name === 'run_terminal' ? { ...call.parameters, description: undefined } : call.parameters;
+    const signature = `${call.name}:${JSON.stringify(identity)}`;
     // The browser shows a page that changes between two identical calls (a screenshot returns the same text whatever the image): never a repeat.
     const previous = this.callCounts.get(signature);
     const shell = call.name === 'run_terminal';
