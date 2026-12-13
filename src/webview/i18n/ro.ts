@@ -402,6 +402,8 @@ const ro: Translation = {
   'settings.spillThreshold': 'Salvează output lung într-un fișier peste (caractere, 0 = niciodată)',
   'settings.spillThresholdHint': 'Valori mai mici țin contextul mic pe modele locale; textul complet rămâne citibil în fișier.',
   'settings.compactToolOutput': 'Curăță output-ul terminalului',
+  'settings.capToolRound': 'Ține rezultatele unei runde în fereastră',
+  'settings.capToolRoundHint': 'Când modelul citește multe fișiere deodată, rezultatele care nu mai încap în ce a mai rămas din fereastra de context sunt amânate (modelul le cere din nou), niciodată tăiate. Previne ciclul depășire, compactare, recitirea acelorași fișiere.',
   'settings.deferRareTools': 'Încarcă la cerere uneltele rar folosite',
   'settings.deferRareToolsHint': 'lsp, goal, schedule, worktree, terminal și instalarea de skill-uri apar în listă doar după ce modelul le cere (tool_search). Economisește tokeni la fiecare cerere; dezactivează dacă un model mic nu știe să le ceară.',
   'settings.scrubShellEnvironment': 'Ascunde variabilele secrete de comenzi',

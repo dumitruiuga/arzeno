@@ -1001,6 +1001,13 @@ ${text}`;
     // Every tool call in the assistant message needs a matching tool result, even when the run was interrupted.
     const listedFolders = new Set<string>();
     const canSeeImages = resolveModelVision(this.settings) === true;
+    const roundContents = new Map<string, string>();
+    for (const call of allCalls) {
+      const run = runs.find((item) => item.call.id === call.id);
+      if (run) roundContents.set(call.id, run.result.success ? run.result.output : run.result.error || '');
+    }
+    const safeIds = new Set(allCalls.filter((call) => ARZENO_CONCURRENCY_SAFE_TOOLS.has(call.name)).map((call) => call.id));
+    const deferredResults = this.deferredResults(roundContents, safeIds);
     for (const call of allCalls) {
       const run = runs.find((item) => item.call.id === call.id);
       let content = run
@@ -1015,6 +1022,9 @@ ${text}`;
         listedFolders.add(folder);
         return listing;
       });
+      if (deferredResults.has(call.id)) {
+        content = "Not shown: the results of the calls before this one already fill the context window. Nothing is lost: call this again (alone or with fewer other calls) to get it.";
+      }
       this.history.push({ role: 'tool', content: content || '(no output)', tool_call_id: call.id, name: call.name });
     }
     // Lite mode: the model manages its own work, so it sees a meter after each round (context use and time).
@@ -1483,14 +1493,22 @@ Continue working toward it with the tools. When it is met and verified, call goa
   /** `reportOnly`: the final, tool-less answer of a sub-agent; compact only if it would not fit at all. */
   private async manageContext(systemPrompt: string, tools: ToolDefinition[], callbacks: AgentCallbacks, reportOnly = false): Promise<void> {
     const allowed = this.contextAllowance(systemPrompt, tools, reportOnly);
+    this.updateRoundCap(systemPrompt, tools);
     if (estimateTokens(this.history) <= allowed) return;
     if (this.microcompact(Math.floor(allowed * 0.8)) > 0) {
       callbacks.onThinking?.('Cleared tool results from earlier requests to free context.');
       // The cleared reads are gone from the model's context, so reading them again is not a loop.
       this.readsSinceEdit.clear();
     }
-    if (estimateTokens(this.history) <= allowed || this.history.length <= 1) return;
+    if (estimateTokens(this.history) <= allowed || this.history.length <= 1) { this.updateRoundCap(systemPrompt, tools); return; }
     await this.compact(callbacks, false);
+    this.updateRoundCap(systemPrompt, tools);
+  }
+
+  /** Room left before the window is really full: what one round of tool results may add. */
+  private updateRoundCap(systemPrompt: string, tools: ToolDefinition[]): void {
+    const room = this.contextAllowance(systemPrompt, tools, true) - estimateTokens(this.history);
+    this.roundCapTokens = Math.max(2000, Math.floor(room));
   }
 
   /**
@@ -1534,6 +1552,26 @@ Continue working toward it with the tools. When it is met and verified, call goa
 
   /** Replaces the transcript with a structured 9-section summary so the work can continue in a fresh context. */
   private compactionCount = 0;
+  /** What one round of tool results may add to the context (estimate tokens); set before each request. */
+  private roundCapTokens?: number;
+
+  /**
+   * Which results of this round do not fit what is left of the context window. Ten parallel file reads would
+   * otherwise add more than the window holds, forcing a compaction, after which the same files are read again.
+   * Results are never cut: the first ones are kept whole, and the rest are deferred (the model asks again).
+   */
+  private deferredResults(contents: Map<string, string>, readOnly: Set<string>): Set<string> {
+    const deferred = new Set<string>();
+    if (this.settings.capToolRound === false || !this.roundCapTokens) return deferred;
+    let remaining = this.roundCapTokens * 4;
+    let kept = 0;
+    for (const [id, text] of contents) {
+      if (kept > 0 && text.length > remaining && readOnly.has(id)) { deferred.add(id); continue; }
+      remaining -= text.length;
+      kept++;
+    }
+    return deferred;
+  }
 
   private async compact(callbacks: Pick<AgentCallbacks, 'onThinking'>, aggressive: boolean): Promise<void> {
     this.compactionCount++;

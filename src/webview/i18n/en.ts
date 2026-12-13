@@ -359,6 +359,8 @@ const en: Translation = {
   'settings.spillThreshold': 'Save long tool output to a file above (characters, 0 = never)',
   'settings.spillThresholdHint': 'Lower values keep the context smaller on local models; the full text stays readable in the saved file.',
   'settings.compactToolOutput': 'Clean terminal output',
+  'settings.capToolRound': 'Keep one round of tool results within the window',
+  'settings.capToolRoundHint': 'When the model reads many files at once, results that no longer fit what is left of the context window are deferred (the model asks again), never cut. Prevents the cycle of overflow, compaction and reading the same files again.',
   'settings.deferRareTools': 'Load rarely used tools on demand',
   'settings.deferRareToolsHint': 'lsp, goal, schedule, worktree, terminal and skill install are listed only after the model asks for them (tool_search). Saves prompt tokens on every request; turn off if a small model fails to ask.',
   'settings.scrubShellEnvironment': 'Hide secret variables from commands',

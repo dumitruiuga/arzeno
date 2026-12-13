@@ -172,6 +172,8 @@ export interface AppSettings {
   compactToolOutput?: boolean;
   /** Offer rarely used built-in tools (lsp, goal, schedule, worktree, terminal, skill install) only after the model asks for them with tool_search. Saves prompt tokens on every request. */
   deferRareTools?: boolean;
+  /** Shorten the results of one round of tool calls so that together they fit what is left of the context window. */
+  capToolRound?: boolean;
   /** Checkpoint the project folder before each turn (private git repo outside the project) so Rewind can also restore files changed by shell commands. */
   turnSnapshots?: boolean;
   /** Run shell commands without variables whose names look like secrets (KEY, TOKEN, SECRET, PASSWORD...). */
@@ -240,6 +242,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   spillThresholdChars: 30000,
   compactToolOutput: true,
   deferRareTools: true,
+  capToolRound: true,
   turnSnapshots: true,
   scrubShellEnvironment: false,
   redaction: DEFAULT_REDACTION

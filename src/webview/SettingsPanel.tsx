@@ -844,6 +844,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
         <small className="setting-hint setting-hint-block">{t('settings.compactToolOutputHint')}</small>
 
         <label className="text-xs flex items-center space-x-2 cursor-pointer">
+          <input type="checkbox" checked={settings.capToolRound !== false} onChange={(e) => setSettings((prev) => ({ ...prev, capToolRound: e.target.checked }))} />
+          {t('settings.capToolRound')}
+        </label>
+        <small className="setting-hint setting-hint-block">{t('settings.capToolRoundHint')}</small>
+
+        <label className="text-xs flex items-center space-x-2 cursor-pointer">
           <input type="checkbox" checked={settings.deferRareTools !== false} onChange={(e) => setSettings((prev) => ({ ...prev, deferRareTools: e.target.checked }))} />
           {t('settings.deferRareTools')}
         </label>

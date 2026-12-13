@@ -213,7 +213,7 @@ describe('ArzenoAgent', () => {
       { content: 'done' }
     ]);
     const cb = callbacks();
-    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider });
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16, capToolRound: false }), [], [], { provider });
     await engine.run('list cs files', cb);
     const globResults = cb.logs.filter(([tool, content]) => tool === 'glob' && content !== 'Executing...').map(([, content]) => content);
     expect(globResults).toHaveLength(3);
@@ -244,7 +244,7 @@ describe('ArzenoAgent', () => {
       { tool_calls: [{ id: 'b1', name: 'read_file', parameters: { file_path: 'big.txt' } }] },
       { content: 'Finished after compaction.' }
     ]);
-    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider });
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16, capToolRound: false }), [], [], { provider });
     const thinking: string[] = [];
     const cb = callbacks({ onThinking: (content) => { thinking.push(content); } });
     await engine.run('read big file', cb);
@@ -258,6 +258,17 @@ describe('ArzenoAgent', () => {
     expect(thinking.some((text) => text.startsWith('Conversation compacted'))).toBe(true);
   });
 
+  it('defers the results of one round that do not fit the window, keeping the others whole', async () => {
+    for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(root, `r${i}.txt`), `${'y'.repeat(100)}\n`.repeat(120));
+    const reads = Array.from({ length: 10 }, (_, i) => ({ id: `p${i}`, name: 'read_file', parameters: { file_path: `r${i}.txt` } }));
+    const { provider, calls } = scriptedProvider([{ tool_calls: reads }, { content: 'done' }]);
+    await new ArzenoAgent(root, baseSettings({ maxContextK: 24 }), [], [], { provider }).run('read all', callbacks());
+    // The round is compacted right after it (it filled the window), so look at what the summarizer was given.
+    const seen = calls.map((call) => call.request.messages.map((message) => (typeof message.content === 'string' ? message.content : JSON.stringify(message.content))).join('\n')).join('\n');
+    expect(seen).toContain('Not shown: the results of the calls before this one');
+    expect(seen).toContain('120\t');
+  });
+
   it('stops with a report instead of compacting and re-reading forever', async () => {
     for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(root, `big${i}.txt`), `${'x'.repeat(100)}\n`.repeat(400));
     let n = 0;
@@ -268,7 +279,7 @@ describe('ArzenoAgent', () => {
     });
     const { provider, calls } = scriptedProvider(steps);
     const cb = callbacks();
-    await new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider }).run('read everything', cb);
+    await new ArzenoAgent(root, baseSettings({ maxContextK: 16, capToolRound: false }), [], [], { provider }).run('read everything', cb);
     expect(cb.messages.join('\n')).toContain('Report: read some files');
     expect(calls.filter((call) => String(call.request.messages[0].content).startsWith('You summarize')).length).toBeLessThanOrEqual(3);
     expect(calls.length).toBeLessThan(40);
@@ -285,7 +296,7 @@ describe('ArzenoAgent', () => {
       { type: 'message' as const, role: 'agent' as const, content: 'Am inceput.' },
       { type: 'message' as const, role: 'user' as const, content: 'continua' }
     ];
-    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], events, { provider });
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16, capToolRound: false }), [], events, { provider });
     let guided = false;
     await engine.run('continua', callbacks({
       onToolLog: (tool) => { if (tool === 'read_file' && !guided) { guided = true; engine.addGuidance('nu uita de teste'); } }
@@ -413,7 +424,7 @@ describe('ArzenoAgent', () => {
     });
     const { provider, calls } = scriptedProvider(steps);
     const cb = callbacks();
-    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider });
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16, capToolRound: false }), [], [], { provider });
     await engine.run('analizeaza proiectul', cb);
     const forced = calls.filter((call) => call.tools.length === 0 && !String(call.request.messages[0].content).startsWith('You summarize'));
     expect(forced.length).toBe(2);
@@ -742,7 +753,7 @@ describe('ArzenoAgent', () => {
         listModelsAsync: vi.fn(async () => [])
       };
       const cb = callbacks();
-      await new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider }).run('read it', cb);
+      await new ArzenoAgent(root, baseSettings({ maxContextK: 16, capToolRound: false }), [], [], { provider }).run('read it', cb);
       const last = subagentRequests[subagentRequests.length - 1];
       expect(JSON.stringify(last.messages)).toContain('Your context window is nearly full.');
       expect(subagentRequests.length).toBeLessThan(30);
