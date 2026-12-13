@@ -658,6 +658,8 @@ export class ChatController {
       case 'mode-change':
         this.selectedMode = message.mode || 'agent';
         void this.host.storage.update('arzeno.selectedMode', this.selectedMode);
+        this.agent.setPreviewMode(this.selectedMode);
+        this.sendContextInfo();
         break;
 
       case 'workspace-files-request':
@@ -1632,6 +1634,7 @@ export class ChatController {
   }
 
   private sendContextInfo(): void {
+    this.agent.setPreviewMode(this.selectedMode);
     const stats = this.agent.getContextStats();
     const messagesTokens = stats.messagesTokens;
     const toolTokens = stats.toolTokens;

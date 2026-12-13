@@ -127,6 +127,8 @@ export class ArzenoAgent {
   /** exit_plan_mode is only offered when the UI can show a plan approval. */
   private canApprovePlans = false;
   /** System prompt and tool definitions sent with every request (fixed context cost), shown in the context panel. */
+  /** The mode the context estimate is made for before a run (the chat's selected mode). */
+  private previewMode: ChatMode = 'agent';
   private fixedContext?: { systemPrompt: string; toolNames: string[]; systemTokens: number; toolTokens: number };
   /** Set when the server's reported prompt size shows that the tool definitions never reached the model. */
   private toolsIgnoredByServer = false;
@@ -330,6 +332,9 @@ ${hook.output}</system-reminder>`);
       let forcedAnswerReason = '';
       let repeatStrikes = 0;
       let finalAttempts = 0;
+      // Compaction thrash: the context fills, is summarized, the files are read again, and it fills again.
+      let compactionsInRun = 0;
+      let stepOfLastCompaction = 0;
 
       for (let step = 1; !this.stopRequested; step++) {
         this.drainGuidance();
@@ -339,9 +344,17 @@ ${hook.output}</system-reminder>`);
         if (!forcedAnswerReason && this.subagentType === 'explore' && this.contextOverBudget(systemPrompt, tools)) {
           forcedAnswerReason = 'Your context window is nearly full.';
         }
+        // The context filled up again soon after a compaction (or for the third time): another summary would only
+        // lead to the same files being read again, so the run ends with a report of what is done and what remains.
+        if (!forcedAnswerReason && compactionsInRun > 0 && this.contextOverBudget(systemPrompt, tools)
+          && (compactionsInRun >= 3 || step - stepOfLastCompaction <= 8)) {
+          forcedAnswerReason = `Your context window filled up again ${compactionsInRun >= 3 ? 'for the third time' : 'right after it was compacted'}, so more reading would only repeat itself. Do not start over: tell the user what is done, what is left, and which files or steps to take in a new, narrower request`;
+        }
         const finalStep = !!forcedAnswerReason;
         // Compact first: a compaction replaces the transcript and would drop a reminder pushed before it.
+        const compactionsBefore = this.compactionCount;
         await this.manageContext(systemPrompt, finalStep ? [] : tools, callbacks, finalStep && this.subagentType === 'explore');
+        if (this.compactionCount > compactionsBefore) { compactionsInRun++; stepOfLastCompaction = step; }
         if (finalStep) {
           this.pushUserNote(`<system-reminder>${forcedAnswerReason} Tools are disabled for this response${finalAttempts > 0 ? ' and any tool call you write will be ignored' : ''}. Do not announce further investigation. Using only what you have already gathered, write your complete answer to the user now, in the user's language: what you found or completed, what is verified, and exactly what remains or could not be determined.</system-reminder>`);
         }
@@ -621,8 +634,8 @@ ${text}`;
       return ARZENO_TOOL_SCHEMAS.filter((tool) => [...READ_ONLY_MODE_TOOLS, 'run_terminal', 'shell_output', 'kill_shell'].includes(tool.name));
     }
     if (mode === 'builtin:lite') {
-      // Lite: the model gets a shell and nothing else (plus apply_patch where shell quoting makes edits fragile).
-      const names = ['run_terminal', 'shell_output', 'kill_shell', ...(process.platform === 'win32' ? ['apply_patch'] : [])];
+      // Lite: a shell, the browser and page fetching (plus apply_patch where shell quoting makes edits fragile); nothing else.
+      const names = ['run_terminal', 'shell_output', 'kill_shell', 'browser', 'web_fetch', ...(process.platform === 'win32' ? ['apply_patch'] : [])];
       return ARZENO_TOOL_SCHEMAS.filter((tool) => names.includes(tool.name));
     }
     return [...ARZENO_TOOL_SCHEMAS.filter((tool) => !this.isHiddenBuiltin(tool.name)), ...this.offeredAdditionalTools()];
@@ -1520,7 +1533,10 @@ Continue working toward it with the tools. When it is met and verified, call goa
   }
 
   /** Replaces the transcript with a structured 9-section summary so the work can continue in a fresh context. */
+  private compactionCount = 0;
+
   private async compact(callbacks: Pick<AgentCallbacks, 'onThinking'>, aggressive: boolean): Promise<void> {
+    this.compactionCount++;
     callbacks.onThinking?.('Context is full: summarizing what was learned so far (this can take a while on slow models)...');
     const budget = this.resolveContextBudget();
     const perMessage = aggressive ? 1500 : 4000;
@@ -1713,15 +1729,22 @@ ${source}
   }
 
   /** Before the first request, estimates the fixed cost from the agent-mode prompt and tools. */
+  /** Makes the context estimate (system prompt and tools) follow the mode chosen in the chat, before any run. */
+  setPreviewMode(mode: ChatMode): void {
+    if (this.running || mode === this.previewMode) return;
+    this.previewMode = mode;
+    this.fixedContext = undefined;
+  }
+
   private ensureFixedContext(): NonNullable<ArzenoAgent['fixedContext']> {
     if (!this.fixedContext) {
-      const tools = this.toolsForMode('agent');
+      const tools = this.toolsForMode(this.previewMode);
       const names = tools.map((tool) => tool.name);
       this.rememberFixedContext(buildSystemPrompt({
         projectRoot: this.projectRoot,
         model: this.provider.modelId,
         shell: describeShell(),
-        mode: 'agent',
+        mode: this.previewMode,
         toolNames: names,
         skillsCatalog: '',
         projectInstructions: loadProjectInstructions(this.projectRoot),

@@ -258,6 +258,22 @@ describe('ArzenoAgent', () => {
     expect(thinking.some((text) => text.startsWith('Conversation compacted'))).toBe(true);
   });
 
+  it('stops with a report instead of compacting and re-reading forever', async () => {
+    for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(root, `big${i}.txt`), `${'x'.repeat(100)}\n`.repeat(400));
+    let n = 0;
+    const steps: Step[] = Array.from({ length: 60 }, () => (request: ChatRequest, tools: ToolDefinition[]) => {
+      if (String(request.messages[0].content).startsWith('You summarize')) return { content: 'SUMMARY: reading big files.' };
+      if (tools.length === 0) return { content: 'Report: read some files, ran out of context; narrow the request.' };
+      return { tool_calls: [{ id: `r${n}`, name: 'read_file', parameters: { file_path: `big${n++ % 12}.txt` } }] };
+    });
+    const { provider, calls } = scriptedProvider(steps);
+    const cb = callbacks();
+    await new ArzenoAgent(root, baseSettings({ maxContextK: 16 }), [], [], { provider }).run('read everything', cb);
+    expect(cb.messages.join('\n')).toContain('Report: read some files');
+    expect(calls.filter((call) => String(call.request.messages[0].content).startsWith('You summarize')).length).toBeLessThanOrEqual(3);
+    expect(calls.length).toBeLessThan(40);
+  });
+
   it('keeps every user message verbatim through compaction, including the original task and mid-run guidance', async () => {
     fs.writeFileSync(path.join(root, 'big.txt'), `${'x'.repeat(100)}\n`.repeat(400));
     const { provider, calls } = scriptedProvider([

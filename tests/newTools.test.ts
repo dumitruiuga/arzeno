@@ -333,7 +333,7 @@ describe('agent loop', () => {
     const lite = scriptedProvider([{ content: 'hi' }]);
     await new ArzenoAgent(root, settings(), [], [], { provider: lite.provider as any }).run('hi', quiet(), 'builtin:lite');
     const names = (lite.provider.invokeAsync.mock.calls[0][1] as ToolDefinition[]).map((tool) => tool.name);
-    expect(names).toEqual(expect.arrayContaining(['run_terminal', 'shell_output', 'kill_shell']));
+    expect(names).toEqual(expect.arrayContaining(['run_terminal', 'shell_output', 'kill_shell', 'browser']));
     expect(names).not.toContain('read_file');
     expect(names).not.toContain('task');
     const system = String((lite.calls[0] as any).messages[0].content);
