@@ -128,7 +128,7 @@ class CopyWebAssetsPlugin {
     const { RawSource } = compiler.webpack.sources;
     compiler.hooks.thisCompilation.tap('CopyWebAssets', (compilation) => {
       compilation.hooks.processAssets.tap({ name: 'CopyWebAssets', stage: compiler.webpack.Compilation.PROCESS_ASSETS_STAGE_ADDITIONAL }, () => {
-        for (const [from, to] of [['src/web/index.html', 'index.html'], ['media/icon.png', 'assets/icon.png']]) {
+        for (const [from, to] of [['src/web/index.html', 'index.html'], ['media/icon.png', 'assets/icon.png'], ['src/web/manifest.webmanifest', 'assets/manifest.webmanifest']]) {
           const source = path.resolve(__dirname, from);
           if (!fs.existsSync(source)) continue;
           compilation.fileDependencies.add(source);
