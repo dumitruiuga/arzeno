@@ -1809,7 +1809,7 @@ export class ChatController {
       { prefix: 'arzeno', folders: [path.join(userProfile, '.arzeno', 'agents'), path.join(userProfile, '.arzeno')] }
     ];
     const agents: Array<{ id: string; name: string; description: string }> = [
-      { id: 'builtin:lite', name: 'Lite', description: 'Minimal prompt and a shell only: the model decides everything else. Best with strong models.' },
+      { id: 'builtin:lite', name: 'Lite', description: 'Minimal prompt and only a shell, the browser and page fetching: the model decides everything else. Uses far fewer tokens per request; best with strong models, weaker ones do better in Agent mode.' },
       { id: 'builtin:explore', name: 'Explore', description: 'Map the codebase and report relevant context without editing.' },
       { id: 'builtin:review', name: 'Review', description: 'Inspect code for bugs, risks, regressions, and test gaps.' },
       { id: 'builtin:implement', name: 'Implement', description: 'Implement a focused change and verify it.' },

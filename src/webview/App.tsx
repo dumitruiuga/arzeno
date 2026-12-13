@@ -14,6 +14,7 @@ import {
   IconPlus, IconPuzzle, IconQuestion, IconRefresh, IconSearch, IconSettings, IconShield, IconSparkles, IconStop, IconSun, IconTerminal,
   IconTrash, IconUndo, IconX
 } from './Icons';
+import { ModeMenu } from './ModeMenu';
 import { ConfirmModal, ConfirmRequest } from './ConfirmModal';
 import { AppSettings, BackgroundShellInfo, ChatMode, Conversation, CustomAgentInfo, ExtensionMessage, FileChange, GenerationMetrics, InstalledItem, PromptAttachment, ReasoningMode, StoreItem, ToolCallProgress, UpdateInfo, WebviewMessage, WorkspaceFileEntry } from '../types';
 import { useI18n, applyThemeToRoot } from './i18n';
@@ -1727,20 +1728,17 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
               <IconButton label={t('attach.addFolder')} onClick={() => onMessage({ type: 'pick-folder' })}><IconFolder size={15} /></IconButton>
               <IconButton label={t('browser.open')} pressed={showBrowserOpen} onClick={() => setShowBrowserOpen((open) => !open)}><IconGlobe size={15} /></IconButton>
               <IconButton label={t('attach.pickElement')} onClick={() => onMessage({ type: 'browser-pick' })} disabled={pickState === 'waiting'}><IconPointer size={15} /></IconButton>
-              <label className="pill-select" title={t('app.agentMode')}>
-                <select value={mode} onChange={(event) => {
-                  const nextMode = event.target.value as ChatMode;
-                  setMode(nextMode);
-                  onMessage({ type: 'mode-change', mode: nextMode });
-                }} aria-label={t('app.agentMode')}>
-                  <option value="agent">{t('mode.agent')}</option>
-                  <option value="ask">{t('mode.ask')}</option>
-                  <option value="plan">{t('mode.plan')}</option>
-                  {customAgents.length > 0 && <option disabled>{t('app.specialists')}</option>}
-                  {customAgents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-                </select>
-                <IconChevronDown size={12} />
-              </label>
+              <ModeMenu value={mode} label={t('app.agentMode')} specialistsLabel={t('app.specialists')}
+                main={[
+                  { id: 'agent', name: t('mode.agent'), description: t('mode.agentHint') },
+                  { id: 'ask', name: t('mode.ask'), description: t('mode.askHint') },
+                  { id: 'plan', name: t('mode.plan'), description: t('mode.planHint') }
+                ]}
+                specialists={customAgents.map((agent) => ({ id: agent.id, name: agent.name, description: agent.description }))}
+                onChange={(nextMode) => {
+                  setMode(nextMode as ChatMode);
+                  onMessage({ type: 'mode-change', mode: nextMode as ChatMode });
+                }} />
               <label className="pill-select pill-model" title={t('app.configureModel')}>
                 <select
                   value={settings?.activeProviderId || ''}
