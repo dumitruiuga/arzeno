@@ -53,6 +53,8 @@ const MAX_ANNOUNCEMENT_NUDGES = 2;
 const MAX_LENGTH_RECOVERIES = 3;
 const CLEARED_MARKER = '[Cleared to save context]';
 const CLEARED_TOOL_RESULT = `${CLEARED_MARKER} This older tool result is no longer needed: it belongs to an earlier, finished request or was superseded by a newer identical call.`;
+/** How much of a cleared result from an earlier request stays as a hint of what it contained. */
+const CLEARED_GIST_CHARS = 120;
 const MAX_REPEATED_READS = 8;
 const MAX_REPEATED_RESULT_CHARS = 6000;
 const REPEATED_CALL_PREFIX = 'This exact ';
@@ -1539,8 +1541,12 @@ Continue working toward it with the tools. When it is met and verified, call goa
       const superseded = !!key && (lastIndexByKey.get(key) ?? index) > index;
       if (!fromEarlierRequest && !superseded) continue;
       if (typeof message.content === 'string' && message.content.length > 400 && !message.content.startsWith(CLEARED_MARKER)) {
-        tokens -= Math.ceil((message.content.length - CLEARED_TOOL_RESULT.length) / 4);
-        message.content = CLEARED_TOOL_RESULT;
+        // A result from an earlier request keeps its first words, so the model knows what it already looked at and does not
+        // run the same search again; one superseded by an identical newer call needs nothing (the newer one is there).
+        const gist = fromEarlierRequest && !superseded ? message.content.replace(/\s+/g, ' ').trim().slice(0, CLEARED_GIST_CHARS) : '';
+        const replacement = gist ? `${CLEARED_TOOL_RESULT} It began: ${gist}…` : CLEARED_TOOL_RESULT;
+        tokens -= Math.ceil((message.content.length - replacement.length) / 4);
+        message.content = replacement;
         cleared++;
       }
     }

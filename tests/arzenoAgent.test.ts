@@ -384,6 +384,9 @@ describe('ArzenoAgent', () => {
     await engine.run('read two', callbacks({ onThinking: (content) => { thinking.push(content); } }));
     const finalMessages = calls[calls.length - 1].request.messages;
     expect(String(finalMessages.find((message) => message.tool_call_id === 'o')?.content)).toContain('[Cleared to save context]');
+    // The cleared result keeps its first words as a hint of what it contained.
+    expect(String(finalMessages.find((message) => message.tool_call_id === 'o')?.content)).toContain('It began:');
+    expect(String(finalMessages.find((message) => message.tool_call_id === 'o')?.content)).toContain('1111');
     expect(String(finalMessages.find((message) => message.tool_call_id === 't')?.content)).toContain('2222');
     expect(thinking).toContain('Cleared tool results from earlier requests to free context.');
   });
