@@ -1596,6 +1596,8 @@ Continue working toward it with the tools. When it is met and verified, call goa
     const source = transcriptText.length > sourceLimit
       ? `${transcriptText.slice(0, Math.floor(sourceLimit * 0.3))}\n\n...[middle omitted]...\n\n${transcriptText.slice(-Math.floor(sourceLimit * 0.7))}`
       : transcriptText;
+    // The room for the summary grows with the window: 6% of it (95K gives 5.7K, 200K gives 12K), at least 1.2K, at most 24K.
+    const summaryTokens = Math.min(24000, Math.max(1200, Math.floor(budget * 0.06)));
     let summary = '';
     // One retry: a transient provider error (429, timeout) should not turn into a lossy truncation.
     for (let attempt = 0; attempt < 2 && !summary; attempt++) {
@@ -1629,7 +1631,7 @@ ${source}
         // A summary needs no thinking: with the server's default reasoning, a reasoning model spends the whole limit
         // on it and the summary comes back as a few words. The retry gets twice the room.
         reasoning: 'off',
-        max_tokens: Math.min(attempt > 0 ? 8000 : 4000, Math.max(1200, Math.floor(budget * 0.06))) * (attempt > 0 ? 2 : 1)
+        max_tokens: Math.min(32000, summaryTokens * (attempt > 0 ? 2 : 1))
       }, [], this.abortController?.signal);
       const text = response.content?.trim() || '';
       // Cut off by the limit, or far too short for what it has to cover: not a summary, so it is not used.
