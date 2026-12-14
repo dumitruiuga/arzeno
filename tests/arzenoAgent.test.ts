@@ -272,6 +272,34 @@ describe('ArzenoAgent', () => {
     expect(thinking.some((text) => text.startsWith('Conversation compacted'))).toBe(true);
   });
 
+  it('does not accept a summary that was cut off or is only a few words; asks again without reasoning', async () => {
+    fs.writeFileSync(path.join(root, 'big.txt'), `${'x'.repeat(100)}\n`.repeat(400));
+    const { provider, calls } = scriptedProvider([
+      { tool_calls: [{ id: 'b1', name: 'read_file', parameters: { file_path: 'big.txt' } }] },
+      { content: 'Finished after compaction.' }
+    ]);
+    const original = provider.invokeAsync;
+    const good = `SUMMARY: the user wants big.txt read. ${'Detail line with exact values. '.repeat(30)}`;
+    const summaries: ChatRequest[] = [];
+    provider.invokeAsync = vi.fn(async (request: ChatRequest, tools: ToolDefinition[] = [], signal?: AbortSignal) => {
+      if (String(request.messages[0]?.content).startsWith('You summarize')) {
+        summaries.push(request);
+        return summaries.length === 1
+          ? { content: 'Utilizator (RO):', tool_calls: [], stop_reason: 'length' }
+          : { content: good, tool_calls: [], stop_reason: 'stop' };
+      }
+      return original(request, tools, signal);
+    }) as any;
+    const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16, capToolRound: false }), [], [], { provider });
+    await engine.run('read big file', callbacks());
+    expect(summaries).toHaveLength(2);
+    expect(summaries.every((request) => request.reasoning === 'off')).toBe(true);
+    expect((summaries[1].max_tokens || 0)).toBeGreaterThan(summaries[0].max_tokens || 0);
+    const finalRequest = calls[calls.length - 1].request.messages;
+    expect(String(finalRequest[1].content)).toContain('Detail line with exact values.');
+    expect(String(finalRequest[1].content)).not.toContain('Utilizator (RO):');
+  });
+
   it('defers the results of one round that do not fit the window, keeping the others whole', async () => {
     for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(root, `r${i}.txt`), `${'y'.repeat(100)}\n`.repeat(120));
     const reads = Array.from({ length: 10 }, (_, i) => ({ id: `p${i}`, name: 'read_file', parameters: { file_path: `r${i}.txt` } }));

@@ -1626,9 +1626,20 @@ ${source}
 </conversation>` }
         ],
         temperature: 0,
-        max_tokens: Math.min(4000, Math.max(1200, Math.floor(budget * 0.06)))
+        // A summary needs no thinking: with the server's default reasoning, a reasoning model spends the whole limit
+        // on it and the summary comes back as a few words. The retry gets twice the room.
+        reasoning: 'off',
+        max_tokens: Math.min(attempt > 0 ? 8000 : 4000, Math.max(1200, Math.floor(budget * 0.06))) * (attempt > 0 ? 2 : 1)
       }, [], this.abortController?.signal);
-      summary = response.content?.trim() || '';
+      const text = response.content?.trim() || '';
+      // Cut off by the limit, or far too short for what it has to cover: not a summary, so it is not used.
+      const cutOff = /length|max_tokens/i.test(response.stop_reason || '');
+      const tooShort = source.length > 6000 && text.length < 400;
+      if (cutOff || tooShort) {
+        this.transcript.append('COMPACT REJECTED', { reason: cutOff ? 'cut off by the token limit' : 'too short', chars: text.length });
+      } else {
+        summary = text;
+      }
     } catch (error: any) {
       this.transcript.append('COMPACT ERROR', { message: error?.message || String(error) });
     }
