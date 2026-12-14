@@ -2,7 +2,9 @@
 # Build:  docker build -t arzeno-server .
 # Run:    see docker-compose.yml and docs/SELF_HOSTING.md
 
-FROM node:22-bookworm-slim AS build
+# Always runs on the machine doing the build (not emulated for arm64): the bundles are plain JavaScript with no native
+# addons, so one build serves every architecture, and npm ci and webpack do not crawl under QEMU.
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS build
 WORKDIR /src
 # Electron is a dev dependency of the desktop app; the server build does not need its binary.
 ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
