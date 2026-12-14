@@ -295,6 +295,11 @@ describe('ArzenoAgent', () => {
     expect(summaries).toHaveLength(2);
     expect(summaries.every((request) => request.reasoning === 'off')).toBe(true);
     expect((summaries[1].max_tokens || 0)).toBeGreaterThan(summaries[0].max_tokens || 0);
+    // The prompt tells the model how long to aim for, computed from the limit (well under it).
+    const words = summaries.map((request) => Number(/aim for about (\d+) words/.exec(String(request.messages[1].content))?.[1]));
+    expect(words[0]).toBeGreaterThan(0);
+    expect(words[1]).toBeGreaterThan(words[0]);
+    expect(words[0]).toBeLessThan((summaries[0].max_tokens || 0) * 0.5);
     const finalRequest = calls[calls.length - 1].request.messages;
     expect(String(finalRequest[1].content)).toContain('Detail line with exact values.');
     expect(String(finalRequest[1].content)).not.toContain('Utilizator (RO):');
@@ -325,6 +330,10 @@ describe('ArzenoAgent', () => {
     expect(cb.messages.join('\n')).toContain('Report: read some files');
     expect(calls.filter((call) => String(call.request.messages[0].content).startsWith('You summarize')).length).toBeLessThanOrEqual(3);
     expect(calls.length).toBeLessThan(40);
+    // Each further compaction is given 25% more room for its summary.
+    const limits = calls.filter((call) => String(call.request.messages[0].content).startsWith('You summarize')).map((call) => call.request.max_tokens || 0);
+    expect(limits.length).toBeGreaterThanOrEqual(2);
+    expect(limits[1]).toBeGreaterThan(limits[0]);
   });
 
   it('keeps every user message verbatim through compaction, including the original task and mid-run guidance', async () => {

@@ -1597,7 +1597,8 @@ Continue working toward it with the tools. When it is met and verified, call goa
       ? `${transcriptText.slice(0, Math.floor(sourceLimit * 0.3))}\n\n...[middle omitted]...\n\n${transcriptText.slice(-Math.floor(sourceLimit * 0.7))}`
       : transcriptText;
     // The room for the summary grows with the window: 6% of it (95K gives 5.7K, 200K gives 12K), at least 1.2K, at most 24K.
-    const summaryTokens = Math.min(24000, Math.max(1200, Math.floor(budget * 0.06)));
+    // Every further compaction of the same conversation gets 25% more room: there is more to carry over each time.
+    const summaryTokens = Math.floor(Math.min(24000, Math.max(1200, Math.floor(budget * 0.06))) * Math.pow(1.25, Math.max(0, this.compactionCount - 1)));
     let summary = '';
     // One retry: a transient provider error (429, timeout) should not turn into a lossy truncation.
     for (let attempt = 0; attempt < 2 && !summary; attempt++) {
@@ -1605,6 +1606,10 @@ Continue working toward it with the tools. When it is met and verified, call goa
       if (this.stopRequested || this.abortController?.signal.aborted) break;
       await this.sleep(3000);
     }
+    // The limit of this attempt, and the length the model is asked to aim for: well under it (a word is more than a
+    // token in some languages), so the summary is finished before it could be cut off.
+    const limitTokens = Math.min(32000, summaryTokens * (attempt > 0 ? 2 : 1));
+    const targetWords = Math.max(150, Math.round(limitTokens * 0.45 / 50) * 50);
     try {
       const response = await this.provider.invokeAsync({
         messages: [
@@ -1621,6 +1626,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
 9. Current work - exactly what was being done immediately before this summary, with file names and code.
 10. Next step - the single next step that directly continues the current work, quoting the most recent instruction it serves.
 Style: telegraphic and dense, to fit as much exact detail as possible in few tokens. Use short lines and lists; no filler, no repetition between sections, no restating the instructions above. For files that were only read, give one line (path, role, line ranges that matter) and do not paste their content, unless the content is collected data (section 4). Prefer exact identifiers, paths, numbers and error text over paraphrase.
+Length: aim for about ${targetWords} words in total, and never more than ${Math.round(targetWords * 1.3)}: you are cut off at the limit, and a cut-off summary is lost, so finish every section. If space runs short, shorten the long sections (3, 6, 9) before leaving out the later ones.
 Write the summary in the same language as the user.
 
 <conversation>
@@ -1631,7 +1637,7 @@ ${source}
         // A summary needs no thinking: with the server's default reasoning, a reasoning model spends the whole limit
         // on it and the summary comes back as a few words. The retry gets twice the room.
         reasoning: 'off',
-        max_tokens: Math.min(32000, summaryTokens * (attempt > 0 ? 2 : 1))
+        max_tokens: limitTokens
       }, [], this.abortController?.signal);
       const text = response.content?.trim() || '';
       // Cut off by the limit, or far too short for what it has to cover: not a summary, so it is not used.
