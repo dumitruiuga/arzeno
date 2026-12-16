@@ -25,7 +25,7 @@ export type SubagentType = 'explore' | 'general-purpose';
 const READ_ONLY_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'ask_user', 'task', 'web_fetch', 'web_search', 'lsp', 'browser'];
 /** Ask mode: reading and searching only. */
 const ASK_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory'];
-const MAX_IDENTICAL_CALLS = 3;
+const MAX_IDENTICAL_CALLS = 10;
 /**
  * A shell command may rightly run again after a change (npm test after an edit), so it counts as a repeat only
  * when nothing changed since and it printed the same; the fourth such run is answered with the earlier output.
@@ -1073,6 +1073,9 @@ ${text}`;
           : previous.lastResult;
         const message = `This exact ${call.name} call was already made ${previous.count} times in this request with the same result, shown again below. Do not call it again: use this result and move on to the next step (read a specific file, search for something else, or answer the user).\n\n${repeated}`;
         this.consecutiveFailures++;
+        if (previous.count >= 3 && previous.count % 3 === 0) {
+          callbacks.onThinking?.(`You have made this same ${call.name} call ${previous.count} times with an unchanged result. Stop repeating it: use the result above and take a different step.`);
+        }
         callbacks.onToolLog?.(call.name, `Repeated call: returned the earlier result again (${previous.count}x).`, filePath);
         return { success: false, output: '', error: message };
       }

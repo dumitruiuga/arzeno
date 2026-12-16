@@ -199,6 +199,8 @@ const en: Translation = {
   'settings.openFolder': 'Open folder',
   'settings.openFolderTitle': 'Open the .arzeno folder',
   'settings.maxIterations': 'Max Iterations',
+  'settings.marathonMode': "Run until finished (no step limit)",
+  'settings.marathonModeHint': "Raises the iteration cap to 1000 so long jobs run to completion. Sessions may take a long time.",
   'settings.fallbackContext': 'Fallback Context (K tokens)',
   'settings.compactContext': 'Compact context at (%)',
   'settings.timeout': 'Timeout (seconds)',

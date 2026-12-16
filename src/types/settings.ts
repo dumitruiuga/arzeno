@@ -150,6 +150,8 @@ export interface AppSettings {
   activeProviderId: string;
   providers: ProviderConfig[];
   maxIterations: number;
+  /** When true, maxIterations is raised to the marathon cap so long jobs run to completion. */
+  marathonMode?: boolean;
   maxContextK: number;
   contextCompactionThreshold: number;
   autoApplyEdits: boolean;
@@ -225,6 +227,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     }
   ],
   maxIterations: 160,
+  marathonMode: false,
   maxContextK: 120,
   contextCompactionThreshold: 0.75,
   autoApplyEdits: false,

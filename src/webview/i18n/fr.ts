@@ -151,6 +151,8 @@ const fr: Translation = {
   'settings.openFolder': 'Ouvrir le dossier',
   'settings.openFolderTitle': 'Ouvrir le dossier .arzeno',
   'settings.maxIterations': 'Itérations max.',
+  'settings.marathonMode': "Exécuter jusqu'à la fin (pas de limite d'étapes)",
+  'settings.marathonModeHint': "Augmente la limite à 1000 itérations pour les longs travaux. Les sessions peuvent durer longtemps.",
   'settings.fallbackContext': 'Contexte de secours (K jetons)',
   'settings.compactContext': 'Compresser le contexte à (%)',
   'settings.timeout': 'Délai d’attente (secondes)',

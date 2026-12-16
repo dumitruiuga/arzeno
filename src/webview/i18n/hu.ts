@@ -151,6 +151,8 @@ const hu: Translation = {
   'settings.openFolder': 'Mappa megnyitása',
   'settings.openFolderTitle': 'A .arzeno mappa megnyitása',
   'settings.maxIterations': 'Max. iterációk',
+  'settings.marathonMode': "Futtatás befejezésig (nincs lépési korlát)",
+  'settings.marathonModeHint': "Nyilvános limit 1000 iterációra hosszú feladatokhoz. A munkamenetek sokáig eltarthatnak.",
   'settings.fallbackContext': 'Visszapesztő kontextus (K token)',
   'settings.compactContext': 'Kontextus tömörítése (%-nél)',
   'settings.timeout': 'Időlimit (másodperc)',

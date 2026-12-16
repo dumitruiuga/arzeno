@@ -729,6 +729,23 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, p
 
         <div className="settings-group">
           <div className="settings-group-title"><strong>{t('settings.groupExecution')}</strong><small>{t('settings.groupExecutionHint')}</small></div>
+        <label className="text-xs flex items-center space-x-2 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={!!settings.marathonMode}
+            onChange={(e) =>
+              setSettings((prev) => ({
+                ...prev,
+                marathonMode: e.target.checked,
+                maxIterations: e.target.checked ? Math.max(prev.maxIterations, 1000) : prev.maxIterations
+              }))
+            }
+          />
+          <span>{t('settings.marathonMode')}</span>
+        </label>
+        {settings.marathonMode && (
+          <small className="setting-hint setting-hint-block">{t('settings.marathonModeHint')}</small>
+        )}
         <label className="text-xs block">
           {t('settings.maxIterations')}
           <input

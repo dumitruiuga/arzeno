@@ -242,6 +242,8 @@ const ro: Translation = {
   'settings.openFolder': 'Deschide folderul',
   'settings.openFolderTitle': 'Deschide folderul .arzeno',
   'settings.maxIterations': 'Max. iterații',
+  'settings.marathonMode': "Rulează până termină (fără limită de pași)",
+  'settings.marathonModeHint': "Ridică limita la 1000 de iterații pentru job-uri lungi. Sesiunile pot dura mult.",
   'settings.fallbackContext': 'Context de rezervă (K tokeni)',
   'settings.compactContext': 'Compactează contextul la (%)',
   'settings.timeout': 'Timp limită (secunde)',

@@ -161,16 +161,12 @@ describe('ArzenoAgent', () => {
 
   it('stops identical repeated calls with a tool error', async () => {
     const same = { id: '', name: 'glob', parameters: { pattern: '*.ts' } };
-    const { provider, calls } = scriptedProvider([
-      { tool_calls: [{ ...same, id: 'a' }] },
-      { tool_calls: [{ ...same, id: 'b' }] },
-      { tool_calls: [{ ...same, id: 'c' }] },
-      { content: 'done' }
-    ]);
+    const steps = Array.from({ length: 10 }, (_, index) => ({ tool_calls: [{ ...same, id: String(index)}] }));
+    const { provider, calls } = scriptedProvider([...steps, { content: 'done' }]);
     const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
     await engine.run('find ts', callbacks());
-    const lastTool = calls[3].request.messages.filter((message) => message.role === 'tool').pop();
-    expect(String(lastTool?.content)).toMatch(/This exact glob call was already made/);
+    const lastTool = calls[10].request.messages.filter((message) => message.role === 'tool').pop();
+    expect(String(lastTool?.content)).toMatch(/This exact glob call was already made 9 times/);
   });
 
   it('treats a shell command as repeated even when the model rewords its description each time', async () => {
@@ -238,16 +234,12 @@ describe('ArzenoAgent', () => {
 
   it('repeats the earlier result instead of a bare error when an identical call is still visible', async () => {
     const globCall = (id: string) => ({ id, name: 'glob', parameters: { pattern: '*.ts' } });
-    const { provider, calls } = scriptedProvider([
-      { tool_calls: [globCall('a')] },
-      { tool_calls: [globCall('b')] },
-      { tool_calls: [globCall('c')] },
-      { content: 'done' }
-    ]);
+    const many = Array.from({ length: 10 }, (_, index) => ({ tool_calls: [globCall(String(index))] }));
+    const { provider, calls } = scriptedProvider([...many, { content: 'done' }]);
     const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
     await engine.run('find ts', callbacks());
-    const c = calls[3].request.messages.find((message) => message.tool_call_id === 'c');
-    expect(String(c?.content)).toMatch(/already made 2 times/);
+    const c = calls[10].request.messages.find((message) => message.tool_call_id === '9');
+    expect(String(c?.content)).toMatch(/already made 9 times/);
     expect(String(c?.content)).toContain('src/a.ts');
   });
 
@@ -369,7 +361,7 @@ describe('ArzenoAgent', () => {
     await engine.run('analizeaza proiectul', cb);
     expect(cb.messages).toContain('Proiectul este un magazin online (analiza finala).');
     expect(calls[calls.length - 1].tools).toEqual([]);
-    expect(calls.length).toBeLessThan(10);
+    expect(calls.length).toBeLessThan(15);
     const firstError = calls[1].request.messages.find((message) => message.role === 'tool');
     expect(String(firstError?.content)).toContain('The folder ./ contains:');
   });
@@ -524,18 +516,16 @@ describe('ArzenoAgent', () => {
       launches++;
       return { content: `I cannot run commands (attempt ${launches}).` };
     };
-    const { provider, calls } = scriptedProvider([
-      launch, report, launch, report, launch, launch,
-      (request, tools) => {
-        expect(tools).toHaveLength(0);
-        return { content: 'Nu pot rula comenzi in acest mod.' };
-      }
-    ]);
+    const pairs = Array.from({ length: 9 }, () => [launch, report]).flat();
+    const finalAnswer = (request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+      ? { content: 'I cannot run commands in this mode.' }
+      : { tool_calls: [{ id: '', name: 'task', parameters: task }] };
+    const { provider, calls } = scriptedProvider([...pairs, launch, finalAnswer, finalAnswer]);
     const cb = callbacks();
     const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
-    await engine.run('verifica mediul', cb);
-    expect(launches).toBe(2);
-    expect(cb.messages).toContain('Nu pot rula comenzi in acest mod.');
+    await engine.run('verify the environment', cb);
+    expect(launches).toBe(9);
+    expect(cb.messages).toContain('I cannot run commands in this mode.');
     const blocked = calls.flatMap((call) => call.request.messages).filter((message) => message.role === 'tool' && String(message.content).startsWith('Error: This exact task call'));
     expect(blocked.length).toBeGreaterThan(0);
   });
