@@ -34,6 +34,7 @@ const en: Translation = {
   'metrics.totalTokens': 'Total tokens, including the prompt',
   'metrics.generationTime': 'Generation time',
   'metrics.generationSpeed': 'Generation speed',
+  'metrics.cost': 'Cost (USD)',
   'reference.attachedAfter': 'Attached after message',
   'reference.view': 'View {path}',
   'reference.pastedText': 'pasted text',

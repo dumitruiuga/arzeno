@@ -75,6 +75,10 @@ export interface GenerationMetrics {
   totalTokens?: number;
   /** promptTokens was estimated locally because the server did not report usage. */
   promptTokensEstimated?: boolean;
+  /** USD cost of this generation, when the model has a known price (see utils/Pricing). */
+  costUsd?: number;
+  /** Where the price came from: 'saved' (user-set per model) or 'table' (built-in price table). */
+  pricingSource?: 'saved' | 'table';
 }
 
 export interface PromptAttachment {

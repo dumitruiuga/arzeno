@@ -140,6 +140,7 @@ const MessageMetrics: React.FC<{ metrics?: GenerationMetrics }> = ({ metrics }) 
     <span title={t('metrics.generatedTokens')}>{formatTokens(metrics.tokens)} out</span>
     <span title={t('metrics.generationTime')}>{formatDuration(metrics.durationMs)}</span>
     <span title={t('metrics.generationSpeed')}>{metrics.tokensPerSecond.toFixed(1)} tok/s</span>
+    {metrics.costUsd !== undefined && <span title={t('metrics.cost')}>${metrics.costUsd.toFixed(4)}</span>}
   </div>;
 };
 

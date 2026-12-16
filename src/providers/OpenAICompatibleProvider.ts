@@ -4,6 +4,7 @@ import axios from 'axios';
 import packageJson from '../../package.json';
 import { ChatMessage, ChatRequest, ChatCompletionResponse, GenerationMetrics, ProviderModel, ToolCallProgress } from '../types';
 import { ToolDefinition } from '../types';
+import { estimateCostUsd } from '../utils/Pricing';
 import { IModelProvider } from './IModelProvider';
 
 /**
@@ -112,7 +113,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
   private timeoutMs: number;
   private reasoningStyle: ReasoningStyle;
 
-  constructor(baseUrl: string, model: string, apiKey?: string, timeoutSeconds = 120, reasoningStyle: ReasoningStyle = 'template') {
+  constructor(baseUrl: string, model: string, apiKey?: string, timeoutSeconds = 120, reasoningStyle: ReasoningStyle = 'template', private pricing?: Record<string, { input: number; output: number }>) {
     this.providerName = 'OpenAICompatible';
     this.modelId = model;
     this.baseUrl = baseUrl.replace(/\/$/, '');
@@ -498,6 +499,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
     const promptTokens = reportedPromptTokens || this.estimatePromptTokens(messages);
     const completionTokens = Number(usage?.completion_tokens ?? usage?.completion_token_count ?? usage?.eval_count) || this.estimateOutputTokens(output);
     const totalTokens = Number(usage?.total_tokens) || promptTokens + completionTokens;
+    const costUsd = estimateCostUsd(this.modelId, promptTokens, completionTokens, this.pricing);
     return {
       tokens: completionTokens,
       durationMs,
@@ -505,7 +507,8 @@ export class OpenAICompatibleProvider implements IModelProvider {
       promptTokens,
       completionTokens,
       totalTokens,
-      ...(reportedPromptTokens ? {} : { promptTokensEstimated: true })
+      ...(reportedPromptTokens ? {} : { promptTokensEstimated: true }),
+      ...(costUsd !== undefined && { costUsd })
     };
   }
 

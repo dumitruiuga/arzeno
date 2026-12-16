@@ -34,3 +34,4 @@ dist-test/
 
 # Reference repos, not part of the product
 inspiration/
+.inspiration 

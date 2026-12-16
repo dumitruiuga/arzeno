@@ -31,16 +31,16 @@ export class ProviderFactory {
 
     switch (config.type) {
       case 'OpenAI':
-        return new OpenAICompatibleProvider(config.baseUrl || 'https://api.openai.com/v1', config.model, config.apiKey, settings.timeoutSeconds, 'none');
+        return new OpenAICompatibleProvider(config.baseUrl || 'https://api.openai.com/v1', config.model, config.apiKey, settings.timeoutSeconds, 'none', config.modelPricing);
       case 'Anthropic':
-        return new OpenAICompatibleProvider(config.baseUrl || 'https://api.anthropic.com/v1', config.model, config.apiKey, settings.timeoutSeconds, 'none');
+        return new OpenAICompatibleProvider(config.baseUrl || 'https://api.anthropic.com/v1', config.model, config.apiKey, settings.timeoutSeconds, 'none', config.modelPricing);
       case 'OpenRouter':
-        return new OpenRouterProvider(config.baseUrl, config.model, config.apiKey, settings.timeoutSeconds);
+        return new OpenRouterProvider(config.baseUrl, config.model, config.apiKey, settings.timeoutSeconds, config.modelPricing);
       case 'GoogleGemini':
-        return new OpenAICompatibleProvider(config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta/openai', config.model, config.apiKey, settings.timeoutSeconds, 'none');
+        return new OpenAICompatibleProvider(config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta/openai', config.model, config.apiKey, settings.timeoutSeconds, 'none', config.modelPricing);
       case 'OpenAICompatible':
       default:
-        return new OpenAICompatibleProvider(config.baseUrl || 'http://localhost:11434/v1', config.model, config.apiKey, settings.timeoutSeconds);
+        return new OpenAICompatibleProvider(config.baseUrl || 'http://localhost:11434/v1', config.model, config.apiKey, settings.timeoutSeconds, 'template', config.modelPricing);
     }
   }
 }

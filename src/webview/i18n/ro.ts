@@ -32,6 +32,7 @@ const ro: Translation = {
   'metrics.totalTokens': 'Total tokeni, inclusiv promptul',
   'metrics.generationTime': 'Durată generare',
   'metrics.generationSpeed': 'Viteză generare',
+  'metrics.cost': 'Cost (USD)',
   'reference.attachedAfter': 'Atașat după mesaj',
   'reference.view': 'Vizualizează {path}',
   'reference.pastedText': 'text lipit',

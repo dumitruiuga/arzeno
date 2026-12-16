@@ -10,6 +10,8 @@ export interface ProviderConfig {
   modelContexts?: Record<string, number>;
   /** Whether each model accepts images: reported by the server, or set by the user in Settings. */
   modelVision?: Record<string, boolean>;
+  /** USD per 1M tokens for models whose price is known (set by the user, or from the built-in table). */
+  modelPricing?: Record<string, { input: number; output: number }>;
   apiKey: string;
 }
 

@@ -5,6 +5,7 @@ import { ArzenoAgent } from '../agent/arzeno/ArzenoAgent';
 import { ProviderFactory } from '../providers/ProviderFactory';
 import { OpenAICompatibleProvider } from '../providers/OpenAICompatibleProvider';
 import { AppSettings, ChatMode, DEFAULT_SETTINGS } from '../types';
+import { executeMaintenance, MAINTENANCE_USAGE, parseMaintenanceArgs } from './maintenance';
 
 /**
  * Arzeno without a window, for scripts and CI:
@@ -93,6 +94,12 @@ async function readStdin(): Promise<string> {
 }
 
 export async function main(argv: string[]): Promise<number> {
+  // doctor, gc and trace are offline maintenance; they never start a run.
+  if (argv[0] === 'doctor' || argv[0] === 'gc' || argv[0] === 'trace') {
+    const parsed = parseMaintenanceArgs(argv);
+    if (typeof parsed === 'string') { process.stderr.write(parsed + '\n' + MAINTENANCE_USAGE + '\n'); return 2; }
+    return executeMaintenance(parsed);
+  }
   const parsed = parseArguments(argv);
   if (typeof parsed === 'string') {
     process.stderr.write(parsed === 'help' ? `${USAGE}\n` : `${parsed}\n${USAGE}\n`);
