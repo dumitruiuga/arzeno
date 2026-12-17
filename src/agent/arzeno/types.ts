@@ -22,6 +22,8 @@ export interface AgentCallbacks {
   onThinking?: (content: string, streaming?: boolean) => void;
   /** The tool call the model is still writing (streaming), or undefined once the reply is complete. */
   onToolProgress?: (progress: ToolCallProgress | undefined) => void;
+  /** The active goal (marathon mode or the goal tool) while the agent works on it, undefined once it ends or is completed. */
+  onGoal?: (goal: string | undefined) => void;
   onToolLog?: (tool: string, content: string, filePath?: string) => void;
   onFileChange?: (change: FileChange) => void;
   onStatus?: (status: 'thinking' | 'tool' | 'idle' | 'error') => void;

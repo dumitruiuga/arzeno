@@ -134,6 +134,12 @@ export class ArzenoToolExecutor {
     this.settings = settings;
   }
 
+  /** Sets a goal without the model asking for it (marathon mode), unless one is already active. */
+  setAutoGoal(objective: string): void {
+    if (this.goal?.status === 'active') return;
+    this.goal = { objective, status: 'active' };
+  }
+
   /** The goal set with the goal tool, while one is active (the agent keeps going until it is complete, blocked or paused). */
   activeGoal(): string | undefined {
     return this.goal?.status === 'active' ? this.goal.objective : undefined;
@@ -1159,6 +1165,9 @@ export class ArzenoToolExecutor {
       case 'blocked':
       case 'pause': {
         if (!this.goal) return { success: false, output: '', error: 'No goal is set.' };
+        if (p.action === 'complete' && !(typeof p.reason === 'string' && p.reason.trim())) {
+          return { success: false, output: '', error: 'reason is required to complete a goal: state what you ran or checked (a test, build, command output) and what it showed. If you have not verified it yet, verify first.' };
+        }
         this.goal = { ...this.goal, status: p.action === 'complete' ? 'complete' : p.action === 'blocked' ? 'blocked' : 'paused', note: typeof p.reason === 'string' ? p.reason : undefined };
         return { success: true, output: `Goal marked ${this.goal.status}.` };
       }

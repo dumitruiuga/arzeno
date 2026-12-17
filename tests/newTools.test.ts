@@ -220,7 +220,10 @@ describe('goal and schedule tools', () => {
     return executor.execute({ id: '1', name: 'goal', parameters: { action: 'set', objective: 'tests green' } }).then(async (set) => {
       expect(set.success).toBe(true);
       expect(executor.activeGoal()).toBe('tests green');
-      await executor.execute({ id: '2', name: 'goal', parameters: { action: 'complete' } });
+      const bare = await executor.execute({ id: '2', name: 'goal', parameters: { action: 'complete' } });
+      expect(bare.success).toBe(false);
+      expect(executor.activeGoal()).toBe('tests green');
+      await executor.execute({ id: '3', name: 'goal', parameters: { action: 'complete', reason: 'npm test: 12 passed' } });
       expect(executor.activeGoal()).toBeUndefined();
     });
   });
@@ -307,7 +310,7 @@ describe('agent loop', () => {
     const { provider, calls } = scriptedProvider([
       call('1', 'goal', { action: 'set', objective: 'ship it' }),
       { content: 'status report' },
-      call('2', 'goal', { action: 'complete' }),
+      call('2', 'goal', { action: 'complete', reason: 'build passed' }),
       { content: 'finished' }
     ]);
     const messages: string[] = [];
@@ -315,6 +318,30 @@ describe('agent loop', () => {
     expect(calls).toHaveLength(4);
     expect(JSON.stringify(calls[2].messages)).toContain('The goal is still active: ship it');
     expect(messages[messages.length - 1]).toBe('finished');
+  });
+
+  it('marathon mode sets the goal itself and keeps going until it is completed', async () => {
+    const { provider, calls } = scriptedProvider([
+      { content: 'status report' },
+      call('1', 'goal', { action: 'complete', reason: 'tests: all passed' }),
+      { content: 'finished' }
+    ]);
+    await new ArzenoAgent(root, settings({ marathonMode: true }), [], [], { provider: provider as any }).run('fix the bug', quiet());
+    expect(calls).toHaveLength(3);
+    expect(JSON.stringify(calls[1].messages)).toContain('The goal is still active: fix the bug');
+  });
+
+  it('says so when the goal rounds run out without completion', async () => {
+    const { provider } = scriptedProvider(Array.from({ length: 10 }, (_, i) => ({ content: `report ${i}` })));
+    const messages: string[] = [];
+    await new ArzenoAgent(root, settings({ marathonMode: true }), [], [], { provider: provider as any }).run('fix the bug', quiet({ onAgentMessage: (content: string) => { messages.push(content); } }));
+    expect(messages[messages.length - 1]).toContain('not marked complete');
+  });
+
+  it('does not set a goal on its own outside marathon mode', async () => {
+    const { provider, calls } = scriptedProvider([{ content: 'done' }, { content: 'never' }]);
+    await new ArzenoAgent(root, settings(), [], [], { provider: provider as any }).run('fix the bug', quiet());
+    expect(calls).toHaveLength(1);
   });
 
   it('stops a tool that does not finish within the timeout', async () => {

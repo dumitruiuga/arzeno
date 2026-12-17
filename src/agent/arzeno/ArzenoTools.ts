@@ -410,7 +410,7 @@ export const ARZENO_TOOL_SCHEMAS: ToolDefinition[] = [
     name: 'goal',
     description: [
       'A goal for work that takes several turns: set it when the user gives you a larger objective ("get the tests green", "migrate X to Y"). While a goal is active and not complete, you are asked to keep going instead of stopping after a status report.',
-      '- action "set" (objective, with the check that proves it is done), "get", "complete" (only when the objective is really met and verified), "blocked" (reason: you need something only the user can give), "pause".'
+      '- action "set" (objective, with the check that proves it is done), "get", "complete" (only when the objective is really met and verified; reason is required: what you ran or checked and what it showed), "blocked" (reason: you need something only the user can give), "pause".'
     ].join('\n'),
     parameters: {
       type: 'object',

@@ -78,7 +78,8 @@ export const IconLayers = make(<><path d="m12 3 9 5-9 5-9-5Z" /><path d="m3 13 9
 export const IconCircle = make(<circle cx="12" cy="12" r="8" />, 'IconCircle');
 export const IconCheckCircle = make(<><circle cx="12" cy="12" r="9" /><path d="m8 12.5 2.5 2.5L16 9.5" /></>, 'IconCheckCircle');
 export const IconXCircle = make(<><circle cx="12" cy="12" r="9" /><path d="m15 9-6 6M9 9l6 6" /></>, 'IconXCircle');
-export const IconDot = make(<circle cx="12" cy="12" r="3" fill="currentColor" stroke="none" />, 'IconDot');
+export const IconTarget = make(<><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="5" /><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" /></>, 'IconTarget');
+export const IconDot =make(<circle cx="12" cy="12" r="3" fill="currentColor" stroke="none" />, 'IconDot');
 
 /** Brand mark: a soft gradient tile with a spark, used in the header and empty state. */
 export const BrandMark: React.FC<{ size?: number }> = ({ size = 22 }) => (

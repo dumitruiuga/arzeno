@@ -8,7 +8,7 @@ import { ShellCard, ToolChip, ToolChipTone, copyText } from './ToolChip';
 import { diffStats } from './diff';
 import { ApprovalCard, ApprovalRequest, DiffBody, PlanCard, QuestionCard, QuestionRequest, diffCounts } from './Prompts';
 import {
-  BrandMark, IconAlert, IconArrowDown, IconArrowUp, IconBot, IconBranch, IconCheck, IconChecklist, IconChevronDown,
+  BrandMark, IconAlert, IconArrowDown, IconArrowUp, IconTarget, IconBot, IconBranch, IconCheck, IconChecklist, IconChevronDown,
   IconChevronRight, IconCompress, IconCopy, IconDiff, IconExternal, IconEye, IconFile, IconFileMinus, IconFilePlus, IconFolder,
   IconGlobe, IconHistory, IconLayers, IconMaximize, IconMinimize, IconMonitor, IconMoon, IconMore, IconPaperclip, IconPencil, IconPointer,
   IconPlus, IconPuzzle, IconQuestion, IconRefresh, IconSearch, IconSettings, IconShield, IconSparkles, IconStop, IconSun, IconTerminal,
@@ -22,74 +22,12 @@ import { DesktopInspector, DesktopProject, DesktopSidebar } from './DesktopChrom
 import { BackgroundTasksPanel, FloatingWindow, PopOut, ShellOutput, TaskAgent } from './BackgroundTasks';
 import { ConversationSearchData, ConversationSearchPanel, ConversationSearchTab } from './ConversationSearch';
 import { conversationToHtml, ExportItem } from './exportHtml';
-
-const LARGE_PASTE_THRESHOLD = 4000;
-/** Longest side of an image sent to the model: larger photos cost far more tokens and upload time for no gain. */
-const MAX_IMAGE_SIDE = 1600;
-
-function readFileAsDataUrl(file: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => (typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('unreadable file')));
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}
-
-/** Scales an image down to MAX_IMAGE_SIDE (JPEG); small images and GIFs are kept as they are. */
-function shrinkImage(dataUrl: string): Promise<string> {
-  if (/^data:image\/gif/i.test(dataUrl)) return Promise.resolve(dataUrl);
-  return new Promise((resolve) => {
-    const image = new Image();
-    image.onload = () => {
-      const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(image.naturalWidth, image.naturalHeight));
-      if (scale === 1 && dataUrl.length < 1_500_000) { resolve(dataUrl); return; }
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(image.naturalWidth * scale);
-      canvas.height = Math.round(image.naturalHeight * scale);
-      const context = canvas.getContext('2d');
-      if (!context) { resolve(dataUrl); return; }
-      context.fillStyle = '#fff';
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      resolve(canvas.toDataURL('image/jpeg', 0.88));
-    };
-    image.onerror = () => resolve(dataUrl);
-    image.src = dataUrl;
-  });
-}
-const FILE_EXTENSIONS = 'ts|tsx|js|jsx|mjs|cjs|json|md|mdx|cs|csproj|sln|py|go|rs|java|kt|swift|rb|php|c|h|cpp|hpp|css|scss|less|html|htm|xml|xaml|yml|yaml|toml|ini|sql|sh|ps1|bat|vue|svelte|txt|env|config|props|razor|cshtml';
-const INLINE_PATH = new RegExp(`^((?:[A-Za-z]:[\\\\/])?[\\w@.\\-\\\\/]+\\.(?:${FILE_EXTENSIONS}))(?::(\\d+)(?:-\\d+)?)?$`, 'i');
-
-const isExecutingPlaceholder = (content: string): boolean =>
-  /^(?:FILE_PATH: [^\n]+\n)?\s*Executing\.\.\.\s*$/.test(content);
-const containsToolMarkup = (content: string): boolean => /<tool_call\b|<function=[^>]+>/i.test(content);
-const removeToolMarkup = (content: string): string => content
-  .replace(/(?:<tool_call>\s*)?<function=[^>]+>[\s\S]*?<\/function>(?:\s*<\/tool_call>)?/gi, '')
-  .replace(/<tool_call>\s*[\s\S]*?\s*<\/tool_call>/gi, '')
-  .replace(/<\/?(?:tool_call|function(?:=[^>]+)?|parameter(?:=[^>]+)?)\s*>/gi, '')
-  .replace(/\n{3,}/g, '\n\n')
-  .trim();
-const sanitizeTimelineItem = (item: any): any | undefined => {
-  if (item?.type !== 'message' || item.role !== 'agent') return item;
-  const content = removeToolMarkup(String(item.content || ''));
-  return content ? { ...item, content } : undefined;
-};
-const extractMarkdownDocument = (content: string): string | undefined => {
-  const match = content.trim().match(/^```(?:md|markdown)\s*\n([\s\S]*?)\n```$/i);
-  return match?.[1];
-};
-const baseName = (filePath: string): string => filePath.split(/[\\/]/).filter(Boolean).pop() || filePath;
-const folderOf = (filePath: string): string => {
-  const parts = filePath.replace(/\\/g, '/').split('/').filter(Boolean);
-  parts.pop();
-  return parts.slice(-3).join('/');
-};
-const formatTokens = (value: number): string => value >= 1000 ? `${(value / 1000).toFixed(value >= 10000 ? 0 : 1)}K` : String(value);
-const formatDuration = (ms: number): string => {
-  const seconds = Math.max(0, Math.round(ms / 1000));
-  return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s` : `${(ms / 1000).toFixed(seconds < 10 ? 1 : 0)}s`;
-};
+import { LARGE_PASTE_THRESHOLD, OpenPath, TimelineItem, baseName, containsToolMarkup, folderOf, isExecutingPlaceholder, readFileAsDataUrl, removeToolMarkup, sanitizeTimelineItem, shrinkImage } from './appHelpers';
+import { CopyButton, IconButton, MessageActions, MessageContent, MessageMetrics, ThinkingContent } from './MessageParts';
+import { ToolEntry } from './ToolEntries';
+import { AgentBody, AgentNode, SUBAGENT_MESSAGE, SubagentCard, buildRenderNodes, stepSummary } from './SubagentCards';
+import { ContextRing, WorkingIndicator, liveSpeed } from './StatusParts';
+import { FileBadge, FileChangeCard } from './FileChangeCard';
 
 export interface AppProps {
   onMessage: (msg: WebviewMessage) => void;
@@ -97,372 +35,7 @@ export interface AppProps {
   layoutWidth?: number;
 }
 
-type TimelineItem =
-  | { type: 'message'; role: string; content: string; streaming?: boolean; references?: PromptAttachment[]; metrics?: GenerationMetrics }
-  | { type: 'tool'; tool: string; content: string }
-  | { type: 'file-change'; change: FileChange; decision?: 'kept' | 'skipped' | 'undone' };
 
-type OpenPath = (filePath: string, line?: number) => void;
-
-const IconButton: React.FC<{ label: string; onClick?: () => void; children: React.ReactNode; className?: string; pressed?: boolean; expanded?: boolean; disabled?: boolean }> = ({ label, onClick, children, className, pressed, expanded, disabled }) => (
-  <button type="button" className={`icon-btn${className ? ` ${className}` : ''}`} onClick={onClick} title={label} aria-label={label} aria-pressed={pressed} aria-expanded={expanded} disabled={disabled}>
-    {children}
-  </button>
-);
-
-const CopyButton: React.FC<{ text: string; className?: string }> = ({ text, className }) => {
-  const [copied, setCopied] = useState(false);
-  const { t } = useI18n();
-  return (
-    <IconButton className={`${className || ''}${copied ? ' icon-btn-success' : ''}`} label={copied ? t('tool.copied') : t('tool.copy')} onClick={() => void copyText(text, setCopied)}>
-      {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
-    </IconButton>
-  );
-};
-
-const MessageActions: React.FC<{ role: string; content: string; onEdit: () => void; onRegenerate: () => void; onFork: () => void; onRewind: () => void; onDelete: () => void }> = ({ role, content, onEdit, onRegenerate, onFork, onRewind, onDelete }) => {
-  const { t } = useI18n();
-  return <div className="message-actions" aria-label={t('action.messageActions')}>
-    <CopyButton text={content} />
-    {role === 'user' && <IconButton label={t('action.editMessage')} onClick={onEdit}><IconPencil size={14} /></IconButton>}
-    <IconButton label={t('action.regenerate')} onClick={onRegenerate}><IconRefresh size={14} /></IconButton>
-    <IconButton label={t('action.forkConversation')} onClick={onFork}><IconBranch size={14} /></IconButton>
-    {role === 'user' && <IconButton label={t('action.rewind')} onClick={onRewind}><IconUndo size={14} /></IconButton>}
-    <IconButton className="icon-btn-danger" label={t('action.deleteMessage')} onClick={onDelete}><IconTrash size={14} /></IconButton>
-  </div>;
-};
-
-const MessageMetrics: React.FC<{ metrics?: GenerationMetrics }> = ({ metrics }) => {
-  const { t } = useI18n();
-  if (!metrics) return null;
-  return <div className="message-metrics" aria-label={t('metrics.generatedTokens')}>
-    {metrics.promptTokens !== undefined && <span title={metrics.promptTokensEstimated ? `${t('metrics.promptTokens')} (estimated: the server did not report usage)` : t('metrics.promptTokens')}>{metrics.promptTokensEstimated ? '~' : ''}{formatTokens(metrics.promptTokens)} in</span>}
-    <span title={t('metrics.generatedTokens')}>{formatTokens(metrics.tokens)} out</span>
-    <span title={t('metrics.generationTime')}>{formatDuration(metrics.durationMs)}</span>
-    <span title={t('metrics.generationSpeed')}>{metrics.tokensPerSecond.toFixed(1)} tok/s</span>
-    {metrics.costUsd !== undefined && <span title={t('metrics.cost')}>${metrics.costUsd.toFixed(4)}</span>}
-  </div>;
-};
-
-const MessageContent: React.FC<{ content: string; references?: PromptAttachment[]; onOpenReference: (path: string) => void; onOpenPath?: OpenPath; onOpenImage?: (image: PromptAttachment) => void; onOpenText?: (text: PromptAttachment) => void }> = ({ content, references, onOpenReference, onOpenPath, onOpenImage, onOpenText }) => {
-  const { t } = useI18n();
-  const markdownDocument = extractMarkdownDocument(content);
-  const renderedContent = markdownDocument ?? content;
-  return <>
-    <div className={`message-content${markdownDocument !== undefined ? ' markdown-document' : ''}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          pre: ({ children }) => <div className="markdown-pre">{children}</div>,
-          code: ({ className, children, ...props }) => {
-            const value = String(children).replace(/\n$/, '');
-            const isBlock = Boolean(className) || value.includes('\n');
-            if (!isBlock) {
-              const pathMatch = onOpenPath ? value.trim().match(INLINE_PATH) : null;
-              if (pathMatch) {
-                return <button type="button" className="inline-path" onClick={() => onOpenPath!(pathMatch[1], pathMatch[2] ? Number(pathMatch[2]) : undefined)} title={t('tool.openFile')}>{value}</button>;
-              }
-              return <code {...props}>{children}</code>;
-            }
-            return <div className="code-block">
-              <div className="code-block-head">
-                <span className="code-language">{className?.replace('language-', '') || 'text'}</span>
-                <CopyButton text={value} />
-              </div>
-              <code {...props}>{value}</code>
-            </div>;
-          },
-          a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a>,
-          table: ({ children }) => <div className="table-wrap"><table>{children}</table></div>
-        }}
-      >
-        {renderedContent}
-      </ReactMarkdown>
-    </div>
-    {references && references.length > 0 && <div className="message-references" aria-label={t('reference.attachedReferences')}>
-      {references.map((reference) => reference.kind === 'image' && reference.content ? (
-        <button className="ref-chip ref-image" key={reference.path} onClick={() => onOpenImage?.(reference)} title={`View ${reference.path}`}>
-          <img src={reference.content} alt={reference.path} />
-        </button>
-      ) : reference.kind === 'pasted-text' && reference.content ? (
-        <button className="ref-chip" key={reference.path} onClick={() => onOpenText?.(reference)} title={t('reference.viewPastedText')}>
-          <IconFile size={13} /><span>{t('reference.pastedText')}</span><small>{Math.round(reference.content.length / 1000)}K</small>
-        </button>
-      ) : reference.kind === 'element' && reference.content ? (
-        <button className="ref-chip" key={reference.path} onClick={() => onOpenText?.(reference)} title={t('reference.viewElement')}>
-          <IconPointer size={13} /><span>{reference.path}</span>
-        </button>
-      ) : <button className="ref-chip" key={reference.path} onClick={() => onOpenReference(reference.path)} title={`Open ${reference.path}`}>
-        {reference.kind === 'folder' ? <IconFolder size={13} /> : <IconFile size={13} />}<span>{baseName(reference.path)}</span>
-      </button>)}
-    </div>}
-  </>;
-};
-
-const ThinkingContent: React.FC<{ content: string; live: boolean }> = ({ content, live }) => {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  // How long the reasoning is (estimated at ~4 characters a token), so a long one reads as something to open.
-  const tokens = Math.ceil(content.length / 4);
-  return <div className={`thinking${open ? ' thinking-open' : ''}${live ? ' thinking-live' : ''}`}>
-    <button type="button" className="thinking-toggle" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
-      <IconSparkles size={13} />
-      <span className={live ? 'shimmer-text' : ''}>{t('thinking')}</span>
-      <span className="thinking-preview">{content.replace(/\s+/g, ' ').slice(0, 120)}</span>
-      {tokens >= 50 && <span className="thinking-size" title={t('thinking.open')}>{t('thinking.tokens', { count: formatTokens(tokens) })}</span>}
-      <IconChevronRight size={13} className="thinking-chevron" />
-    </button>
-    {open && <div className="thinking-body"><MessageContent content={content} onOpenReference={() => undefined} /></div>}
-  </div>;
-};
-
-const toolMeta = (tool: string, t: (key: string) => string): { label: string; icon: React.ReactNode } => {
-  const size = 14;
-  if (['read_file', 'read_files', 'get_file_analysis', 'record_file_analysis'].includes(tool)) return { label: t('tool.label.read'), icon: <IconEye size={size} /> };
-  if (['write_file', 'write_temp_file', 'create_directory'].includes(tool)) return { label: t('tool.label.write'), icon: <IconFilePlus size={size} /> };
-  if (['edit_file', 'multi_replace_string_in_file'].includes(tool)) return { label: t('tool.label.edit'), icon: <IconPencil size={size} /> };
-  if (tool === 'delete_file') return { label: t('tool.label.delete'), icon: <IconFileMinus size={size} /> };
-  if (['glob', 'list_directory', 'get_project_structure', 'get_file_language'].includes(tool)) return { label: t('tool.label.files'), icon: <IconFolder size={size} /> };
-  if (['grep', 'search_code', 'find_symbol_references'].includes(tool)) return { label: t('tool.label.search'), icon: <IconSearch size={size} /> };
-  if (['run_terminal', 'run_commands', 'build_project', 'run_tests', 'install_package', 'git_status', 'git_diff', 'shell_output', 'kill_shell'].includes(tool)) return { label: t('tool.label.run'), icon: <IconTerminal size={size} /> };
-  if (tool === 'task') return { label: t('tool.label.subagent'), icon: <IconBot size={size} /> };
-  if (tool === 'web_fetch') return { label: t('tool.label.fetch'), icon: <IconGlobe size={size} /> };
-  if (tool === 'browser') return { label: t('tool.label.browser'), icon: <IconGlobe size={size} /> };
-  if (tool === 'ask_user') return { label: t('tool.label.question'), icon: <IconQuestion size={size} /> };
-  if (tool === 'todo_write') return { label: t('tool.label.todos'), icon: <IconChecklist size={size} /> };
-  if (tool === 'exit_plan_mode') return { label: t('tool.label.plan'), icon: <IconChecklist size={size} /> };
-  if (tool.includes('skill')) return { label: t('tool.label.skill'), icon: <IconPuzzle size={size} /> };
-  if (tool === 'guidance') return { label: t('tool.label.guidance'), icon: <IconSparkles size={size} /> };
-  return { label: tool.replace(/_/g, ' '), icon: <IconLayers size={size} /> };
-};
-
-const parseTodos = (content: string): Array<{ status: 'done' | 'active' | 'pending'; text: string }> | undefined => {
-  const lines = content.split('\n').map((line) => line.trim()).filter(Boolean);
-  const items = lines.map((line) => {
-    const match = line.match(/^\[(x|~| )\]\s+(.*)$/i);
-    return match ? { status: match[1].toLowerCase() === 'x' ? 'done' as const : match[1] === '~' ? 'active' as const : 'pending' as const, text: match[2] } : undefined;
-  });
-  return items.length > 0 && items.every(Boolean) ? items as Array<{ status: 'done' | 'active' | 'pending'; text: string }> : undefined;
-};
-
-const TodoCard: React.FC<{ items: Array<{ status: 'done' | 'active' | 'pending'; text: string }> }> = ({ items }) => {
-  const { t } = useI18n();
-  const done = items.filter((item) => item.status === 'done').length;
-  return <div className="todo-card">
-    <div className="todo-head">
-      <IconChecklist size={14} />
-      <span>{t('todo.title')}</span>
-      <span className="todo-count">{done}/{items.length}</span>
-      <span className="todo-bar"><span style={{ width: `${items.length ? (done / items.length) * 100 : 0}%` }} /></span>
-    </div>
-    <ul className="todo-list">
-      {items.map((item, index) => <li className={`todo-item todo-${item.status}`} key={`${index}-${item.text}`}>
-        <span className="todo-check">{item.status === 'done' ? <IconCheck size={11} strokeWidth={2.5} /> : null}</span>
-        <span className="todo-text">{item.text}</span>
-      </li>)}
-    </ul>
-  </div>;
-};
-
-const ToolEntry: React.FC<{ tool: string; content: string; isLatestTodo: boolean; onOpenFile: OpenPath }> = ({ tool, content, isLatestTodo, onOpenFile }) => {
-  const { t } = useI18n();
-  let body = content;
-  const fileMatch = body.match(/^FILE_PATH: ([^\n]+)\n/);
-  const filePath = fileMatch?.[1];
-  if (fileMatch) body = body.slice(fileMatch[0].length);
-  let badge: string | undefined;
-  const subAgent = body.match(/^\[sub-agent: ([^\]]+)\]\s*/);
-  if (subAgent) { badge = t('tool.label.subagent'); body = body.slice(subAgent[0].length); }
-  body = body.replace(/^🧩\s*(?:Skill workflow · )?/u, '').replace(/^Success:\s*/, '');
-
-  const todos = tool === 'todo_write' ? parseTodos(body) : undefined;
-  if (todos && isLatestTodo) return <div className="timeline-tool"><TodoCard items={todos} /></div>;
-
-  const isError = /^(?:Error|ERROR)\b/.test(body.trim()) || tool.includes('error');
-  const rangeMatch = body.match(/^\s*Lines (\d+)-(\d+) of (\d+)\s*\n/i);
-  if (rangeMatch) body = body.slice(rangeMatch[0].length);
-  const { label, icon } = toolMeta(tool, t);
-  let detail: string;
-  let subtitle: string | undefined;
-  if (filePath) {
-    detail = baseName(filePath);
-    subtitle = [folderOf(filePath), rangeMatch ? `${rangeMatch[1]}-${rangeMatch[2]} / ${rangeMatch[3]}` : ''].filter(Boolean).join(' · ') || undefined;
-  } else if (body.startsWith('$ ')) {
-    // The command (one or more leading "$ " lines) and what it printed: shown together as a shell card.
-    const all = body.split('\n');
-    let count = 0;
-    while (count < all.length && all[count].startsWith('$ ')) count++;
-    return <div className="timeline-tool"><ShellCard icon={icon} name={label} command={all.slice(0, count).map((line) => line.slice(2)).join('\n')} output={all.slice(count).join('\n')} isError={isError} /></div>;
-  } else if (todos) {
-    detail = t('todo.updated', { done: todos.filter((item) => item.status === 'done').length, total: todos.length });
-  } else {
-    detail = body.split('\n').find((line) => line.trim())?.trim().replace(/^Error:\s*/, '').slice(0, 160) || '';
-  }
-  const tone: ToolChipTone = isError ? 'error' : 'success';
-  return <div className="timeline-tool">
-    <ToolChip
-      icon={icon}
-      name={label}
-      detail={detail}
-      subtitle={subtitle}
-      badge={badge}
-      content={body}
-      tone={tone}
-      lineStart={rangeMatch ? Number(rangeMatch[1]) : undefined}
-      onOpenFile={filePath ? () => onOpenFile(filePath) : undefined}
-      onOpenPath={onOpenFile}
-    />
-  </div>;
-};
-
-const SUBAGENT_PREFIX = /\[sub-agent: ([^\]]+)\]\s*/;
-/** A sub-agent's own text between its tool calls (logged as this pseudo-tool by the agent). */
-const SUBAGENT_MESSAGE = 'subagent_message';
-
-/** A sub-agent's progress logs and final report, gathered under one card. */
-interface AgentNode {
-  kind: 'agent';
-  index: number;
-  label: string;
-  agentType?: string;
-  steps: Array<{ tool: string; content: string }>;
-  report?: string;
-  failed?: boolean;
-}
-type RenderNode = { kind: 'item'; item: TimelineItem; index: number } | AgentNode;
-
-/** Groups "[sub-agent: label]" tool logs (possibly interleaved, when sub-agents run in parallel) into one node per sub-agent. */
-const buildRenderNodes = (timeline: TimelineItem[]): RenderNode[] => {
-  const nodes: RenderNode[] = [];
-  const open = new Map<string, AgentNode>();
-  timeline.forEach((item, index) => {
-    if (item.type === 'message' && item.role === 'user') open.clear();
-    if (item.type === 'tool') {
-      const match = item.content.match(SUBAGENT_PREFIX);
-      const prefixOk = match && /^(?:FILE_PATH: [^\n]+\n)?\[sub-agent: /.test(item.content);
-      if (match && prefixOk) {
-        const label = match[1];
-        let node = open.get(label);
-        if (!node) {
-          node = { kind: 'agent', index, label, steps: [] };
-          open.set(label, node);
-          nodes.push(node);
-        }
-        const content = item.content.replace(SUBAGENT_PREFIX, '');
-        const started = content.match(/^Started \(([\w-]+)\)$/);
-        if (started) node.agentType = started[1];
-        else node.steps.push({ tool: item.tool, content });
-        return;
-      }
-      if (item.tool === 'task') {
-        const [first, ...rest] = item.content.split('\n');
-        const node = open.get(first.trim());
-        if (node) {
-          node.report = rest.join('\n').trim();
-          node.failed = /^Error\b/.test(node.report);
-          // The sub-agent's last message is its report: shown once, as the report.
-          const lastStep = node.steps[node.steps.length - 1];
-          if (lastStep?.tool === SUBAGENT_MESSAGE && lastStep.content.trim() === node.report) node.steps.pop();
-          open.delete(first.trim());
-          return;
-        }
-      }
-    }
-    nodes.push({ kind: 'item', item, index });
-  });
-  return nodes;
-};
-
-const stepSummary = (step: { tool: string; content: string }, t: (key: string) => string): string => {
-  if (step.tool === SUBAGENT_MESSAGE) return step.content.replace(/\s+/g, ' ').trim().slice(0, 140);
-  const fileMatch = step.content.match(/^FILE_PATH: ([^\n]+)\n/);
-  const body = fileMatch ? step.content.slice(fileMatch[0].length) : step.content;
-  const detail = fileMatch ? baseName(fileMatch[1]) : (body.split('\n').find((line) => line.trim()) || '').replace(/^\$\s*/, '').replace(/^Error:\s*/, '').slice(0, 90);
-  return `${toolMeta(step.tool, t).label} ${detail}`.trim();
-};
-
-const SubagentCard: React.FC<{ node: AgentNode; running: boolean; onOpenFile: OpenPath; onShowContext: (label: string) => void; renderMarkdown: (content: string) => React.ReactNode }> = ({ node, running, onOpenFile, onShowContext, renderMarkdown }) => {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const state = node.report !== undefined ? (node.failed ? 'failed' : 'done') : running ? 'running' : 'stopped';
-  const last = node.steps[node.steps.length - 1];
-  const toolUses = node.steps.filter((step) => step.tool !== SUBAGENT_MESSAGE).length;
-  const typeLabel = node.agentType === 'general-purpose' ? t('agent.general') : t('agent.explore');
-  return <div className={`agent-card agent-${state}${open ? ' agent-open' : ''}`}>
-    <button type="button" className="agent-head" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
-      <span className="agent-icon"><IconBot size={14} /></span>
-      <span className="agent-title">
-        <strong>{node.label}</strong>
-        <small>{typeLabel} · {t('agent.toolUses', { count: toolUses })}</small>
-      </span>
-      <span className={`agent-state agent-state-${state}`}>
-        {state === 'running' ? <span className="agent-spinner" aria-hidden="true" /> : state === 'done' ? <IconCheck size={11} strokeWidth={2.6} /> : state === 'failed' ? <IconX size={11} strokeWidth={2.6} /> : null}
-        <span>{t(`agent.${state}`)}</span>
-      </span>
-      <IconChevronRight size={13} className="agent-chevron" />
-    </button>
-    <button type="button" className="agent-context-btn" onClick={() => onShowContext(node.label)} title={t('agent.viewContext')} aria-label={t('agent.viewContext')}><IconEye size={13} /></button>
-    {!open && state === 'running' && last && <div className="agent-last"><span className="shimmer-text">{stepSummary(last, t)}</span></div>}
-    {open && <AgentBody node={node} onOpenFile={onOpenFile} renderMarkdown={renderMarkdown} />}
-  </div>;
-};
-
-/** A sub-agent's messages, tool calls and report: in its card, in Background tasks and in a pop-out window. */
-const AgentBody: React.FC<{ node: AgentNode; onOpenFile: OpenPath; renderMarkdown: (content: string) => React.ReactNode }> = ({ node, onOpenFile, renderMarkdown }) => {
-  const { t } = useI18n();
-  return <div className="agent-body">
-    {node.steps.length > 0 && <div className="agent-steps">
-      {node.steps.map((step, index) => step.tool === SUBAGENT_MESSAGE
-        ? <div className="agent-message" key={index}>{renderMarkdown(step.content)}</div>
-        : <ToolEntry key={index} tool={step.tool} content={step.content} isLatestTodo={false} onOpenFile={onOpenFile} />)}
-    </div>}
-    {node.report && <div className="agent-report">
-      <small>{t('agent.report')}</small>
-      {renderMarkdown(node.report.replace(/^Error:\s*/, ''))}
-    </div>}
-    {node.steps.length === 0 && !node.report && <span className="tasks-empty">{t('tasks.agentStarting')}</span>}
-  </div>;
-};
-
-/** Tokens a second of a reply in progress; unknown (0) in its first second, when a single chunk would give an absurd figure. */
-const liveSpeed = (tokens: number, sinceFirstTokenMs: number): number => (sinceFirstTokenMs >= 1000 ? tokens / (sinceFirstTokenMs / 1000) : 0);
-
-const WorkingIndicator: React.FC<{ status: string; startedAt?: number; metrics?: GenerationMetrics; toolProgress?: ToolCallProgress }> = ({ status, startedAt, metrics, toolProgress }) => {
-  const { t } = useI18n();
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const elapsed = startedAt ? now - startedAt : metrics?.durationMs;
-  // While the model writes a tool call (a whole file can take minutes), say what it is writing instead of "Thinking".
-  const label = toolProgress
-    ? toolProgress.target
-      ? t('status.writingFile', { file: toolProgress.target.split(/[\\/]/).pop() || toolProgress.target })
-      : t('status.writingTool', { tool: toolProgress.name })
-    : status === 'tool' ? t('status.tool') : t('status.thinking');
-  return <div className="working-indicator" role="status" aria-live="polite" title={toolProgress?.target}>
-    <span className="working-orb" aria-hidden="true"><span /><span /><span /></span>
-    <span className="shimmer-text">{label}</span>
-    {toolProgress
-      ? <span className="working-meta">{elapsed !== undefined && elapsed > 0 ? `${formatDuration(elapsed)} · ` : ''}{formatTokens(toolProgress.tokens)} tok{elapsed !== undefined && elapsed >= 2000 && toolProgress.tokens > 0 ? ` · ${(toolProgress.tokens / (elapsed / 1000)).toFixed(1)} tok/s` : ''}</span>
-      : elapsed !== undefined && elapsed > 0 && <span className="working-meta">{formatDuration(elapsed)}{metrics && metrics.tokens > 0 ? ` · ${formatTokens(metrics.tokens)} tok` : ''}{metrics && metrics.tokens > 0 && metrics.tokensPerSecond > 0 ? ` · ${metrics.tokensPerSecond.toFixed(1)} tok/s` : ''}</span>}
-  </div>;
-};
-
-const ContextRing: React.FC<{ used: number; max: number; onClick: () => void; label: string }> = ({ used, max, onClick, label }) => {
-  const ratio = max > 0 ? Math.min(1, used / max) : 0;
-  const radius = 7;
-  const circumference = 2 * Math.PI * radius;
-  const tone = ratio > 0.85 ? 'context-ring-high' : ratio > 0.6 ? 'context-ring-mid' : '';
-  return <button type="button" className={`context-ring ${tone}`} onClick={onClick} title={`${label} · ${Math.round(ratio * 100)}%`} aria-label={`${label} ${Math.round(ratio * 100)}%`}>
-    <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-      <circle cx="9" cy="9" r={radius} className="context-ring-track" />
-      <circle cx="9" cy="9" r={radius} className="context-ring-value" strokeDasharray={circumference} strokeDashoffset={circumference * (1 - ratio)} />
-    </svg>
-    <span>{Math.round(ratio * 100)}%</span>
-  </button>;
-};
 export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [status, setStatus] = useState<string>('idle');
@@ -575,6 +148,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const hadReady = useRef(false);
   const [liveMetrics, setLiveMetrics] = useState<GenerationMetrics>();
   const [toolProgress, setToolProgress] = useState<ToolCallProgress>();
+  const [activeGoal, setActiveGoal] = useState<string>();
   const liveStartedAt = useRef<number>();
   /** When the first token of the reply arrived: the speed is counted from there, not from the request (which includes reading the prompt). */
   const liveFirstTokenAt = useRef<number>();
@@ -826,6 +400,9 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
         case 'tool-progress':
           setToolProgress(msg.progress);
           break;
+        case 'goal':
+          setActiveGoal(msg.goal);
+          break;
         case 'tool-log':
           setTimeline((prev) => {
             if (isExecutingPlaceholder(String(msg.content || ''))) return prev;
@@ -862,6 +439,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           previousStatus.current = msg.status;
           setStatus(msg.status);
           if (msg.status !== 'thinking') setToolProgress(undefined);
+          if (msg.status === 'idle' || msg.status === 'error') setActiveGoal(undefined);
           if (msg.status === 'thinking' || msg.status === 'tool') {
             setError('');
           }
@@ -1325,6 +903,15 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
               <IconArrowUp size={15} />
               <span className="update-dot" aria-hidden="true" />
             </IconButton>
+          )}
+          {(settings?.marathonMode || activeGoal) && (
+            <span
+              className={`goal-badge${activeGoal ? ' goal-badge-active' : ''}`}
+              title={activeGoal ? t('app.goalActive', { goal: activeGoal.split('\n')[0].slice(0, 160) }) : t('app.marathonOn')}
+              aria-label={activeGoal ? t('app.goalActive', { goal: activeGoal.split('\n')[0].slice(0, 160) }) : t('app.marathonOn')}
+            >
+              <IconTarget size={14} />
+            </span>
           )}
           <ContextRing used={contextInfo.usedTokens} max={contextInfo.maxTokens} onClick={toggleContext} label={t('action.viewContext')} />
           <div className="menu-anchor" ref={headerMenuRef}>
@@ -1914,72 +1501,4 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       onCompress={() => onMessage({ type: 'compress-context' })}
     />}
   </div>;
-};
-
-const FileBadge: React.FC<{ name: string }> = ({ name }) => {
-  const extension = (name.split('.').pop() || '').toLowerCase();
-  const family = /^(ts|tsx|mts|cts)$/.test(extension) ? 'ts' : /^(js|jsx|mjs|cjs)$/.test(extension) ? 'js' : /^(cs|csproj|sln|razor|cshtml)$/.test(extension) ? 'cs'
-    : /^(json|yml|yaml|toml|xml|config|props)$/.test(extension) ? 'data' : /^(css|scss|less|html|htm|vue|svelte)$/.test(extension) ? 'web' : /^(md|mdx|txt)$/.test(extension) ? 'doc' : /^(py)$/.test(extension) ? 'py' : 'other';
-  return <span className={`file-badge file-badge-${family}`} aria-hidden="true">{extension.slice(0, 4) || 'file'}</span>;
-};
-
-interface FileChangeCardProps {
-  change: FileChange;
-  decision?: 'kept' | 'skipped' | 'undone';
-  onOpen: () => void;
-  onOpenDiff: () => void;
-  onUndo: () => void;
-  onDecision: (decision: 'kept' | 'skipped') => void;
-}
-
-const FileChangeCard: React.FC<FileChangeCardProps> = ({ change, decision, onOpen, onOpenDiff, onUndo, onDecision }) => {
-  const { t } = useI18n();
-  const { added, removed } = useMemo(() => diffCounts(change.oldContent, change.newContent), [change.oldContent, change.newContent]);
-  const [showDiff, setShowDiff] = useState(added + removed <= 60);
-  const [maximizeDiff, setMaximizeDiff] = useState(false);
-  const fileName = baseName(change.filePath);
-  const folderName = folderOf(change.filePath);
-  return (
-    <div className={`change-card${decision ? ` change-decided change-${decision}` : ''}`}>
-      <div className="change-head">
-        <button className="change-file" onClick={onOpen} title={t('settings.openFile')}>
-          <FileBadge name={fileName} />
-          <span className="change-path"><strong>{fileName}</strong><small>{folderName || t('settings.workspaceRoot')}</small></span>
-        </button>
-        <span className="diff-stat"><b>+{added}</b><i>−{removed}</i></span>
-        <div className="change-tools">
-          <IconButton label={t('settings.openFile')} onClick={onOpen}><IconExternal size={14} /></IconButton>
-          <IconButton label={t('change.openDiff')} onClick={onOpenDiff}><IconDiff size={14} /></IconButton>
-          {showDiff && <IconButton label={t('settings.maximizeDiff')} onClick={() => setMaximizeDiff(true)}><IconMaximize size={13} /></IconButton>}
-          <IconButton label={showDiff ? t('settings.hideDiff') : t('settings.showDiff')} onClick={() => setShowDiff((value) => !value)} pressed={showDiff}><IconChevronDown size={14} className={showDiff ? 'rotate-180' : ''} /></IconButton>
-        </div>
-      </div>
-      {showDiff && (
-        <div className={`diff-view diff-compact${maximizeDiff ? ' diff-maximized' : ''}`}>
-          {maximizeDiff && (
-            <div className="diff-maximized-head">
-              <FileBadge name={fileName} /><strong>{fileName}</strong><span className="diff-stat"><b>+{added}</b><i>−{removed}</i></span>
-              <IconButton label={t('settings.restoreDiff')} onClick={() => setMaximizeDiff(false)}><IconMinimize size={14} /></IconButton>
-            </div>
-          )}
-          <DiffBody oldContent={change.oldContent} newContent={change.newContent} limit={maximizeDiff ? 2000 : 160} />
-        </div>
-      )}
-      <div className="change-foot">
-        <span className="change-summary">{change.created ? t('settings.newFileCreated') : change.newContent === '' ? t('change.deleted') : t('settings.fileUpdated')}</span>
-        {!decision ? (
-          <div className="change-decisions">
-            <button className="btn btn-quiet btn-small" onClick={onUndo} title={t('change.undoTitle')}><IconUndo size={13} />{t('change.undo')}</button>
-            <button className="btn btn-quiet btn-small" onClick={() => onDecision('skipped')} title={t('change.dismissTitle')}>{t('change.dismiss')}</button>
-            <button className="btn btn-primary btn-small" onClick={() => onDecision('kept')}><IconCheck size={13} />{t('change.keep')}</button>
-          </div>
-        ) : (
-          <div className="change-decisions">
-            <span className={`decision-pill decision-${decision}`}>{t(`change.decision.${decision}`)}</span>
-            {decision === 'undone' && <button className="btn btn-quiet btn-small" onClick={onOpen}>{t('settings.openRestoredFile')}</button>}
-          </div>
-        )}
-      </div>
-    </div>
-  );
 };
