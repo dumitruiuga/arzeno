@@ -22,6 +22,16 @@ RUN apt-get update \
       chromium fonts-liberation fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system --add safe.directory '*'
+# Toolchain for projects the agent builds (cargo, pip and npm packages with native parts) and the Docker client.
+# The client does nothing until a Docker socket is mounted (see docs/SELF_HOSTING.md).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev python3 python3-pip python3-venv unzip \
+ && install -m 0755 -d /etc/apt/keyrings \
+ && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
+ && echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" > /etc/apt/sources.list.d/docker.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends docker-ce-cli docker-compose-plugin docker-buildx-plugin \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 # The bundles carry their dependencies: no node_modules at runtime.
 COPY --from=build /src/out/server ./out/server

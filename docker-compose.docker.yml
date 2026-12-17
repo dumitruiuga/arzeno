@@ -1,0 +1,14 @@
+# Optional: lets the agent run Docker (build and test images, docker compose) on this machine.
+# The image already has the Docker client; this file adds the socket. Start:
+#   DOCKER_GID=$(getent group docker | cut -d: -f3) docker compose -f docker-compose.yml -f docker-compose.docker.yml up -d
+#
+# WARNING: the Docker socket is root on this machine. Anyone who controls the agent can start a privileged container,
+# read every volume (including arzeno-data) and reach the host. Use it only on a server you trust, behind the login.
+services:
+  arzeno:
+    environment:
+      # The agent runs as PUID:PGID without extra groups, so its group must be the one that owns the socket.
+      PGID: "${DOCKER_GID:?set DOCKER_GID to the host's docker group id (getent group docker | cut -d: -f3)}"
+    volumes:
+      # In a "docker run -v" the agent starts, the left side is a path on the HOST, not inside this container.
+      - /var/run/docker.sock:/var/run/docker.sock

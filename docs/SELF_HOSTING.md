@@ -89,6 +89,22 @@ docker restart arzeno                             # needed after either command
 Sessions last 30 days on devices where "keep me signed in" is checked (`ARZENO_SESSION_DAYS`), 12 hours otherwise.
 "Sign out everywhere" and a password change end every session at once.
 
+## Building and testing projects, and Docker for the agent
+
+The image has a C toolchain (`gcc`, `make`, `pkg-config`, `libssl-dev`), Python 3 and the Docker client, so the agent
+can build Rust, Python and Node projects with native parts. It runs as an ordinary user and cannot `apt install`;
+tools like `cargo` it installs in its own home (`/agent-home`).
+
+To let the agent run Docker too (build images, `docker compose`), add the socket with the override file:
+
+```bash
+DOCKER_GID=$(getent group docker | cut -d: -f3) docker compose -f docker-compose.yml -f docker-compose.docker.yml up -d
+```
+
+**The Docker socket is root on the host.** The agent can start a privileged container, read every volume (including
+`arzeno-data` with the API keys) and reach the host. Enable it only on a server you trust. In a `docker run -v` the agent
+starts, the left side is a path on the host, not inside the Arzeno container.
+
 ## VS Code in the browser (optional)
 
 `docker compose --profile vscode up -d` starts code-server on port 8766 with the same projects folder and its own
