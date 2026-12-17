@@ -445,6 +445,7 @@ const ro: Translation = {
   'settings.copyDetails': 'Copiază detaliile',
   'settings.showDetails': 'Arată detaliile pentru {name}',
   'app.moreActions': 'Mai multe acțiuni',
+  'app.updateAvailable': 'Versiune nouă disponibilă: {version}',
   'app.workspace': 'Workspace',
   'app.matches': 'potriviri',
   'app.closeSearch': 'Închide căutarea',

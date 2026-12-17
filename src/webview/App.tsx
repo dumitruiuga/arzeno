@@ -468,6 +468,8 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [status, setStatus] = useState<string>('idle');
   const [error, setError] = useState<string>('');
   const [showSettings, setShowSettings] = useState(false);
+  /** When set, the settings panel opens directly on this category (the update badge asks for 'about'). */
+  const [settingsCategory, setSettingsCategory] = useState<string | undefined>();
   const [showHeaderMenu, setShowHeaderMenu] = useState(false);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [providerModels, setProviderModels] = useState<Record<string, Array<{ id: string; contextLength?: number }>>>({});
@@ -1272,6 +1274,16 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
               <IconLayers />{runningTasks > 0 && <span className="tasks-badge">{runningTasks}</span>}
             </IconButton>
           )}
+          {updateInfo?.available && updateInfo.latest && (
+            <IconButton
+              className="update-btn"
+              label={t('app.updateAvailable', { version: updateInfo.latest.version })}
+              onClick={() => { setSettingsCategory('about'); setShowSettings(true); setShowHistory(false); setShowContext(false); setShowHeaderMenu(false); }}
+            >
+              <IconArrowUp size={15} />
+              <span className="update-dot" aria-hidden="true" />
+            </IconButton>
+          )}
           <ContextRing used={contextInfo.usedTokens} max={contextInfo.maxTokens} onClick={toggleContext} label={t('action.viewContext')} />
           <div className="menu-anchor" ref={headerMenuRef}>
             <IconButton label={t('app.moreActions')} expanded={showHeaderMenu} pressed={showHeaderMenu} onClick={() => setShowHeaderMenu((open) => !open)}><IconMore /></IconButton>
@@ -1451,7 +1463,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
         </div>
       )}
 
-      {showSettings && <SettingsPanel initialSettings={settings} providerModels={providerModels} storeItems={storeItems} installedItems={installedItems} providerStatus={providerStatus} storeUpdates={storeUpdates} storeStatus={storeStatus} updateInfo={updateInfo} onMessage={onMessage} onClose={() => setShowSettings(false)} />}
+      {showSettings && <SettingsPanel initialCategory={settingsCategory} initialSettings={settings} providerModels={providerModels} storeItems={storeItems} installedItems={installedItems} providerStatus={providerStatus} storeUpdates={storeUpdates} storeStatus={storeStatus} updateInfo={updateInfo} onMessage={onMessage} onClose={() => setShowSettings(false)} />}
 
       <div className="conversation" ref={conversationRef} onScroll={handleConversationScroll}>
         {timeline.length === 0 && !error && (

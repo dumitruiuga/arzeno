@@ -8,6 +8,8 @@ import { guessVisionFromName, InstalledItem, StoreItem, AppSettings, ProviderCon
 type SettingsData = AppSettings;
 
 export interface SettingsPanelProps {
+  /** Category the panel opens on (the header update badge asks for 'about'); defaults to 'interface'. */
+  initialCategory?: string;
   initialSettings: SettingsData | null;
   providerModels: Record<string, Array<{ id: string; contextLength?: number; vision?: boolean }>>;
   storeItems: StoreItem[];
@@ -91,9 +93,12 @@ const JsonSetting: React.FC<{ label: string; hint: string; invalid: string; valu
   );
 };
 
-export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialSettings, providerModels, storeItems, installedItems = [], providerStatus = {}, storeUpdates = {}, storeStatus, updateInfo, onMessage, onClose }) => {
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, initialSettings, providerModels, storeItems, installedItems = [], providerStatus = {}, storeUpdates = {}, storeStatus, updateInfo, onMessage, onClose }) => {
   const { lang, setLang, t } = useI18n();
   const [activeCategory, setActiveCategory] = useState('interface');
+  useEffect(() => {
+    if (initialCategory) setActiveCategory(initialCategory);
+  }, [initialCategory]);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const askRemove = (title: string, detail: string, confirmLabel: string, onConfirm: () => void) => setConfirmRequest({ title, detail, confirmLabel, onConfirm });
   // The About section asks for the update status when it is opened (a recent check is reused by the host).

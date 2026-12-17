@@ -806,6 +806,9 @@ kbd { padding: 1px 5px; border: 1px solid var(--border-strong); border-bottom-wi
 .agent-message p:last-child { margin-bottom: 0; }
 /* Background tasks: sub-agents and background commands, expandable in place or popped out into windows. */
 .tasks-btn { position: relative; }
+/* Update badge: a quiet arrow with a small accent dot, shown only when a newer release exists. */
+.update-btn { position: relative; color: var(--accent-text); }
+.update-dot { position: absolute; top: 4px; right: 5px; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg); }
 .tasks-badge { position: absolute; top: 1px; right: 0; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--accent); color: #fff; font-size: 9.5px; font-weight: 700; line-height: 14px; text-align: center; }
 .tasks-panel { max-height: min(520px, calc(100% - 140px)); }
 .tasks-panel-expanded { bottom: 8px; max-height: none; }

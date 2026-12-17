@@ -402,6 +402,7 @@ const en: Translation = {
   'settings.copyDetails': 'Copy details',
   'settings.showDetails': 'Show details for {name}',
   'app.moreActions': 'More actions',
+  'app.updateAvailable': 'Update available: version {version}',
   'app.workspace': 'Workspace',
   'app.matches': 'matches',
   'app.closeSearch': 'Close search',
