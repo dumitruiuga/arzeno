@@ -2,6 +2,7 @@ import { AppSettings, ProviderConfig } from '../types';
 import { IModelProvider } from './IModelProvider';
 import { OpenAICompatibleProvider } from './OpenAICompatibleProvider';
 import { OpenRouterProvider } from './OpenRouterProvider';
+import { AnthropicProvider } from './AnthropicProvider';
 import { withRedaction } from '../agent/arzeno/Redactor';
 
 export class ProviderFactory {
@@ -33,7 +34,7 @@ export class ProviderFactory {
       case 'OpenAI':
         return new OpenAICompatibleProvider(config.baseUrl || 'https://api.openai.com/v1', config.model, config.apiKey, settings.timeoutSeconds, 'none', config.modelPricing);
       case 'Anthropic':
-        return new OpenAICompatibleProvider(config.baseUrl || 'https://api.anthropic.com/v1', config.model, config.apiKey, settings.timeoutSeconds, 'none', config.modelPricing);
+        return new AnthropicProvider(config.baseUrl || 'https://api.anthropic.com/v1', config.model, config.apiKey, settings.timeoutSeconds, config.modelPricing);
       case 'OpenRouter':
         return new OpenRouterProvider(config.baseUrl, config.model, config.apiKey, settings.timeoutSeconds, config.modelPricing);
       case 'GoogleGemini':

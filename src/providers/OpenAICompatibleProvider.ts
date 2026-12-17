@@ -229,6 +229,38 @@ export class OpenAICompatibleProvider implements IModelProvider {
     }
   }
 
+  /** True when an error is worth retrying: rate limit (429), server errors (5xx) or transient socket failures. */
+  private static isRetryable(error: any): boolean {
+    const status = error?.response?.status;
+    if (status === 429 || (status >= 500 && status <= 599)) return true;
+    const code = String(error?.code || '');
+    return ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'EHOSTDOWN'].includes(code)
+      || /socket hang up|network timeout|timed out/i.test(String(error?.message || ''));
+  }
+
+  /**
+   * POST with exponential backoff on retryable errors, honouring the server's Retry-After header when present.
+   * A 5xx whose body is a chat-template error (the model rejects the reasoning level) is left to invokeAsync,
+   * which learns the accepted levels and retries once — retrying it here would just repeat the same bad request.
+   */
+  private async postChatWithRetry(payload: Record<string, any>, config: Record<string, any>): Promise<any> {
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await this.postChat(payload, config);
+      } catch (error: any) {
+        const status = error?.response?.status;
+        const templateError = status !== undefined && status >= 500 && status <= 599
+          && /reasoning effort|chat_template|enable_thinking/i.test(String(error?.response?.data?.error?.message || error?.response?.data?.error || ''));
+        if (templateError || !OpenAICompatibleProvider.isRetryable(error) || attempt >= 3) throw error;
+        const retryAfter = Number(error?.response?.headers?.['retry-after']);
+        const delay = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 30_000) : Math.min(1000 * 2 ** attempt, 30_000);
+        attempt++;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+
   /** " (POST <address>)" for a 404, so the error says which address does not exist. */
   private whereNotFound(error: any): string {
     return error?.response?.status === 404 && error.requestedUrl ? ` (POST ${error.requestedUrl} was not found: check the base URL, it usually ends with /v1, and the model name)` : '';
@@ -273,7 +305,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
         payload.tool_choice = 'none';
       }
 
-      const response = await this.postChat(payload, {
+      const response = await this.postChatWithRetry(payload, {
         headers,
         timeout: this.timeoutMs,
         signal

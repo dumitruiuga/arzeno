@@ -1,4 +1,5 @@
 import { IModelProvider } from '../../providers/IModelProvider';
+import { TelemetryLog } from '../TelemetryLog';
 import { ChatMode, FileChange, GenerationMetrics, ToolCall, ToolCallProgress, ToolDefinition } from '../../types';
 
 /** Result of one tool call, as returned to the model and shown in the chat. */
@@ -68,6 +69,8 @@ export interface ArzenoAgentOptions {
   reservedPorts?: number[];
   /** Told when values were hidden from the model (keys, tokens, personal data), so the user knows what was not sent. */
   onSensitiveNotice?: (message: string) => void;
+  /** Append-only JSONL record of tool and model runs (latency, success, tokens, cost); defaults to ~/.arzeno/metrics/. */
+  telemetry?: TelemetryLog;
 }
 
 /** Output budget for one model reply: a quarter of the context window, between 2K and 32K tokens. */

@@ -19,6 +19,7 @@ import { RedactingProvider, withRedaction } from './Redactor';
 import { hooksFor, runHooks } from './HookRunner';
 import { configureSandbox } from './Sandbox';
 import { setShellEnvironmentScrub } from './ShellEnvironment';
+import { TelemetryLog } from '../TelemetryLog';
 
 export type SubagentType = 'explore' | 'general-purpose';
 
@@ -157,6 +158,8 @@ export class ArzenoAgent {
   private completedTurns = 0;
   private lastKnownConversationLength = -1;
   private lastMetrics?: GenerationMetrics;
+  /** USD spent on model requests in this run so far (cost guard); reset at the start of every run. */
+  private sessionCostUsd = 0;
   /**
    * Real prompt tokens per estimated one (characters / 4), measured from the usage the server reported for the
    * last request: 1 until it reports one. Romanian, JSON and code take more tokens than 4 characters each (up to
@@ -176,6 +179,8 @@ export class ArzenoAgent {
   private readsSinceEdit = new Map<string, Array<[number, number]>>();
   private repeatedReads = 0;
   private pendingForcedAnswer = '';
+  /** Append-only JSONL record of tool and model runs; defaults to ~/.arzeno/metrics/ (see TelemetryLog). */
+  private readonly telemetry: TelemetryLog;
 
   constructor(projectRoot: string, settings: AppSettings, conversation: ConversationMessage[] = [], events: ConversationEvent[] = [], options: ArzenoAgentOptions = {}) {
     this.projectRoot = path.resolve(projectRoot);
@@ -187,6 +192,7 @@ export class ArzenoAgent {
     this.subagentType = options.subagentType;
     this.reservedPorts = options.reservedPorts || [];
     this.onSensitiveNotice = options.onSensitiveNotice;
+    this.telemetry = options.telemetry || new TelemetryLog();
     setShellEnvironmentScrub(settings.scrubShellEnvironment === true);
     this.provider = withRedaction(options.provider || ProviderFactory.createProvider(settings), settings.redaction, ProviderFactory.baseUrlOf(settings), this.projectRoot, options.onSensitiveNotice || (() => undefined));
     const builtInNames = new Set(ARZENO_TOOL_SCHEMAS.map((tool) => tool.name));
@@ -332,6 +338,7 @@ ${hook.output}</system-reminder>`);
       // request is sent without tools so the model must answer with what it already gathered, instead of the
       // run ending with nothing but an error.
       let forcedAnswerReason = '';
+      this.sessionCostUsd = 0;
       let repeatStrikes = 0;
       let finalAttempts = 0;
       // Compaction thrash: the context fills, is summarized, the files are read again, and it fills again.
@@ -341,6 +348,11 @@ ${hook.output}</system-reminder>`);
       for (let step = 1; !this.stopRequested; step++) {
         this.drainGuidance();
         if (!forcedAnswerReason && step > maxSteps) forcedAnswerReason = `The step limit for this request (${maxSteps}) has been reached.`;
+        // Cost guard: the run spent its USD budget on model requests, so it ends with a final answer instead of more steps.
+        const costLimit = this.settings.maxCostUsd || 0;
+        if (!forcedAnswerReason && costLimit > 0 && this.sessionCostUsd >= costLimit) {
+          forcedAnswerReason = `This request reached its cost budget ($${costLimit.toFixed(2)} of model usage).`;
+        }
         // An explore sub-agent whose context is full reports what it has: compacting would make it forget the files
         // it read and read them all again (seen with a 27B local model: two compactions, the same files three times).
         if (!forcedAnswerReason && this.subagentType === 'explore' && this.contextOverBudget(systemPrompt, tools)) {
@@ -774,6 +786,20 @@ ${text}`;
         response.metrics ??= this.estimateMetrics(request.messages, response.content || '', Date.now() - startedAt);
         this.lastMetrics = response.metrics;
         this.calibrate(request.messages, tools, response.metrics);
+        this.sessionCostUsd += response.metrics.costUsd || 0;
+        // Telemetry: one JSONL line per model request (tokens, cost), best-effort like the audit log.
+        this.telemetry.recordModel({
+          host: this.hostName || 'arzeno',
+          project: path.basename(this.projectRoot),
+          conversationId: this.conversationId || '',
+          provider: this.provider.providerName,
+          model: this.provider.modelId,
+          durationMs: Date.now() - startedAt,
+          promptTokens: response.metrics.promptTokens,
+          completionTokens: response.metrics.completionTokens,
+          costUsd: response.metrics.costUsd,
+          sessionCostUsd: this.sessionCostUsd
+        });
         callbacks.onMetrics?.(response.metrics);
         if (response.reasoning && !stream) callbacks.onThinking?.(response.reasoning, false);
         return response;
@@ -801,6 +827,7 @@ ${text}`;
           this.transcript.append('PART TOO LONG', { lines: oversized.lines, stopAt: partStopLines });
           this.transcript.append('MODEL RESPONSE', response);
           this.lastMetrics = response.metrics;
+          this.sessionCostUsd += response.metrics.costUsd || 0;
           callbacks.onMetrics?.(response.metrics);
           return response;
         }
@@ -1099,6 +1126,7 @@ ${text}`;
 
     callbacks.onToolLog?.(call.name, 'Executing...', filePath);
     log(`arzeno tool: ${call.name}`);
+    const toolStartedAt = Date.now();
     let result: ToolResult;
     try {
       if (call.name === 'ask_user') result = await this.askUser(call, callbacks);
@@ -1114,6 +1142,16 @@ ${text}`;
     } catch (error: any) {
       result = { success: false, output: '', error: error?.message || String(error) };
     }
+    // Telemetry: one JSONL line per tool run (latency, success), best-effort like the audit log.
+    this.telemetry.recordTool({
+      host: this.hostName || 'arzeno',
+      project: path.basename(this.projectRoot),
+      conversationId: this.conversationId || '',
+      tool: call.name,
+      durationMs: Date.now() - toolStartedAt,
+      success: result.success,
+      outcome: result.error?.includes('did not finish within') ? 'timeout' : result.success ? 'ok' : 'error'
+    });
 
     // Terminal noise (colour codes, progress redraws, repeated lines) is removed first, so less is spilled and kept.
     if (this.settings.compactToolOutput !== false) {

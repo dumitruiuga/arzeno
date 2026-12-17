@@ -170,6 +170,8 @@ export interface AppSettings {
   sandbox?: SandboxMode;
   /** Seconds before a tool call that does not end by itself is stopped (0 = never). Shell commands have their own timeout. */
   toolTimeoutSeconds?: number;
+  /** Cost guard: USD spent on model requests in one run before the agent forces a final answer (undefined/0 = no limit). */
+  maxCostUsd?: number;
   /** Tool output longer than this many characters is saved to a file and replaced by its start, end and the file's path (0 = never). */
   spillThresholdChars?: number;
   /** Strip colour codes, progress redraws and repeated lines from terminal output before it enters the conversation (default on). */
@@ -244,6 +246,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lspServers: {},
   sandbox: 'off',
   toolTimeoutSeconds: 600,
+  maxCostUsd: undefined,
   spillThresholdChars: 30000,
   compactToolOutput: true,
   deferRareTools: true,

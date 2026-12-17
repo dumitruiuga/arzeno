@@ -6,6 +6,7 @@ import { TurnSnapshots } from './arzeno/TurnSnapshots';
 import { ScheduleStore } from './arzeno/ScheduleStore';
 import { ToolApprovalMeta } from './arzeno/types';
 import { AuditLog } from './AuditLog';
+import { TelemetryLog } from './TelemetryLog';
 import { AppSettings, ChatMode, Conversation, ConversationEvent, ConversationMessage, ExtensionMessage, reasoningModesFor, resolveContextWindow, resolveModelVision, FileChange, ProviderModel, PromptAttachment, ProviderConfig, WebviewMessage, WorkspaceFileEntry } from '../types';
 import { deleteStoredConversations, SettingsStore, storeActiveConversation } from '../settings';
 import { readStoredProjects, searchConversations, summarizeProjects } from './ConversationSearch';
@@ -73,6 +74,7 @@ export class ChatController {
   private readonly agentStore = new AgentStore();
   private permissionStore: PermissionRulesStore;
   private readonly audit: AuditLog;
+  private readonly telemetry: TelemetryLog;
   /** provider:model whose context window is being detected in the background. */
   private detectingContextFor?: string;
 
@@ -148,6 +150,7 @@ export class ChatController {
     this.events = current ? this.getConversationEvents(current) : [];
     this.mcpBridge = new McpBridge(this.settings.mcpServers);
     this.audit = new AuditLog(this.host.auditLogFile?.());
+    this.telemetry = new TelemetryLog();
     this.permissionStore = new PermissionRulesStore(this.settings.permissionRules);
     this.agent = this.createAgent();
     this.activeFile = this.getActiveFileContext();
@@ -236,7 +239,8 @@ export class ChatController {
       onSensitiveNotice: (message) => this.notifySensitive(message),
       hostName: HOST_NAMES[this.host.kind],
       reservedPorts: this.host.reservedPorts?.(),
-      otherProjects: () => (this.host.listProjects?.() || []).filter((project) => !project.active).map(({ name, path: projectPath }) => ({ name, path: projectPath }))
+      otherProjects: () => (this.host.listProjects?.() || []).filter((project) => !project.active).map(({ name, path: projectPath }) => ({ name, path: projectPath })),
+      telemetry: this.telemetry
     });
   }
 
