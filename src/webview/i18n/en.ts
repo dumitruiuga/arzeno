@@ -54,6 +54,9 @@ const en: Translation = {
   // Composer
   'attach.addFile': 'Attach File',
   'attach.addFolder': 'Attach Folder',
+  'attach.fromDevice': 'From this device',
+  'attach.fromProject': 'From the project (server)',
+  'attach.tooLarge': '{name} is too large to upload (the limit is {size} MB).',
   'attach.pickElement': 'Pick an element in the browser',
   'browser.open': 'Open the browser',
   'browser.url': 'Address to open',

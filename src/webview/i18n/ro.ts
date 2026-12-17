@@ -52,6 +52,9 @@ const ro: Translation = {
   // Composer
   'attach.addFile': 'Adaugă fișier',
   'attach.addFolder': 'Adaugă folder',
+  'attach.fromDevice': 'De pe acest dispozitiv',
+  'attach.fromProject': 'Din proiect (server)',
+  'attach.tooLarge': '{name} e prea mare pentru încărcare (limita este {size} MB).',
   'attach.pickElement': 'Alege un element din browser',
   'browser.open': 'Deschide browserul',
   'browser.url': 'Adresa de deschis',

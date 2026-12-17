@@ -22,7 +22,7 @@ import { DesktopInspector, DesktopProject, DesktopSidebar } from './DesktopChrom
 import { BackgroundTasksPanel, FloatingWindow, PopOut, ShellOutput, TaskAgent } from './BackgroundTasks';
 import { ConversationSearchData, ConversationSearchPanel, ConversationSearchTab } from './ConversationSearch';
 import { conversationToHtml, ExportItem } from './exportHtml';
-import { LARGE_PASTE_THRESHOLD, OpenPath, TimelineItem, baseName, containsToolMarkup, folderOf, isExecutingPlaceholder, readFileAsDataUrl, removeToolMarkup, sanitizeTimelineItem, shrinkImage } from './appHelpers';
+import { LARGE_PASTE_THRESHOLD, MAX_DEVICE_FILE_BYTES, OpenPath, TimelineItem, baseName, containsToolMarkup, folderOf, isExecutingPlaceholder, readFileAsDataUrl, removeToolMarkup, sanitizeTimelineItem, shrinkImage } from './appHelpers';
 import { CopyButton, IconButton, MessageActions, MessageContent, MessageMetrics, ThinkingContent } from './MessageParts';
 import { ToolEntry } from './ToolEntries';
 import { AgentBody, AgentNode, SUBAGENT_MESSAGE, SubagentCard, buildRenderNodes, stepSummary } from './SubagentCards';
@@ -110,6 +110,14 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [pickState, setPickState] = useState<'idle' | 'waiting' | 'error'>('idle');
   const [pickMessage, setPickMessage] = useState('');
   const [showBrowserOpen, setShowBrowserOpen] = useState(false);
+  const [showAttachMenu, setShowAttachMenu] = useState(false);
+  const deviceFileInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!showAttachMenu) return;
+    const close = (event: Event) => { if (!(event.target as Element | null)?.closest?.('.attach-anchor')) setShowAttachMenu(false); };
+    document.addEventListener('pointerdown', close);
+    return () => document.removeEventListener('pointerdown', close);
+  }, [showAttachMenu]);
   const [browserUrl, setBrowserUrl] = useState(() => {
     try { return localStorage.getItem('arzeno.browserUrl') || ''; } catch { return ''; }
   });
@@ -752,15 +760,17 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
     }].slice(-10));
   };
 
-  /** Files dropped on the composer: images are attached here, other files go to the host to be read as text. */
-  const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
-    const files = Array.from(event.dataTransfer.files || []);
+  /** Files from this device (dropped on the chat, or chosen with the paperclip): images are attached here, other files go to the host to be read as text. */
+  const attachDeviceFiles = (files: File[]) => {
     if (files.length === 0) return;
-    event.preventDefault();
-    setDragOver(false);
     void (async () => {
       const others: Array<{ name: string; data: string }> = [];
       for (const file of files.slice(0, 10)) {
+        // One WebSocket frame carries the whole file as base64, and the server accepts 50 MB frames.
+        if (file.size > MAX_DEVICE_FILE_BYTES) {
+          setError(t('attach.tooLarge', { name: file.name, size: Math.round(MAX_DEVICE_FILE_BYTES / 1048576) }));
+          continue;
+        }
         const dataUrl = await readFileAsDataUrl(file);
         if (file.type.startsWith('image/') && !/svg/.test(file.type)) {
           const content = await shrinkImage(dataUrl);
@@ -771,6 +781,20 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       }
       if (others.length > 0) onMessage({ type: 'attach-file-data', files: others });
     })();
+  };
+
+  const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    const files = Array.from(event.dataTransfer.files || []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    setDragOver(false);
+    attachDeviceFiles(files);
+  };
+
+  /** The paperclip: on the web it offers this device's own file picker (phone gallery, files, camera) next to the server's project files. */
+  const onPaperclip = () => {
+    if (hostInfo.kind === 'web') setShowAttachMenu((open) => !open);
+    else onMessage({ type: 'pick-files' });
   };
 
   const toggleAutoApprove = () => {
@@ -876,7 +900,12 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   };
 
   const chat = (
-    <div className={`app-shell${isAgentWorking ? ' app-working' : ''}`}>
+    <div
+      className={`app-shell${isAgentWorking ? ' app-working' : ''}${dragOver ? ' app-drop' : ''}`}
+      onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragOver(true); } }}
+      onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragOver(false); }}
+      onDrop={handleDrop}
+    >
       <header className="app-header">
         <div className="brand">
           <BrandMark size={22} />
@@ -1263,9 +1292,6 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
         )}
         <div
           className={`composer${isAgentWorking ? ' composer-busy' : ''}${dragOver ? ' composer-drop' : ''}`}
-          onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragOver(true); } }}
-          onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragOver(false); }}
-          onDrop={handleDrop}
         >
           {(activeFile || attachments.length > 0) && (
             <div className="composer-chips">
@@ -1368,7 +1394,16 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           />
           <div className="composer-bar">
             <div className="composer-left">
-              <IconButton label={t('attach.addFile')} onClick={() => onMessage({ type: 'pick-files' })}><IconPaperclip size={15} /></IconButton>
+              <div className="menu-anchor attach-anchor">
+                <IconButton label={t('attach.addFile')} expanded={showAttachMenu} onClick={onPaperclip}><IconPaperclip size={15} /></IconButton>
+                {showAttachMenu && (
+                  <div className="menu-popover attach-menu" role="menu">
+                    <button role="menuitem" onClick={() => { setShowAttachMenu(false); deviceFileInput.current?.click(); }}><IconPaperclip size={15} /><span>{t('attach.fromDevice')}</span></button>
+                    <button role="menuitem" onClick={() => { setShowAttachMenu(false); onMessage({ type: 'pick-files' }); }}><IconFolder size={15} /><span>{t('attach.fromProject')}</span></button>
+                  </div>
+                )}
+                <input ref={deviceFileInput} type="file" multiple hidden onChange={(event) => { attachDeviceFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
+              </div>
               <IconButton label={t('attach.addFolder')} onClick={() => onMessage({ type: 'pick-folder' })}><IconFolder size={15} /></IconButton>
               <IconButton label={t('browser.open')} pressed={showBrowserOpen} onClick={() => setShowBrowserOpen((open) => !open)}><IconGlobe size={15} /></IconButton>
               <IconButton label={t('attach.pickElement')} onClick={() => onMessage({ type: 'browser-pick' })} disabled={pickState === 'waiting'}><IconPointer size={15} /></IconButton>

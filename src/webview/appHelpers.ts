@@ -3,6 +3,8 @@ import { FileChange, GenerationMetrics, PromptAttachment } from '../types';
 export const LARGE_PASTE_THRESHOLD = 4000;
 /** Longest side of an image sent to the model: larger photos cost far more tokens and upload time for no gain. */
 export const MAX_IMAGE_SIDE = 1600;
+/** A file from this device travels as one base64 message (a third larger), and the server accepts 50 MB. */
+export const MAX_DEVICE_FILE_BYTES = 30 * 1024 * 1024;
 
 export function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
