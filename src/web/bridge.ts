@@ -29,6 +29,8 @@ export class Bridge {
   private opened = false;
   private wakeListening = false;
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private lastHeard = 0;
 
   constructor(private readonly project: string, private readonly handlers: BridgeHandlers) {}
 
@@ -51,7 +53,35 @@ export class Bridge {
 
   stop(): void {
     this.stopped = true;
+    this.stopHeartbeat();
     this.socket?.close(1000, 'Page closed');
+  }
+
+  /**
+   * A half-dead connection (weak signal, server not answering) still reads as OPEN, and frames written to it are lost
+   * without any error. The server answers every "hb" frame; if nothing arrives for a while the socket is dropped
+   * and reconnected, so the UI sees the problem instead of silently losing messages.
+   */
+  private startHeartbeat(socket: WebSocket): void {
+    this.stopHeartbeat();
+    this.lastHeard = Date.now();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - this.lastHeard > 20_000) {
+        this.stopHeartbeat();
+        socket.onmessage = null;
+        socket.onclose = null;
+        try { socket.close(); } catch { /* already gone */ }
+        this.handleClose(socket, 1006, true);
+        return;
+      }
+      try { socket.send('{"ch":"hb"}'); } catch { /* the close handler takes over */ }
+    }, 7_000);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
   }
 
   sendChat(message: unknown): void {
@@ -80,38 +110,43 @@ export class Bridge {
       const reconnect = this.opened;
       this.opened = true;
       this.handlers.onState('open');
+      this.startHeartbeat(socket);
       if (reconnect) socket.send(JSON.stringify({ ch: 'chat', msg: { type: 'webview-ready' } }));
       const pending = this.queue;
       this.queue = [];
       for (const frame of pending) socket.send(frame);
     };
     socket.onmessage = (event) => {
+      this.lastHeard = Date.now();
       if (typeof event.data !== 'string') return;
       let frame: any;
       try { frame = JSON.parse(event.data); } catch { return; }
       if (frame?.ch === 'chat') this.handlers.onChat(frame.msg);
       else if (frame?.ch === 'srv') this.handlers.onServer(frame.msg);
     };
-    socket.onclose = async (event) => {
-      if (this.stopped || this.socket !== socket) return;
-      // 4401: the session ended (sign-out, expiry). A refused handshake looks like 1006 before any open.
-      if (event.code === 4401 || !openedThisTime) {
-        if (await refreshSession() === 'denied') {
-          this.stopped = true;
-          this.handlers.onSignedOut();
-          return;
-        }
-      }
-      this.attempts++;
-      // Never connected after several attempts: that is a proxy, origin or network problem, so say so. Once it has
-      // connected before, a drop is a server restart or a sleeping device: keep retrying (with a ceiling on the wait).
-      if (!this.opened && this.attempts >= 8) {
-        this.handlers.onState('failed');
-        this.handlers.onFailed?.();
+    socket.onclose = (event) => { void this.handleClose(socket, event.code, openedThisTime); };
+  }
+
+  private async handleClose(socket: WebSocket, code: number, openedThisTime: boolean): Promise<void> {
+    if (this.stopped || this.socket !== socket) return;
+    this.stopHeartbeat();
+    // 4401: the session ended (sign-out, expiry). A refused handshake looks like 1006 before any open.
+    if (code === 4401 || !openedThisTime) {
+      if (await refreshSession() === 'denied') {
+        this.stopped = true;
+        this.handlers.onSignedOut();
         return;
       }
-      this.handlers.onState('reconnecting');
-      this.retryTimer = setTimeout(() => this.connect(), Math.min(15_000, 500 * 2 ** Math.min(this.attempts, 5)));
-    };
+    }
+    this.attempts++;
+    // Never connected after several attempts: that is a proxy, origin or network problem, so say so. Once it has
+    // connected before, a drop is a server restart or a sleeping device: keep retrying (with a ceiling on the wait).
+    if (!this.opened && this.attempts >= 8) {
+      this.handlers.onState('failed');
+      this.handlers.onFailed?.();
+      return;
+    }
+    this.handlers.onState('reconnecting');
+    this.retryTimer = setTimeout(() => this.connect(), Math.min(15_000, 500 * 2 ** Math.min(this.attempts, 5)));
   }
 }

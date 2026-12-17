@@ -641,12 +641,15 @@ export class ArzenoServer {
     client.send({ ch: 'srv', msg: { type: 'hello', project, username: claims.sub } });
     socket.on('message', (data, isBinary) => {
       if (isBinary) return;
+      (socket as any).alive = true;
       let frame: Frame;
       try {
         frame = JSON.parse(data.toString());
       } catch {
         return;
       }
+      // Liveness probe from the page: answer at once so it can tell a half-dead connection from a quiet one.
+      if ((frame as any)?.ch === 'hb') { if (socket.readyState === WebSocket.OPEN) socket.send('{"ch":"hb"}'); return; }
       if (!frame || (frame.ch !== 'chat' && frame.ch !== 'srv') || typeof frame.msg !== 'object' || !frame.msg) return;
       this.hub.handleFrame(client, frame).catch((error) => logError(`server: message ${(frame.msg as any)?.type} failed`, error));
     });

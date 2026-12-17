@@ -566,6 +566,13 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [showScrollToEnd, setShowScrollToEnd] = useState(false);
   const [completionNotice, setCompletionNotice] = useState(false);
   const previousStatus = useRef(status);
+  // The message just sent, kept until the server confirms it. A weak connection can lose it silently; then the whole
+  // text goes back to the textbox instead of the (older, partial) draft the server last received.
+  const pendingSend = useRef<{ input: string; attachments: PromptAttachment[]; content: string } | undefined>(undefined);
+  const inputRef = useRef('');
+  const attachmentsRef = useRef<PromptAttachment[]>([]);
+  const reconnected = useRef(false);
+  const hadReady = useRef(false);
   const [liveMetrics, setLiveMetrics] = useState<GenerationMetrics>();
   const [toolProgress, setToolProgress] = useState<ToolCallProgress>();
   const liveStartedAt = useRef<number>();
@@ -726,6 +733,11 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       if (!msg || !msg.type) return;
 
       switch (msg.type) {
+        case 'ready':
+          // The server sends this after every (re)connect; after the first one it means a reconnect.
+          reconnected.current = hadReady.current;
+          hadReady.current = true;
+          break;
         case 'agent-message':
           if (msg.role === 'agent' && containsToolMarkup(String(msg.content || ''))) {
             const visibleContent = removeToolMarkup(String(msg.content || ''));
@@ -832,7 +844,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
           setPromptSuggestion(Array.isArray(msg.suggestions) ? msg.suggestions.map(String).filter(Boolean).slice(0, 2) : []);
           break;
         case 'agent-status':
-          if (msg.status !== 'idle' && msg.status !== 'error') setPromptSuggestion([]);
+          if (msg.status !== 'idle' && msg.status !== 'error') { setPromptSuggestion([]); pendingSend.current = undefined; }
           if (msg.status === 'idle' || msg.status === 'error') {
             setTimeline((prev) => {
               const withoutStepThinking = prev;
@@ -953,7 +965,12 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
         case 'provider-status':
           setProviderStatus((previous) => ({ ...previous, [msg.providerId]: { state: msg.state, message: msg.message } }));
           break;
-        case 'conversation':
+        case 'conversation': {
+          const pending = pendingSend.current;
+          if (pending) {
+            const lastUser = [...(msg.messages || [])].reverse().find((message: any) => message.role === 'user');
+            if (lastUser && String(lastUser.content) === pending.content) pendingSend.current = undefined;
+          }
           setPromptSuggestion([]);
           setTimeline((msg.events || (msg.messages || []).map((message: any) => ({ type: 'message', role: message.role, content: message.content, references: message.references, metrics: message.metrics })))
             .map(sanitizeTimelineItem)
@@ -965,11 +982,33 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
             setShowContext(false);
           }
           break;
-        case 'draft':
+        }
+        case 'draft': {
+          const pending = pendingSend.current;
+          if (pending) {
+            // The server never got the message: put it back whole.
+            pendingSend.current = undefined;
+            reconnected.current = false;
+            setInput(pending.input);
+            setAttachments(pending.attachments);
+            setDraftLoaded(true);
+            onMessage({ type: 'draft-change', content: pending.input, attachments: pending.attachments });
+            break;
+          }
+          if (reconnected.current) {
+            // After a reconnect the server's draft can be older than what is on screen: the page is the newer side.
+            reconnected.current = false;
+            if (inputRef.current.trim()) {
+              setDraftLoaded(true);
+              onMessage({ type: 'draft-change', content: inputRef.current, attachments: attachmentsRef.current });
+              break;
+            }
+          }
           setInput(msg.content || '');
           setAttachments(msg.attachments || []);
           setDraftLoaded(true);
           break;
+        }
         case 'enhanced-prompt':
           setInput(msg.content || '');
           setIsEnhancingPrompt(false);
@@ -1049,6 +1088,8 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
     return () => window.removeEventListener('keydown', handler);
   }, []);
 
+  useEffect(() => { inputRef.current = input; attachmentsRef.current = attachments; }, [input, attachments]);
+
   useEffect(() => {
     if (draftLoaded) onMessage({ type: 'draft-change', content: input, attachments });
   }, [draftLoaded, input, attachments, onMessage]);
@@ -1072,6 +1113,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       return;
     }
     setTimeline((prev) => [...prev, { type: 'message', role: 'user', content, references: attachments }]);
+    pendingSend.current = { input, attachments, content };
     onMessage({ type: 'user-message', content, mode, attachments });
     setAttachments([]);
   };
