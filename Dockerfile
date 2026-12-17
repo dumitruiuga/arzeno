@@ -25,7 +25,8 @@ RUN apt-get update \
 # Toolchain for projects the agent builds (cargo, pip and npm packages with native parts) and the Docker client.
 # The client does nothing until a Docker socket is mounted (see docs/SELF_HOSTING.md).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev python3 python3-pip python3-venv unzip \
+ && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev cmake python3 python3-dev python3-pip python3-venv \
+      unzip zip wget file jq strace sqlite3 iputils-ping dnsutils libicu72 \
  && install -m 0755 -d /etc/apt/keyrings \
  && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
  && echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" > /etc/apt/sources.list.d/docker.list \

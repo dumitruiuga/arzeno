@@ -94,6 +94,7 @@ Sessions last 30 days on devices where "keep me signed in" is checked (`ARZENO_S
 The image has a C toolchain (`gcc`, `make`, `pkg-config`, `libssl-dev`), Python 3 and the Docker client, so the agent
 can build Rust, Python and Node projects with native parts. It runs as an ordinary user and cannot `apt install`;
 tools like `cargo` it installs in its own home (`/agent-home`).
+For .NET it can install the SDK into `/agent-home` (`curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0 --install-dir /agent-home/dotnet`); the ICU library .NET needs is already in the image.
 
 To let the agent run Docker too (build images, `docker compose`), add the socket with the override file:
 
