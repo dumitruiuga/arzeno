@@ -130,10 +130,11 @@ export class AnthropicProvider implements IModelProvider {
       else messages.push({ role, content: blocks });
     }
 
-    // Prompt caching: mark the end of each message so Anthropic can cache the growing prefix.
-    for (const message of messages) this.markCacheable(message.content);
+    // Prompt caching: mark the system prompt and the end of the last two messages (the prefix that keeps growing).
+    // Anthropic accepts at most four cache_control marks per request, so marking every message fails a long conversation.
+    messages.slice(-2).forEach((message) => this.markCacheable(message.content));
     if (!systemParts.length) return { messages };
-    const system = [{ type: 'text', text: systemParts.join('\n\n'), ...(systemParts.length > 1 ? { cache_control: { type: 'ephemeral' } } : {}) }];
+    const system = [{ type: 'text', text: systemParts.join('\n\n'), cache_control: { type: 'ephemeral' } }];
     return { system, messages };
   }
 

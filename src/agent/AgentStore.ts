@@ -148,7 +148,9 @@ export class AgentStore {
   async install(id: string): Promise<StoreItem> {
     const item = STORE_ITEMS.find((entry) => entry.id === id);
     if (item) {
-      this.writeFile(path.join(os.homedir(), '.arzeno', item.kind === 'skill' ? 'skills' : 'agents', item.fileName), item.content);
+      // A skill is a folder with a SKILL.md (that is what SkillStore reads); an agent is a single file.
+      const target = path.join(os.homedir(), '.arzeno', item.kind === 'skill' ? 'skills' : 'agents', item.fileName);
+      this.writeFile(item.kind === 'skill' ? path.join(target, 'SKILL.md') : target, item.content);
       return { ...item };
     }
     if (!id.startsWith('skills.sh:')) throw new Error(`Store item not found: ${id}`);
