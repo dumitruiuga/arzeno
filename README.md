@@ -309,7 +309,7 @@ The **Rewind** button on one of your messages goes back to before it: the later 
 
 #### Sandbox
 
-`"sandbox": "workspace-write"` runs shell commands in bubblewrap (Linux and the Docker server): everything readable, only the project and temp folders writable. `"read-only"` allows no writes. On Windows and macOS a sandbox mode refuses to run commands (it never pretends to confine them); keep it `"off"` there.
+`"sandbox": "workspace-write"` runs shell commands in bubblewrap (Linux and the Docker server): everything readable, only the project and temp folders writable. `"read-only"` allows no writes. On Windows and macOS a sandbox mode refuses to run commands (it never pretends to confine them); keep it `"off"` there. In Docker, also allow bubblewrap to start (`docker-compose.sandbox.yml`, see [self-hosting](docs/SELF_HOSTING.md)).
 
 #### Command line
 

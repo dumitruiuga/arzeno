@@ -1,0 +1,9 @@
+# Optional: needed for the "sandbox" setting (workspace-write, read-only). The image has bubblewrap, but Docker's default
+# seccomp profile does not let it create namespaces, so every agent command would fail. Start:
+#   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
+#
+# This turns the seccomp filter off for the whole container (the other restrictions of docker-compose.yml stay).
+# On hosts with AppArmor (Ubuntu and others) add "apparmor=unconfined" if bwrap still reports "Operation not permitted".
+services:
+  arzeno:
+    security_opt: ["seccomp=unconfined"]

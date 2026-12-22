@@ -106,6 +106,15 @@ DOCKER_GID=$(getent group docker | cut -d: -f3) docker compose -f docker-compose
 `arzeno-data` with the API keys) and reach the host. Enable it only on a server you trust. In a `docker run -v` the agent
 starts, the left side is a path on the host, not inside the Arzeno container.
 
+The `"sandbox"` setting (agent commands confined with bubblewrap, already in the image) needs one more override, because
+Docker's default seccomp profile blocks the namespaces bubblewrap creates:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
+```
+
+It turns that filter off for the whole container, so leave it out unless you use the sandbox.
+
 ## VS Code in the browser (optional)
 
 `docker compose --profile vscode up -d` starts code-server on port 8766 with the same projects folder and its own

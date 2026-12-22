@@ -18,7 +18,7 @@ RUN find out -name '*.map' -delete
 FROM node:22-bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      tini ca-certificates bash git openssh-client ripgrep curl procps \
+      tini ca-certificates bash git openssh-client ripgrep curl procps bubblewrap \
       chromium fonts-liberation fonts-noto-color-emoji \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system --add safe.directory '*'
