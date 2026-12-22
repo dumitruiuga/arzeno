@@ -59,3 +59,6 @@ export interface ToolRun {
   call: ToolCall;
   result: ToolResult;
 }
+
+/** Output limit of the next-prompt suggestion: two short lines, with room for a model that thinks first. */
+export const SUGGESTION_MAX_TOKENS = 1500;

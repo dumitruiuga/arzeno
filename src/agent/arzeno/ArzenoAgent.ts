@@ -20,7 +20,7 @@ import { configureSandbox } from './Sandbox';
 import { setShellEnvironmentScrub } from './ShellEnvironment';
 import { TelemetryLog } from '../TelemetryLog';
 
-import { sharedBackgroundShells, ToolRun, MAX_IDENTICAL_CALLS, MAX_IDENTICAL_SHELL_CALLS, STATE_PRESERVING_TOOLS, FAILURE_REMINDER_THRESHOLD, MAX_CONSECUTIVE_FAILURES, MAX_REPEAT_STRIKES, MAX_TOOL_CALLS_PER_RESPONSE, TODO_REMINDER_INTERVAL, MAX_PROVIDER_RETRIES, MAX_GOAL_ROUNDS, SUBAGENT_MAX_STEPS, EXPLORE_MAX_STEPS, MAX_ANNOUNCEMENT_NUDGES, MAX_LENGTH_RECOVERIES, MAX_REPEATED_RESULT_CHARS, REPEATED_CALL_PREFIX, REMINDER_SUFFIX } from './AgentConstants';
+import { sharedBackgroundShells, ToolRun, MAX_IDENTICAL_CALLS, MAX_IDENTICAL_SHELL_CALLS, STATE_PRESERVING_TOOLS, FAILURE_REMINDER_THRESHOLD, MAX_CONSECUTIVE_FAILURES, MAX_REPEAT_STRIKES, MAX_TOOL_CALLS_PER_RESPONSE, TODO_REMINDER_INTERVAL, MAX_PROVIDER_RETRIES, MAX_GOAL_ROUNDS, SUBAGENT_MAX_STEPS, EXPLORE_MAX_STEPS, MAX_ANNOUNCEMENT_NUDGES, MAX_LENGTH_RECOVERIES, MAX_REPEATED_RESULT_CHARS, REPEATED_CALL_PREFIX, REMINDER_SUFFIX, SUGGESTION_MAX_TOKENS } from './AgentConstants';
 import { SubagentType } from './AgentConstants';
 import { subagentLabel } from './ApprovalScope';
 import { isAnnouncementOnly, messageText, formatTodos } from './AgentText';
@@ -28,6 +28,7 @@ import { ToolCatalog } from './ToolCatalog';
 import { buildToolMessages } from './ToolResultMessages';
 import { estimateMetrics, formatContextSnapshot, sumContextTokens } from './ContextView';
 import { restoreHistory } from './HistoryRestore';
+import { NEXT_PROMPT_INSTRUCTION, parseSuggestions } from '../chat/promptHelpers';
 import { buildCompactionSource, deferredResultIds, formatUserJournal, requestCompactionSummary, UserJournalEntry } from './ContextCompaction';
 import { checkToolPermission } from './PermissionCheck';
 import { validateToolCall } from './ToolValidation';
@@ -166,6 +167,12 @@ export class ArzenoAgent {
       .map((message) => ({ kind: 'request' as const, text: messageText(message).replace(REMINDER_SUFFIX, '') }));
   }
 
+  /** The system prompt and tools of the last run, so a follow-up request can start with the very same text. */
+  private lastPrompt?: { systemPrompt: string; tools: ToolDefinition[] };
+  /** True once a run ended with its answer and nothing else is going to run after it. */
+  private settled = false;
+  private suggestionAbort?: AbortController;
+
   // ===== Conversation restore =====
 
   /** True when this engine can continue the given conversation with its full in-memory transcript (tool calls included). */
@@ -186,6 +193,10 @@ export class ArzenoAgent {
       return;
     }
     this.running = true;
+    // A new request does not wait behind a suggestion still being written.
+    this.suggestionAbort?.abort();
+    this.settled = false;
+    this.lastPrompt = undefined;
     this.runStartedAt = Date.now();
     this.stopRequested = false;
     this.abortController = new AbortController();
@@ -240,6 +251,7 @@ ${hook.output}</system-reminder>`);
           filePartLines: resolveFilePartLines(resolveOutputTokenBudget(this.resolveContextBudget())),
           reservedPorts: this.reservedPorts
         });
+        this.lastPrompt = { systemPrompt: prompt, tools: modeTools };
         return { tools: modeTools, toolNames: names, systemPrompt: prompt };
       };
       let { tools, toolNames, systemPrompt } = prepare(mode);
@@ -285,14 +297,19 @@ ${hook.output}</system-reminder>`);
         const finalStep = !!forcedAnswerReason;
         // Compact first: a compaction replaces the transcript and would drop a reminder pushed before it.
         const compactionsBefore = this.compactionCount;
-        await this.manageContext(systemPrompt, finalStep ? [] : tools, callbacks, finalStep && this.subagentType === 'explore');
+        // A final answer keeps the tools in the request even though they are disabled: dropping them changes the start of
+        // the prompt, and the server then reads the whole conversation again. They are dropped only when they no longer
+        // fit, which costs less than compacting just before the answer.
+        const keepTools = !finalStep || estimateTokens(this.history) <= this.contextAllowance(systemPrompt, tools, true);
+        const stepTools = keepTools ? tools : [];
+        await this.manageContext(systemPrompt, stepTools, callbacks, finalStep && (keepTools || this.subagentType === 'explore'));
         if (this.compactionCount > compactionsBefore) { compactionsInRun++; stepOfLastCompaction = step; }
         if (finalStep) {
           this.pushUserNote(`<system-reminder>${forcedAnswerReason} Tools are disabled for this response${finalAttempts > 0 ? ' and any tool call you write will be ignored' : ''}. Do not announce further investigation. Using only what you have already gathered, write your complete answer to the user now, in the user's language: what you found or completed, what is verified, and exactly what remains or could not be determined.</system-reminder>`);
         }
 
         callbacks.onStatus?.('thinking');
-        const response = await this.requestModel(systemPrompt, finalStep ? [] : tools, callbacks, nextReasoning);
+        const response = await this.requestModel(systemPrompt, stepTools, callbacks, nextReasoning);
         nextReasoning = undefined;
         if (!response) {
           if (!this.stopRequested) return;
@@ -300,7 +317,7 @@ ${hook.output}</system-reminder>`);
         }
         // Stop was pressed while the server was still reading the context: the reply that arrives now is discarded, not shown.
         if (this.stopRequested) break;
-        this.checkToolsReachedModel(response, finalStep ? [] : tools, callbacks);
+        this.checkToolsReachedModel(response, stepTools, callbacks);
 
         let toolCalls = finalStep ? [] : normalizeToolCalls(response, toolNames);
         // The reply hit the output limit (max_tokens): a tool call it was writing is cut off and must not run with
@@ -478,6 +495,7 @@ ${hook.output}</system-reminder>`);
         this.history.push({ role: 'user', content: '<system-reminder>The user interrupted the previous request. Wait for further instructions.</system-reminder>' });
         callbacks.onAgentMessage?.('Stopped by user.');
       }
+      this.settled = finishedNormally && !this.stopRequested && !this.executor.activeGoal() && this.guidanceQueue.length === 0;
       callbacks.onStatus?.('idle');
     } catch (error: any) {
       if (this.stopRequested) {
@@ -494,6 +512,29 @@ ${hook.output}</system-reminder>`);
       this.abortController = undefined;
       this.activeChildren.clear();
     }
+  }
+
+  /**
+   * The user's likely next requests, asked right after a finished run. The request is the conversation exactly as the
+   * run sent it (same system prompt, tools and reasoning level) plus one instruction, so a local server reuses its
+   * prompt cache instead of losing it to an unrelated prompt. Neither the instruction nor the reply enters the history.
+   */
+  async suggestNextPrompts(): Promise<string[]> {
+    if (this.running || !this.settled || !this.lastPrompt || this.history[this.history.length - 1]?.role !== 'assistant') return [];
+    const { systemPrompt, tools } = this.lastPrompt;
+    const abort = new AbortController();
+    this.suggestionAbort = abort;
+    const request: ChatRequest & { messages: ChatMessage[] } = {
+      messages: [{ role: 'system' as const, content: systemPrompt }, ...prepareImagesForModel(this.history, resolveModelVision(this.settings)), { role: 'user' as const, content: NEXT_PROMPT_INSTRUCTION }] as ChatMessage[],
+      temperature: this.settings.temperature,
+      repeat_penalty: this.settings.repeatPenalty,
+      max_tokens: Math.min(SUGGESTION_MAX_TOKENS, resolveOutputTokenBudget(this.resolveContextBudget())),
+      reasoning: this.settings.reasoning || 'auto'
+    };
+    this.transcript.append('SUGGESTION REQUEST', { instruction: NEXT_PROMPT_INSTRUCTION });
+    const response = await this.provider.invokeAsync(request, tools, abort.signal);
+    this.transcript.append('SUGGESTION RESPONSE', response);
+    return abort.signal.aborted ? [] : parseSuggestions(response.content || '');
   }
 
   /** The UI already stored the raw prompt as the last user message; replace it with the enriched prompt instead of duplicating it. */
@@ -1061,7 +1102,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
     return estimateTokens(this.history) > this.contextAllowance(systemPrompt, tools);
   }
 
-  /** `reportOnly`: the final, tool-less answer of a sub-agent; compact only if it would not fit at all. */
+  /** `reportOnly`: the final answer of a run; compact only if it would not fit at all. */
   private async manageContext(systemPrompt: string, tools: ToolDefinition[], callbacks: AgentCallbacks, reportOnly = false): Promise<void> {
     const allowed = this.contextAllowance(systemPrompt, tools, reportOnly);
     this.updateRoundCap(systemPrompt, tools);
@@ -1143,6 +1184,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
   /** Ends this run and every sub-agent at once (a sub-agent in the middle of a tool does not hold the parent back). */
   stop(): void {
     this.stopRequested = true;
+    this.suggestionAbort?.abort();
     for (const child of this.activeChildren) child.stop();
     this.abortController?.abort();
     for (const resolve of this.stopWaiters) resolve();

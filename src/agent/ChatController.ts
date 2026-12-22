@@ -33,7 +33,7 @@ import { SkillsManager } from './chat/SkillsManager';
 import { askQuestionNatively, openAgentFolder, openFileFromChat } from './chat/hostActions';
 import { WorkspaceFileIndex, attachDroppedFiles, pickBrowserElement, pickFiles, pickFolder } from './chat/attachments';
 import { listProviderModels, testProvider } from './chat/providerActions';
-import { requestCommitMessage, requestEnhancedPrompt, requestNextPromptSuggestions } from './chat/promptHelpers';
+import { requestCommitMessage, requestEnhancedPrompt } from './chat/promptHelpers';
 
 /** How the system prompt names the application the agent runs in. */
 const HOST_NAMES: Record<HostKind, string> = { vscode: 'VS Code', desktop: 'the Arzeno desktop app', web: 'the Arzeno web app on a server' };
@@ -1270,16 +1270,12 @@ export class ChatController {
     return requestCommitMessage(this.guardedProvider(), this.settings.temperature, changes);
   }
 
-  /** After a run: asks the model for the most likely next request and shows it in the empty input (Tab accepts it). */
+  /** After a finished run: asks the model for the most likely next request and shows it in the empty input (Tab accepts it). */
   private async suggestNextPrompt(conversationId: string, length: number): Promise<void> {
     try {
       if (this.status !== 'idle') return;
-      const recent = this.conversation.filter((m) => m.role !== 'thinking').slice(-4);
-      if (recent.length < 2 || recent[recent.length - 1].role !== 'agent') return;
-      // A run the user stopped asks for nothing more: no model call, no suggestions.
-      if (recent[recent.length - 1].content === 'Stopped by user.') return;
-      const provider = this.guardedProvider();
-      const suggestions = await requestNextPromptSuggestions(provider, this.settings.temperature, recent);
+      // The agent answers only when its run is really over (not stopped or failed, no goal or queued message left).
+      const suggestions = await this.agent.suggestNextPrompts();
       if (!suggestions.length) {
         log('Next-prompt suggestion skipped: the model returned nothing usable.');
         return;

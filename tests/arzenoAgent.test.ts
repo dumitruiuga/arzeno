@@ -30,6 +30,9 @@ function scriptedProvider(steps: Step[]) {
   return { provider, calls };
 }
 
+/** The request of a forced final answer: the tools are still sent, the last message says they are disabled. */
+const toolsDisabled = (request: ChatRequest) => String(request.messages[request.messages.length - 1]?.content).includes('Tools are disabled for this response');
+
 const baseSettings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
   activeProviderId: 'p',
   providers: [{ id: 'p', name: 'p', type: 'OpenAICompatible', baseUrl: 'http://localhost', model: 'mock-model', apiKey: '' }],
@@ -313,7 +316,7 @@ describe('ArzenoAgent', () => {
     let n = 0;
     const steps: Step[] = Array.from({ length: 60 }, () => (request: ChatRequest, tools: ToolDefinition[]) => {
       if (String(request.messages[0].content).startsWith('You summarize')) return { content: 'SUMMARY: reading big files.' };
-      if (tools.length === 0) return { content: 'Report: read some files, ran out of context; narrow the request.' };
+      if (toolsDisabled(request)) return { content: 'Report: read some files, ran out of context; narrow the request.' };
       return { tool_calls: [{ id: `r${n}`, name: 'read_file', parameters: { file_path: `big${n++ % 12}.txt` } }] };
     });
     const { provider, calls } = scriptedProvider(steps);
@@ -352,7 +355,7 @@ describe('ArzenoAgent', () => {
   });
 
   it('turns an endless repeat loop into a final answer without tools instead of failing', async () => {
-    const steps: Step[] = Array.from({ length: 40 }, () => (_request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+    const steps: Step[] = Array.from({ length: 40 }, () => (request: ChatRequest) => toolsDisabled(request)
       ? { content: 'Proiectul este un magazin online (analiza finala).' }
       : { tool_calls: [{ id: '', name: 'read_file', parameters: { file_path: 'missing/NAMES.md' } }] });
     const { provider, calls } = scriptedProvider(steps);
@@ -360,14 +363,15 @@ describe('ArzenoAgent', () => {
     const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
     await engine.run('analizeaza proiectul', cb);
     expect(cb.messages).toContain('Proiectul este un magazin online (analiza finala).');
-    expect(calls[calls.length - 1].tools).toEqual([]);
+    expect(toolsDisabled(calls[calls.length - 1].request)).toBe(true);
+    expect(calls[calls.length - 1].tools).toEqual(calls[0].tools);
     expect(calls.length).toBeLessThan(15);
     const firstError = calls[1].request.messages.find((message) => message.role === 'tool');
     expect(String(firstError?.content)).toContain('The folder ./ contains:');
   });
 
   it('answers with a fallback message when the forced final answer is empty', async () => {
-    const steps: Step[] = Array.from({ length: 40 }, () => (_request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+    const steps: Step[] = Array.from({ length: 40 }, () => (request: ChatRequest) => toolsDisabled(request)
       ? { content: '' }
       : { tool_calls: [{ id: '', name: 'read_file', parameters: { file_path: 'nope.md' } }] });
     const { provider } = scriptedProvider(steps);
@@ -422,7 +426,7 @@ describe('ArzenoAgent', () => {
   it('stops a re-read loop by asking for an answer with what was gathered', async () => {
     fs.writeFileSync(path.join(root, 'svc.cs'), Array.from({ length: 50 }, (_, index) => `line ${index}`).join('\n'));
     let offset = 1;
-    const steps: Step[] = Array.from({ length: 40 }, () => (_request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+    const steps: Step[] = Array.from({ length: 40 }, () => (request: ChatRequest) => toolsDisabled(request)
       ? { content: 'Analiza finala pe baza fisierelor citite.' }
       : { content: 'Am inteles arhitectura completa. Voi verifica rapid restul.', tool_calls: [{ id: '', name: 'read_file', parameters: { file_path: 'svc.cs', offset: offset++, limit: 5 } }] });
     const { provider, calls } = scriptedProvider(steps);
@@ -437,7 +441,7 @@ describe('ArzenoAgent', () => {
     fs.writeFileSync(path.join(root, 'game.html'), Array.from({ length: 600 }, (_, index) => `line ${index}`).join('\n'));
     let section = 0;
     const steps: Step[] = [
-      ...Array.from({ length: 14 }, () => (_request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+      ...Array.from({ length: 14 }, () => (request: ChatRequest) => toolsDisabled(request)
         ? { content: 'FORCED' }
         : { tool_calls: [{ id: `s${section}`, name: 'read_file', parameters: { file_path: 'game.html', offset: 1 + 40 * section++, limit: 40 } }] }),
       () => ({ content: 'Read it all.' })
@@ -448,14 +452,14 @@ describe('ArzenoAgent', () => {
     await engine.run('read the whole file', cb);
     expect(cb.messages).toContain('Read it all.');
     expect(cb.messages).not.toContain('FORCED');
-    expect(calls.some((call) => call.tools.length === 0)).toBe(false);
+    expect(calls.some((call) => toolsDisabled(call.request))).toBe(false);
   });
 
   it('keeps the forced-answer reminder after a compaction, caps tool calls per response, and retries a non-answer once', async () => {
     fs.writeFileSync(path.join(root, 'big.txt'), `${'b'.repeat(100)}\n`.repeat(400));
     let finalRequests = 0;
-    const steps: Step[] = Array.from({ length: 10 }, () => (request: ChatRequest, tools: ToolDefinition[]) => {
-      if (tools.length === 0) {
+    const steps: Step[] = Array.from({ length: 10 }, () => (request: ChatRequest) => {
+      if (toolsDisabled(request)) {
         finalRequests++;
         // First forced answer: the model tries to keep exploring (text tool call) and only announces more work.
         return finalRequests === 1
@@ -471,7 +475,7 @@ describe('ArzenoAgent', () => {
     const cb = callbacks();
     const engine = new ArzenoAgent(root, baseSettings({ maxContextK: 16, capToolRound: false }), [], [], { provider });
     await engine.run('analizeaza proiectul', cb);
-    const forced = calls.filter((call) => call.tools.length === 0 && !String(call.request.messages[0].content).startsWith('You summarize'));
+    const forced = calls.filter((call) => toolsDisabled(call.request) && !String(call.request.messages[0].content).startsWith('You summarize'));
     expect(forced.length).toBe(2);
     for (const call of forced) {
       expect(String(call.request.messages[call.request.messages.length - 1].content)).toContain('Tools are disabled for this response');
@@ -484,6 +488,27 @@ describe('ArzenoAgent', () => {
     expect(summarySource.match(/\[tool result \(read_file\)\]/g)).toHaveLength(20);
     expect(summarySource.match(/Not executed: at most 16 tool calls/g)).toHaveLength(4);
     expect(summarySource.match(/The folder src\/ contains:/g)).toHaveLength(1);
+  });
+
+  it('asks for next-prompt suggestions as a continuation of the same prompt, outside the history', async () => {
+    const { provider, calls } = scriptedProvider([{ content: 'Renamed alpha.' }, { content: '1. run the tests\n2. commit the change' }, { content: 'Tests pass.' }]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('rename alpha', callbacks());
+    expect(await engine.suggestNextPrompts()).toEqual(['run the tests', 'commit the change']);
+    const [run, suggestion] = calls;
+    expect(suggestion.tools).toEqual(run.tools);
+    expect(suggestion.request.messages.slice(0, run.request.messages.length)).toEqual(run.request.messages);
+    await engine.run('run the tests', callbacks());
+    expect(JSON.stringify(calls[2].request.messages)).not.toContain('commit the change');
+  });
+
+  it('suggests nothing after a stopped run', async () => {
+    let engine: ArzenoAgent;
+    const { provider, calls } = scriptedProvider([() => { engine.stop(); return { content: 'partial' }; }]);
+    engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('x', callbacks());
+    expect(await engine.suggestNextPrompts()).toEqual([]);
+    expect(calls.length).toBe(1);
   });
 
   it('delegates to an explore sub-agent and returns its report', async () => {
@@ -516,7 +541,7 @@ describe('ArzenoAgent', () => {
       return { content: `I cannot run commands (attempt ${launches}).` };
     };
     const pairs = Array.from({ length: 9 }, () => [launch, report]).flat();
-    const finalAnswer = (request: ChatRequest, tools: ToolDefinition[]) => tools.length === 0
+    const finalAnswer = (request: ChatRequest) => toolsDisabled(request)
       ? { content: 'I cannot run commands in this mode.' }
       : { tool_calls: [{ id: '', name: 'task', parameters: task }] };
     const { provider, calls } = scriptedProvider([...pairs, launch, finalAnswer, finalAnswer]);
@@ -788,7 +813,7 @@ describe('ArzenoAgent', () => {
               : { content: 'Done.', tool_calls: [], stop_reason: 'stop' }) as ChatCompletionResponse;
           }
           subagentRequests.push(request);
-          if (tools.length === 0) return { content: 'Report from what I read.', tool_calls: [], stop_reason: 'stop' } as ChatCompletionResponse;
+          if (toolsDisabled(request)) return { content: 'Report from what I read.', tool_calls: [], stop_reason: 'stop' } as ChatCompletionResponse;
           const read = subagentRequests.length;
           return { content: '', tool_calls: [{ id: `r${read}`, name: 'read_file', parameters: { file_path: 'big.ts', offset: read * 300, limit: 300 } }], stop_reason: 'stop' } as ChatCompletionResponse;
         }),

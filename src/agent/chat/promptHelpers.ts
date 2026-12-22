@@ -1,4 +1,3 @@
-import { ConversationMessage } from '../../types';
 import { IModelProvider } from '../../providers/IModelProvider';
 
 /** A commit message for the given changes, written with the given provider (the Git panel's Suggest button). */
@@ -19,23 +18,11 @@ export async function requestCommitMessage(provider: IModelProvider, temperature
   return message;
 }
 
-/** Asks the model for the (at most two) most likely next requests, given the recent messages. */
-export async function requestNextPromptSuggestions(provider: IModelProvider, temperature: number, recent: ConversationMessage[]): Promise<string[]> {
-  const transcript = recent.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 1500)}`).join('\n\n');
-  const response = await provider.invokeAsync({
-    messages: [
-      {
-        role: 'system',
-        content: 'You predict what the user will type next in a coding-agent chat. Reply with TWO short follow-up requests (at most 12 words each) the user is most likely to want next, written as the user would write it, in the language the user has been using. Make them different directions (for example one refining the work just done, one a new step). One per line: no numbering, no quotes, no preamble, no explanation. If only one natural follow-up exists, return one line; if none, return nothing.'
-      },
-      { role: 'user', content: transcript }
-    ],
-    temperature: Math.min(temperature, 0.3),
-    // No thinking: a model that reasons first would spend the whole budget on it and answer with nothing.
-    reasoning: 'off',
-    max_tokens: 300
-  });
-  return response.content.split('\n')
+/** Added after the finished conversation to ask for the (at most two) most likely next requests. */
+export const NEXT_PROMPT_INSTRUCTION = '<system-reminder>The request above is finished. Do not continue the work and do not call any tool. Predict what the user will type next: reply with TWO short follow-up requests (at most 12 words each), written as the user would write them, in the language the user has been using. Make them different directions (for example one refining the work just done, one a new step). One per line: no numbering, no quotes, no preamble, no explanation. If only one natural follow-up exists, return one line; if none, return nothing. Think as little as possible.</system-reminder>';
+
+export function parseSuggestions(reply: string): string[] {
+  return reply.split('\n')
     .map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').replace(/^["'`]+|["'`]+$/g, '').trim())
     .filter((line) => line && line.length <= 200)
     .filter((line, index, all) => all.indexOf(line) === index)
