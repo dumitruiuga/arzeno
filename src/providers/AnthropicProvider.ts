@@ -42,7 +42,8 @@ export class AnthropicProvider implements IModelProvider {
 
   constructor(baseUrl: string, model: string, apiKey?: string, timeoutSeconds = 120, pricing?: Record<string, ModelPrice>) {
     this.modelId = model;
-    this.baseUrl = baseUrl.replace(/\/$/, '');
+    // The paths add /v1 themselves, and the address is often given with it (the default one is).
+    this.baseUrl = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '');
     this.apiKey = apiKey;
     this.timeoutMs = Math.max(1, timeoutSeconds) * 1000;
     this.pricing = pricing;
@@ -181,7 +182,8 @@ export class AnthropicProvider implements IModelProvider {
     return {
       content: text,
       tool_calls: this.extractToolCalls(content),
-      stop_reason: String(data?.stop_reason || 'stop'),
+      // The agent knows a reply cut off at the output limit by 'length', the OpenAI name.
+      stop_reason: data?.stop_reason === 'max_tokens' ? 'length' : String(data?.stop_reason || 'stop'),
       metrics: this.createMetrics(data?.usage, request, text, Date.now() - startedAt)
     };
   }

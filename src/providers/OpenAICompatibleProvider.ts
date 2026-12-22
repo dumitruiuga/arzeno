@@ -1,5 +1,6 @@
 import * as http from 'http';
 import * as https from 'https';
+import { StringDecoder } from 'string_decoder';
 import axios from 'axios';
 import packageJson from '../../package.json';
 import { ChatMessage, ChatRequest, ChatCompletionResponse, GenerationMetrics, ProviderModel, ToolCallProgress } from '../types';
@@ -478,8 +479,10 @@ export class OpenAICompatibleProvider implements IModelProvider {
         }
       };
 
+      // A chunk may end in the middle of a letter: the decoder keeps its first bytes for the next one.
+      const decoder = new StringDecoder('utf8');
       response.data.on('data', (chunk: Buffer) => {
-        buffer += chunk.toString();
+        buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk);
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() || '';
         lines.forEach(processLine);
