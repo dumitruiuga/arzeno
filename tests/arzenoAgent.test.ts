@@ -398,7 +398,7 @@ describe('ArzenoAgent', () => {
     expect((await run(5)) / estimated).toBeCloseTo(2, 1);
   });
 
-  it('never clears results of the current request, but clears tool results from earlier requests', async () => {
+  it('never rewrites tool results, so the model prefix cache stays valid', async () => {
     fs.writeFileSync(path.join(root, 'one.txt'), `${'1'.repeat(100)}\n`.repeat(60));
     fs.writeFileSync(path.join(root, 'two.txt'), `${'2'.repeat(100)}\n`.repeat(60));
     const { provider, calls } = scriptedProvider([
@@ -412,12 +412,11 @@ describe('ArzenoAgent', () => {
     await engine.run('read one', callbacks());
     await engine.run('read two', callbacks({ onThinking: (content) => { thinking.push(content); } }));
     const finalMessages = calls[calls.length - 1].request.messages;
-    expect(String(finalMessages.find((message) => message.tool_call_id === 'o')?.content)).toContain('[Cleared to save context]');
-    // The cleared result keeps its first words as a hint of what it contained.
-    expect(String(finalMessages.find((message) => message.tool_call_id === 'o')?.content)).toContain('It began:');
-    expect(String(finalMessages.find((message) => message.tool_call_id === 'o')?.content)).toContain('1111');
-    expect(String(finalMessages.find((message) => message.tool_call_id === 't')?.content)).toContain('2222');
-    expect(thinking).toContain('Cleared tool results from earlier requests to free context.');
+    // Rewriting an already-sent tool result invalidates the model's prefix cache, so nothing is ever cleared.
+    expect(String(finalMessages.find((message) => message.tool_call_id === 'o')?.content)).not.toContain('[Cleared to save context]');
+    expect(String(finalMessages.find((message) => message.tool_call_id === 'o')?.content)).not.toContain('It began:');
+    expect(String(finalMessages.find((message) => message.tool_call_id === 't')?.content)).not.toContain('It began:');
+    expect(thinking).not.toContain('Cleared tool results from earlier requests to free context.');
   });
 
   it('stops a re-read loop by asking for an answer with what was gathered', async () => {

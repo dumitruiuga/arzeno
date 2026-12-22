@@ -3,7 +3,7 @@ import * as os from 'os';
 import * as fs from 'fs';
 import { ArzenoAgent, killBackgroundShell, listBackgroundShells } from './arzeno/ArzenoAgent';
 import { ScheduleStore } from './arzeno/ScheduleStore';
-import { ToolApprovalMeta } from './arzeno/types';
+import { ToolApprovalMeta, resolveOutputTokenBudget } from './arzeno/types';
 import { AuditLog } from './AuditLog';
 import { TelemetryLog } from './TelemetryLog';
 import { AppSettings, ChatMode, Conversation, ConversationEvent, ConversationMessage, ExtensionMessage, reasoningModesFor, resolveContextWindow, resolveModelVision, FileChange, PromptAttachment, WebviewMessage } from '../types';
@@ -489,7 +489,7 @@ export class ChatController {
         // A sub-agent's own context (same viewer, its own token counts).
         const sub = this.agent.getSubagentContext(message.agent);
         this.postMessage(sub
-          ? { type: 'context-snapshot', agent: message.agent, content: message.masked ? this.agent.maskForView(sub.snapshot) : sub.snapshot, redacting: this.agent.isRedacting(), running: sub.running, stats: { ...sub.stats, maxTokens: sub.maxTokens, reservedTokens: 4096, usedTokens: sub.stats.messagesTokens + sub.stats.toolTokens + sub.stats.systemTokens } }
+          ? { type: 'context-snapshot', agent: message.agent, content: message.masked ? this.agent.maskForView(sub.snapshot) : sub.snapshot, redacting: this.agent.isRedacting(), running: sub.running, stats: { ...sub.stats, maxTokens: sub.maxTokens, reservedTokens: resolveOutputTokenBudget(sub.maxTokens), usedTokens: sub.stats.messagesTokens + sub.stats.toolTokens + sub.stats.systemTokens } }
           : { type: 'context-snapshot', agent: message.agent, content: 'The context of this sub-agent is no longer available: it is kept only while the app runs and the conversation is open.' });
         break;
       }
@@ -1207,7 +1207,7 @@ export class ChatController {
     const messagesTokens = stats.messagesTokens;
     const toolTokens = stats.toolTokens;
     const systemTokens = stats.systemTokens;
-    const reservedTokens = 4096;
+    const reservedTokens = resolveOutputTokenBudget(resolveContextWindow(this.settings).tokens);
     this.postMessage({
       type: 'context-info',
       usedTokens: messagesTokens + toolTokens + systemTokens,

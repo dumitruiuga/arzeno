@@ -33,10 +33,6 @@ export const EXPLORE_MAX_STEPS = 30;
 export const MAX_ANNOUNCEMENT_NUDGES = 2;
 /** Replies cut off at the output limit (finish_reason "length") that are retried before the run stops with an explanation. */
 export const MAX_LENGTH_RECOVERIES = 3;
-export const CLEARED_MARKER = '[Cleared to save context]';
-export const CLEARED_TOOL_RESULT = `${CLEARED_MARKER} This older tool result is no longer needed: it belongs to an earlier, finished request or was superseded by a newer identical call.`;
-/** How much of a cleared result from an earlier request stays as a hint of what it contained. */
-export const CLEARED_GIST_CHARS = 120;
 export const MAX_REPEATED_READS = 8;
 export const MAX_REPEATED_RESULT_CHARS = 6000;
 export const REPEATED_CALL_PREFIX = 'This exact ';

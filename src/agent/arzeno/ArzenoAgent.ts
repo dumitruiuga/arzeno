@@ -28,7 +28,7 @@ import { ToolCatalog } from './ToolCatalog';
 import { buildToolMessages } from './ToolResultMessages';
 import { estimateMetrics, formatContextSnapshot, sumContextTokens } from './ContextView';
 import { restoreHistory } from './HistoryRestore';
-import { buildCompactionSource, deferredResultIds, formatUserJournal, isResultVisible, microcompactHistory, requestCompactionSummary, UserJournalEntry } from './ContextCompaction';
+import { buildCompactionSource, deferredResultIds, formatUserJournal, requestCompactionSummary, UserJournalEntry } from './ContextCompaction';
 import { checkToolPermission } from './PermissionCheck';
 import { validateToolCall } from './ToolValidation';
 import { normalizeToolCalls } from './ToolCallNormalizer';
@@ -823,22 +823,17 @@ ${text}`;
     const shell = call.name === 'run_terminal';
     const repeatLimit = shell ? MAX_IDENTICAL_SHELL_CALLS : MAX_IDENTICAL_CALLS;
     if (previous && previous.count >= repeatLimit - 1 && call.name !== 'shell_output' && call.name !== 'browser' && (!shell || previous.generation === this.stateGeneration)) {
-      if (!isResultVisible(this.history, previous.toolCallId)) {
-        // The earlier result was cleared by compaction, so the model cannot "use the earlier result": let it run again.
-        this.callCounts.delete(signature);
-      } else {
-        // Never answer with a bare error: repeat the earlier result so a looping model always has the data it asked for.
-        const repeated = previous.lastResult.length > MAX_REPEATED_RESULT_CHARS
-          ? `${previous.lastResult.slice(0, MAX_REPEATED_RESULT_CHARS)}\n...[truncated]`
-          : previous.lastResult;
-        const message = `This exact ${call.name} call was already made ${previous.count} times in this request with the same result, shown again below. Do not call it again: use this result and move on to the next step (read a specific file, search for something else, or answer the user).\n\n${repeated}`;
-        this.consecutiveFailures++;
-        if (previous.count >= 3 && previous.count % 3 === 0) {
-          callbacks.onThinking?.(`You have made this same ${call.name} call ${previous.count} times with an unchanged result. Stop repeating it: use the result above and take a different step.`);
-        }
-        callbacks.onToolLog?.(call.name, `Repeated call: returned the earlier result again (${previous.count}x).`, filePath);
-        return { success: false, output: '', error: message };
+      // Never answer with a bare error: repeat the earlier result so a looping model always has the data it asked for.
+      const repeated = previous.lastResult.length > MAX_REPEATED_RESULT_CHARS
+        ? `${previous.lastResult.slice(0, MAX_REPEATED_RESULT_CHARS)}\n...[truncated]`
+        : previous.lastResult;
+      const message = `This exact ${call.name} call was already made ${previous.count} times in this request with the same result, shown again below. Do not call it again: use this result and move on to the next step (read a specific file, search for something else, or answer the user).\n\n${repeated}`;
+      this.consecutiveFailures++;
+      if (previous.count >= 3 && previous.count % 3 === 0) {
+        callbacks.onThinking?.(`You have made this same ${call.name} call ${previous.count} times with an unchanged result. Stop repeating it: use the result above and take a different step.`);
       }
+      callbacks.onToolLog?.(call.name, `Repeated call: returned the earlier result again (${previous.count}x).`, filePath);
+      return { success: false, output: '', error: message };
     }
 
     const denial = await checkToolPermission(this.executor, this.subagentType, call, callbacks, mode);
@@ -1071,11 +1066,6 @@ Continue working toward it with the tools. When it is met and verified, call goa
     const allowed = this.contextAllowance(systemPrompt, tools, reportOnly);
     this.updateRoundCap(systemPrompt, tools);
     if (estimateTokens(this.history) <= allowed) return;
-    if (microcompactHistory(this.history, this.turnStartIndex, Math.floor(allowed * 0.8)) > 0) {
-      callbacks.onThinking?.('Cleared tool results from earlier requests to free context.');
-      // The cleared reads are gone from the model's context, so reading them again is not a loop.
-      this.rereads.clearReads();
-    }
     if (estimateTokens(this.history) <= allowed || this.history.length <= 1) { this.updateRoundCap(systemPrompt, tools); return; }
     await this.compact(callbacks, false);
     this.updateRoundCap(systemPrompt, tools);

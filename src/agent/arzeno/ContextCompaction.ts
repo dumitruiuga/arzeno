@@ -2,52 +2,8 @@ import { ChatMessage } from '../../types';
 import { IModelProvider } from '../../providers/IModelProvider';
 import { ModelTranscriptLogger } from '../../utils/Logger';
 import { estimateTokens } from '../../utils/TokenCounter';
-import { CLEARED_GIST_CHARS, CLEARED_MARKER, CLEARED_TOOL_RESULT } from './AgentConstants';
 
 export interface UserJournalEntry { kind: 'request' | 'guidance'; text: string }
-
-/**
- * Cheap context relief that never drops knowledge the current request still needs: clears tool results
- * from earlier, finished requests and results superseded by a newer identical call. Everything the model
- * learned during the current request stays until a full compaction summarizes it.
- */
-export function microcompactHistory(history: ChatMessage[], turnStartIndex: number, targetTokens: number): number {
-  const callKeys = new Map<string, string>();
-  for (const message of history) {
-    for (const toolCall of message.tool_calls || []) callKeys.set(toolCall.id, `${toolCall.function.name}:${toolCall.function.arguments}`);
-  }
-  const toolIndexes = history.map((message, index) => message.role === 'tool' ? index : -1).filter((index) => index >= 0);
-  const lastIndexByKey = new Map<string, number>();
-  for (const index of toolIndexes) {
-    const key = callKeys.get(history[index].tool_call_id || '');
-    if (key) lastIndexByKey.set(key, index);
-  }
-  let cleared = 0;
-  let tokens = estimateTokens(history);
-  for (const index of toolIndexes) {
-    if (tokens <= targetTokens) break;
-    const message = history[index];
-    const key = callKeys.get(message.tool_call_id || '');
-    const fromEarlierRequest = index < turnStartIndex;
-    const superseded = !!key && (lastIndexByKey.get(key) ?? index) > index;
-    if (!fromEarlierRequest && !superseded) continue;
-    if (typeof message.content === 'string' && message.content.length > 400 && !message.content.startsWith(CLEARED_MARKER)) {
-      // A result from an earlier request keeps its first words, so the model knows what it already looked at and does not
-      // run the same search again; one superseded by an identical newer call needs nothing (the newer one is there).
-      const gist = fromEarlierRequest && !superseded ? message.content.replace(/\s+/g, ' ').trim().slice(0, CLEARED_GIST_CHARS) : '';
-      const replacement = gist ? `${CLEARED_TOOL_RESULT} It began: ${gist}…` : CLEARED_TOOL_RESULT;
-      tokens -= Math.ceil((message.content.length - replacement.length) / 4);
-      message.content = replacement;
-      cleared++;
-    }
-  }
-  return cleared;
-}
-
-export function isResultVisible(history: ChatMessage[], toolCallId: string): boolean {
-  const message = history.find((item) => item.role === 'tool' && item.tool_call_id === toolCallId);
-  return !!message && !String(message.content).startsWith(CLEARED_MARKER);
-}
 
 /**
  * Which results of this round do not fit what is left of the context window. Ten parallel file reads would
