@@ -635,9 +635,14 @@ export class OpenAICompatibleProvider implements IModelProvider {
       ...(Array.isArray(payload) ? payload : [])
     ];
     const modelMap = new Map<string, ProviderModel>();
+    // What a model was trained with is not what the server runs it with: used only when nothing else says.
+    const trained = new Map<string, number>();
     for (const model of rawModels) {
       const normalized = this.normalizeProviderModel(model);
       if (!normalized) continue;
+      const meta = model?.meta || model?.metadata || model?.details || {};
+      const maximum = this.firstPositiveNumber(model?.max_context_length, meta.n_ctx_train);
+      if (maximum) trained.set(normalized.id, maximum);
       const existing = modelMap.get(normalized.id);
       modelMap.set(normalized.id, {
         id: normalized.id,
@@ -648,6 +653,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
     }
     const models = [...modelMap.values()].sort((a: ProviderModel, b: ProviderModel) => a.id.localeCompare(b.id));
     if (models.some((model) => !model.contextLength || model.vision === undefined)) await this.enrichContextLengths(models);
+    for (const model of models) model.contextLength ??= trained.get(model.id);
     return models;
   }
 
@@ -747,14 +753,12 @@ export class OpenAICompatibleProvider implements IModelProvider {
       model?.context_length,
       model?.contextLength,
       model?.context_window,
-      model?.max_context_length,
       model?.max_model_len,
       model?.loaded_context_length,
       model?.input_token_limit,
       metadata.n_ctx,
       metadata.context_length,
-      metadata.contextLength,
-      metadata.n_ctx_train
+      metadata.contextLength
     );
     return { id: id.trim(), contextLength, vision: this.visionFrom(model) };
   }

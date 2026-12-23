@@ -253,3 +253,26 @@ describe('a base URL saved without /v1', () => {
     }
   });
 });
+
+describe('the context window of a listed model', () => {
+  const listed = async (props?: object) => {
+    const server = http.createServer((req, res) => {
+      const body = req.url === '/v1/models' ? { data: [{ id: 'qwen', meta: { n_ctx_train: 262144 } }] } : req.url === '/props' ? props : undefined;
+      res.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body ?? {}));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    const models = await new OpenAICompatibleProvider(`http://127.0.0.1:${port}/v1`, 'qwen').listModelsAsync();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    return models[0].contextLength;
+  };
+
+  it('is the one the server runs it with, not the maximum it was trained with', async () => {
+    expect(await listed({ default_generation_settings: { n_ctx: 32768 } })).toBe(32768);
+  });
+  it('falls back to the trained maximum when the server says nothing else', async () => {
+    expect(await listed()).toBe(262144);
+  });
+});
