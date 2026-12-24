@@ -29,7 +29,7 @@ import { buildToolMessages } from './ToolResultMessages';
 import { estimateMetrics, formatContextSnapshot, sumContextTokens } from './ContextView';
 import { restoreHistory } from './HistoryRestore';
 import { NEXT_PROMPT_INSTRUCTION, parseSuggestions } from '../chat/promptHelpers';
-import { buildCompactionSource, deferredResultIds, formatUserJournal, requestCompactionSummary, UserJournalEntry } from './ContextCompaction';
+import { buildCompactionSource, deferredResultIds, formatUserJournal, requestCompactionSummary, UserJournalEntry, CompactionDeps, compactionParts, requestSummaryInPlace } from './ContextCompaction';
 import { checkToolPermission } from './PermissionCheck';
 import { validateToolCall } from './ToolValidation';
 import { normalizeToolCalls } from './ToolCallNormalizer';
@@ -602,6 +602,7 @@ ${text}`;
       reasoning: reasoningOverride || this.settings.reasoning || 'auto'
     };
     let contextRetryDone = false;
+    let unreadableReplies = 0;
     // Runaway-reasoning guard (streaming only, where the reasoning is seen as it grows): a model that thinks for
     // thousands of tokens, or drafts whole files in its thinking, is stopped and asked again without reasoning,
     // instead of spending minutes until the output limit cuts it off with nothing to show.
@@ -766,6 +767,15 @@ ${text}`;
         if (request.reasoning && request.reasoning !== 'auto' && /reasoning_effort|enable_thinking|chat_template_kwargs|\breasoning\b/i.test(message)) {
           callbacks.onThinking?.(`The server did not accept the reasoning level "${request.reasoning}" (${message.slice(0, 160)}); retrying with the server's default.`);
           request.reasoning = 'auto';
+          continue;
+        }
+        // llama.cpp refuses a whole reply its parser cannot read; asked again unchanged it mostly fails the same way.
+        if (attempt >= 1 && unreadableReplies < 3 && /does not match the expected|failed to parse input/i.test(message)) {
+          unreadableReplies++;
+          callbacks.onThinking?.(`The server could not read the model's reply. Asking for smaller steps (${unreadableReplies}/3).`);
+          this.pushUserNote('<system-reminder>Your last reply was rejected: the model server could not read it, most likely a tool call that was too long or badly formed. Nothing from it was run. Make one tool call at a time with well-formed arguments. Write a large file in parts of at most 150 lines: write_file for the first part, then write_file with "append": true for the next ones.</system-reminder>');
+          request.messages = [{ role: 'system', content: systemPrompt }, ...prepareImagesForModel(this.history, resolveModelVision(this.settings))] as ChatMessage[];
+          attempt = -1;
           continue;
         }
         const isRateLimit = /\b429\b|rate limit|too many requests|overloaded|\b529\b|\b503\b/i.test(message);
@@ -1108,7 +1118,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
     this.updateRoundCap(systemPrompt, tools);
     if (estimateTokens(this.history) <= allowed) return;
     if (estimateTokens(this.history) <= allowed || this.history.length <= 1) { this.updateRoundCap(systemPrompt, tools); return; }
-    await this.compact(callbacks, false);
+    await this.compact(callbacks, false, { systemPrompt, tools });
     this.updateRoundCap(systemPrompt, tools);
   }
 
@@ -1123,7 +1133,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
   /** What one round of tool results may add to the context (estimate tokens); set before each request. */
   private roundCapTokens?: number;
 
-  private async compact(callbacks: Pick<AgentCallbacks, 'onThinking'>, aggressive: boolean): Promise<void> {
+  private async compact(callbacks: Pick<AgentCallbacks, 'onThinking'>, aggressive: boolean, prefix?: { systemPrompt: string; tools: ToolDefinition[] }): Promise<void> {
     this.compactionCount++;
     callbacks.onThinking?.('Context is full: summarizing what was learned so far (this can take a while on slow models)...');
     const budget = this.resolveContextBudget();
@@ -1131,13 +1141,48 @@ Continue working toward it with the tools. When it is met and verified, call goa
     // The room for the summary grows with the window: 6% of it (95K gives 5.7K, 200K gives 12K), at least 1.2K, at most 24K.
     // Every further compaction of the same conversation gets 25% more room: there is more to carry over each time.
     const summaryTokens = Math.floor(Math.min(24000, Math.max(1200, Math.floor(budget * 0.06))) * Math.pow(1.25, Math.max(0, this.compactionCount - 1)));
-    const summary = await requestCompactionSummary({
+    const stopped = () => this.stopRequested || !!this.abortController?.signal.aborted;
+    let shown = '';
+    const deps: CompactionDeps = {
       provider: this.provider,
       transcript: this.transcript,
       sleep: (ms) => this.sleep(ms),
-      isStopped: () => this.stopRequested || !!this.abortController?.signal.aborted,
-      signal: () => this.abortController?.signal
-    }, source, summaryTokens);
+      isStopped: stopped,
+      signal: () => this.abortController?.signal,
+      ...(this.settings.streamResponses && !this.subagentType ? { onText: (text: string) => { shown = text; callbacks.onThinking?.(text, true); } } : {})
+    };
+    const closeShown = () => { if (shown) callbacks.onThinking?.(shown, false); shown = ''; };
+    let summary = '';
+    // While the conversation still fits, it is asked about as it is, so the server reuses its prompt cache.
+    if (prefix && !aggressive) {
+      const messages = [{ role: 'system' as const, content: prefix.systemPrompt }, ...prepareImagesForModel(this.history, resolveModelVision(this.settings))] as ChatMessage[];
+      // Room also for a model that thinks first.
+      const room = Math.min(summaryTokens * 2, resolveOutputTokenBudget(budget));
+      const used = (estimateTokens(messages) + Math.ceil(JSON.stringify(prefix.tools).length / 4) + 800) * this.tokenScale;
+      if (used + room <= budget) {
+        summary = await requestSummaryInPlace(deps, { messages, temperature: this.settings.temperature, repeat_penalty: this.settings.repeatPenalty, max_tokens: room, reasoning: this.settings.reasoning || 'auto' }, prefix.tools, summaryTokens);
+        closeShown();
+      }
+    }
+    if (!summary && !stopped()) {
+      let text = source;
+      // A long conversation is summarized part by part, then the partial summaries are summarized together.
+      const parts = aggressive ? [] : compactionParts(this.history, budget);
+      if (parts.length > 1) {
+        const notes: string[] = [];
+        for (let index = 0; index < parts.length && !stopped(); index++) {
+          callbacks.onThinking?.(`Summarizing part ${index + 1} of ${parts.length}...`);
+          const note = await requestCompactionSummary(deps, parts[index], 1500);
+          closeShown();
+          if (!note) break;
+          notes.push(`[summary of part ${index + 1} of ${parts.length}]\n${note}`);
+        }
+        // A part that could not be summarized leaves the plain transcript, as before.
+        if (notes.length === parts.length) text = notes.join('\n\n');
+      }
+      if (!stopped()) summary = await requestCompactionSummary(deps, text, summaryTokens);
+      closeShown();
+    }
     if (!summary && (this.stopRequested || this.abortController?.signal.aborted)) {
       // Stopped mid-summary: keep the full transcript (tool calls included) instead of committing a lossy truncation.
       callbacks.onThinking?.('Compaction was interrupted; the conversation was left unchanged.');
@@ -1155,7 +1200,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
     this.history = [{ role: 'user', content: parts.join('\n\n') }];
     this.turnStartIndex = 0;
     this.callCounts.clear();
-    callbacks.onThinking?.(summary ? `Conversation compacted.\n\n${summary}` : 'Conversation compacted (fallback truncation).');
+    callbacks.onThinking?.(!summary ? 'Conversation compacted (fallback truncation).' : this.settings.streamResponses && !this.subagentType ? 'Conversation compacted.' : `Conversation compacted.\n\n${summary}`);
   }
 
   private async summarizeWebContent(content: string, prompt: string, signal?: AbortSignal): Promise<string> {
@@ -1222,7 +1267,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
   async compressContext(onThinking?: (content: string, streaming?: boolean) => void): Promise<boolean> {
     if (this.history.length < 2 || this.running) return false;
     const before = estimateTokens(this.history);
-    await this.compact({ onThinking }, false);
+    await this.compact({ onThinking }, false, this.lastPrompt);
     return estimateTokens(this.history) < before;
   }
 

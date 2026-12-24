@@ -1552,3 +1552,27 @@ describe('messages sent while the agent works', () => {
     expect(cb.messages[cb.messages.length - 1]).toBe('Second answer.');
   });
 });
+
+describe('compaction and unreadable replies', () => {
+  it('summarizes on top of the last request while the conversation still fits', async () => {
+    const summary = 'what was done '.repeat(60);
+    const { provider, calls } = scriptedProvider([{ content: 'a long answer '.repeat(600) }, { content: summary }]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    await engine.run('explain', callbacks());
+    expect(await engine.compressContext()).toBe(true);
+    const [first, second] = calls;
+    expect(second.request.messages.slice(0, first.request.messages.length)).toEqual(first.request.messages);
+    expect(second.tools).toEqual(first.tools);
+  });
+
+  it('asks for smaller steps after a reply the server cannot read', async () => {
+    const refused = () => { throw new Error('The model produced output that does not match the expected peg-native format'); };
+    const { provider, calls } = scriptedProvider([refused, refused, { content: 'Written in parts.' }]);
+    const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });
+    const cb = callbacks();
+    await engine.run('write it', cb);
+    expect(calls).toHaveLength(3);
+    expect(String(calls[2].request.messages[calls[2].request.messages.length - 1].content)).toContain('in parts of at most 150 lines');
+    expect(cb.messages).toContain('Written in parts.');
+  });
+});

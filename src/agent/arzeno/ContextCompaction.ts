@@ -1,4 +1,4 @@
-import { ChatMessage } from '../../types';
+import { ChatCompletionResponse, ChatMessage, ChatRequest, ToolDefinition } from '../../types';
 import { IModelProvider } from '../../providers/IModelProvider';
 import { ModelTranscriptLogger } from '../../utils/Logger';
 import { estimateTokens } from '../../utils/TokenCounter';
@@ -57,15 +57,34 @@ export function formatUserJournal(journal: UserJournalEntry[], budgetTokens: num
   return `All messages the user wrote in this session, verbatim (these are authoritative; the summary above may be imperfect)${omitted > 0 ? `; ${omitted} older message(s) omitted for space` : ''}:\n\n${lines.join('\n\n')}`;
 }
 
-/** The transcript as plain text for the summarizer: long messages keep head and tail, and the whole is capped by the window. */
-export function buildCompactionSource(history: ChatMessage[], budget: number, aggressive: boolean): string {
-  const perMessage = aggressive ? 1500 : 4000;
-  const transcriptText = history.map((message) => {
+/** The most one summary request reads: a local server then answers before its timeout, whatever the history's size. */
+const PART_CHARS = 48_000;
+
+/** One entry of plain text per message; long ones keep head and tail. */
+function transcriptEntries(history: ChatMessage[], perMessage: number): string[] {
+  return history.map((message) => {
     const content = Array.isArray(message.content) ? message.content.map((part) => part.text || '[image]').join('\n') : String(message.content || '');
     const calls = message.tool_calls?.map((call) => `\n-> ${call.function.name}(${call.function.arguments.slice(0, 600)})`).join('') || '';
     const label = message.role === 'tool' ? `tool result (${message.name})` : message.role;
     return `[${label}]\n${content.length > perMessage ? `${content.slice(0, perMessage / 2)}\n...\n${content.slice(-perMessage / 2)}` : content}${calls}`;
-  }).join('\n\n');
+  });
+}
+
+/** The conversation cut between messages into parts small enough to be summarized one at a time. */
+export function compactionParts(history: ChatMessage[], budget: number): string[] {
+  const size = Math.min(PART_CHARS, Math.max(16000, Math.floor(budget * 2.4)));
+  const parts: string[] = [];
+  for (const entry of transcriptEntries(history, 4000)) {
+    const last = parts.length - 1;
+    if (last >= 0 && parts[last].length + entry.length + 2 <= size) parts[last] += `\n\n${entry}`;
+    else parts.push(entry);
+  }
+  return parts;
+}
+
+/** The transcript as plain text for the summarizer: long messages keep head and tail, and the whole is capped by the window. */
+export function buildCompactionSource(history: ChatMessage[], budget: number, aggressive: boolean): string {
+  const transcriptText = transcriptEntries(history, aggressive ? 1500 : 4000).join('\n\n');
   const sourceLimit = Math.max(16000, Math.floor(budget * (aggressive ? 1.6 : 2.4)));
   const source = transcriptText.length > sourceLimit
     ? `${transcriptText.slice(0, Math.floor(sourceLimit * 0.3))}\n\n...[middle omitted]...\n\n${transcriptText.slice(-Math.floor(sourceLimit * 0.7))}`
@@ -81,26 +100,15 @@ export interface CompactionDeps {
   /** True once the run was stopped or aborted. */
   isStopped(): boolean;
   signal(): AbortSignal | undefined;
+  /** Set when the replies are streamed: the summary is shown while it is written. */
+  onText?(text: string): void;
 }
 
-/** Asks the model for the structured summary (one retry with twice the room); empty when it failed or was stopped. */
-export async function requestCompactionSummary(deps: CompactionDeps, source: string, summaryTokens: number): Promise<string> {
-  let summary = '';
-  // One retry: a transient provider error (429, timeout) should not turn into a lossy truncation.
-  for (let attempt = 0; attempt < 2 && !summary; attempt++) {
-  if (attempt > 0) {
-    if (deps.isStopped()) break;
-    await deps.sleep(3000);
-  }
-  // The limit of this attempt, and the length the model is asked to aim for: well under it (a word is more than a
-  // token in some languages), so the summary is finished before it could be cut off.
-  const limitTokens = Math.min(32000, summaryTokens * (attempt > 0 ? 2 : 1));
+/** What the summary must contain; `conversation` says where the model finds it. */
+function summaryInstruction(conversation: 'below' | 'above', limitTokens: number): string {
+  // Well under the limit (a word is more than a token in some languages), so it is finished before being cut off.
   const targetWords = Math.max(150, Math.round(limitTokens * 0.45 / 50) * 50);
-  try {
-    const response = await deps.provider.invokeAsync({
-      messages: [
-        { role: 'system', content: 'You summarize coding-agent conversations so the work can continue in a fresh context. Be precise and complete; never invent details. Do not call tools.' },
-        { role: 'user', content: `Write a detailed summary of the conversation below so another instance can continue the work seamlessly. Use these sections:
+  return `Write a detailed summary of the conversation ${conversation} so another instance can continue the work seamlessly. Use these sections:
 1. Primary request and intent - every explicit user request, in detail.
 2. Key technical concepts - technologies, frameworks, conventions.
 3. Files and code sections - each file examined, modified or created, why it matters, and the important code snippets or exact changes.
@@ -113,27 +121,66 @@ export async function requestCompactionSummary(deps: CompactionDeps, source: str
 10. Next step - the single next step that directly continues the current work, quoting the most recent instruction it serves.
 Style: telegraphic and dense, to fit as much exact detail as possible in few tokens. Use short lines and lists; no filler, no repetition between sections, no restating the instructions above. For files that were only read, give one line (path, role, line ranges that matter) and do not paste their content, unless the content is collected data (section 4). Prefer exact identifiers, paths, numbers and error text over paraphrase.
 Length: aim for about ${targetWords} words in total, and never more than ${Math.round(targetWords * 1.3)}: you are cut off at the limit, and a cut-off summary is lost, so finish every section. If space runs short, shorten the long sections (3, 6, 9) before leaving out the later ones.
-Write the summary in the same language as the user.
+Write the summary in the same language as the user.`;
+}
 
-<conversation>
-${source}
-</conversation>` }
+function askModel(deps: CompactionDeps, request: ChatRequest, tools: ToolDefinition[]): Promise<ChatCompletionResponse> {
+  if (!deps.onText || !deps.provider.invokeStreamAsync) return deps.provider.invokeAsync(request, tools, deps.signal());
+  return deps.provider.invokeStreamAsync(request, tools, (content, _metrics, reasoning) => {
+    if (!deps.isStopped() && (content || reasoning)) deps.onText!(content || reasoning!);
+  }, deps.signal());
+}
+
+/** A summary that was cut off by the limit, or is far too short for what it has to cover, is not used. */
+function rejection(response: ChatCompletionResponse, sourceChars: number): string | undefined {
+  if (/length|max_tokens/i.test(response.stop_reason || '')) return 'cut off by the token limit';
+  return sourceChars > 6000 && (response.content?.trim() || '').length < 400 ? 'too short' : undefined;
+}
+
+/**
+ * The conversation exactly as last sent plus one instruction, so the server reuses its prompt cache; nothing changes
+ * until the summary is here. Empty when the reply is no summary: it is then made from the transcript text.
+ */
+export async function requestSummaryInPlace(deps: CompactionDeps, request: ChatRequest, tools: ToolDefinition[], summaryTokens: number): Promise<string> {
+  const ask = `<system-reminder>Stop working on the task for now and call no tool. ${summaryInstruction('above', summaryTokens)}</system-reminder>`;
+  try {
+    const response = await askModel(deps, { ...request, messages: [...(request.messages || []), { role: 'user', content: ask }] }, tools);
+    const text = response.content?.trim() || '';
+    const rejected = response.tool_calls?.length ? 'it called a tool' : rejection(response, Number.MAX_SAFE_INTEGER);
+    if (!rejected) return text;
+    deps.transcript.append('COMPACT REJECTED', { reason: rejected, chars: text.length });
+  } catch (error: any) {
+    deps.transcript.append('COMPACT ERROR', { message: error?.message || String(error) });
+  }
+  return '';
+}
+
+/** Asks the model for the structured summary (one retry with twice the room); empty when it failed or was stopped. */
+export async function requestCompactionSummary(deps: CompactionDeps, source: string, summaryTokens: number): Promise<string> {
+  let summary = '';
+  // One retry: a transient provider error (429, timeout) should not turn into a lossy truncation.
+  for (let attempt = 0; attempt < 2 && !summary; attempt++) {
+  if (attempt > 0) {
+    if (deps.isStopped()) break;
+    await deps.sleep(3000);
+  }
+  const limitTokens = Math.min(32000, summaryTokens * (attempt > 0 ? 2 : 1));
+  try {
+    const response = await askModel(deps, {
+      messages: [
+        { role: 'system', content: 'You summarize coding-agent conversations so the work can continue in a fresh context. Be precise and complete; never invent details. Do not call tools.' },
+        { role: 'user', content: `${summaryInstruction('below', limitTokens)}\n\n<conversation>\n${source}\n</conversation>` }
       ],
       temperature: 0,
       // A summary needs no thinking: with the server's default reasoning, a reasoning model spends the whole limit
       // on it and the summary comes back as a few words. The retry gets twice the room.
       reasoning: 'off',
       max_tokens: limitTokens
-    }, [], deps.signal());
+    }, []);
     const text = response.content?.trim() || '';
-    // Cut off by the limit, or far too short for what it has to cover: not a summary, so it is not used.
-    const cutOff = /length|max_tokens/i.test(response.stop_reason || '');
-    const tooShort = source.length > 6000 && text.length < 400;
-    if (cutOff || tooShort) {
-      deps.transcript.append('COMPACT REJECTED', { reason: cutOff ? 'cut off by the token limit' : 'too short', chars: text.length });
-    } else {
-      summary = text;
-    }
+    const rejected = rejection(response, source.length);
+    if (rejected) deps.transcript.append('COMPACT REJECTED', { reason: rejected, chars: text.length });
+    else summary = text;
   } catch (error: any) {
     deps.transcript.append('COMPACT ERROR', { message: error?.message || String(error) });
   }

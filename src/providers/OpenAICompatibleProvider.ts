@@ -252,7 +252,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
       } catch (error: any) {
         const status = error?.response?.status;
         const templateError = status !== undefined && status >= 500 && status <= 599
-          && /reasoning effort|chat_template|enable_thinking/i.test(String(error?.response?.data?.error?.message || error?.response?.data?.error || ''));
+          && /reasoning effort|chat_template|enable_thinking|does not match the expected|failed to parse input/i.test(String(error?.response?.data?.error?.message || error?.response?.data?.error || ''));
         if (templateError || !OpenAICompatibleProvider.isRetryable(error) || attempt >= 3) throw error;
         const retryAfter = Number(error?.response?.headers?.['retry-after']);
         const delay = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 30_000) : Math.min(1000 * 2 ** attempt, 30_000);

@@ -691,9 +691,9 @@ export class ChatController {
 
       case 'compress-context': {
         this.postMessage({ type: 'agent-status', status: 'thinking' });
-        const compressed = await this.agent.compressContext((content) => {
-          this.postMessage({ type: 'agent-message', role: 'thinking', content });
-          this.sendContextInfo();
+        const compressed = await this.agent.compressContext((content, streaming) => {
+          this.postMessage({ type: 'agent-message', role: 'thinking', content, streaming });
+          if (!streaming) this.sendContextInfo();
         });
         this.postMessage({
           type: 'tool-log',
