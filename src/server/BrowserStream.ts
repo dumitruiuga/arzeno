@@ -10,8 +10,8 @@ export interface LiveBrowser {
   focusTab(targetId: string): Promise<void>;
   goTo(url: string, inNewTab?: boolean): Promise<void>;
   history(direction: 'back' | 'forward' | 'reload'): Promise<string>;
-  /** Keeps an idle browser open while someone watches (a headless browser is otherwise closed after a while). */
-  keepOpenWhile?(when: () => boolean): void;
+  /** The user did something in the live view: an idle headless browser is closed after a while, watched or not. */
+  touch?(): void;
 }
 
 export interface Watcher {
@@ -56,7 +56,6 @@ export class BrowserStream {
       return;
     }
     this.watchers.add(watcher);
-    this.browser().keepOpenWhile?.(() => this.watchers.size > 0);
     if (!this.unsubscribeView) this.unsubscribeView = this.browser().onViewChange(() => void this.follow());
     this.sendState();
     if (this.lastFrame && this.streaming) watcher.send(this.lastFrame);
@@ -159,7 +158,12 @@ export class BrowserStream {
 
   async input(event: BrowserInput): Promise<void> {
     const target = this.streaming;
-    if (!target || target.connection.closed) return;
+    if (!target || target.connection.closed) {
+      // Closed for being idle while the page stayed open: a click brings it back.
+      if (event.kind === 'mouse' && event.type === 'mousePressed' && this.watchers.size > 0) await this.ensureStreaming();
+      return;
+    }
+    this.browser().touch?.();
     const send = (method: string, params: Record<string, unknown>) => target.connection.send(method, params, target.sessionId).catch(() => undefined);
     const modifiers = event.kind === 'text' ? 0 : clamp(event.modifiers, 0, 15);
     if (event.kind === 'mouse') {

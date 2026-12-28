@@ -41,18 +41,13 @@ describe('an idle browser', () => {
     expect(browserIdleMs({ ARZENO_BROWSER_IDLE_MINUTES: '3' })).toBe(180_000);
   });
 
-  it('closes after the idle time, not while the live view is watched, and each use restarts the countdown', async () => {
+  it('closes after the idle time, and each use restarts the countdown', async () => {
     vi.useFakeTimers();
     const session = new BrowserSession(1000);
     const close = vi.fn(async () => undefined);
     Object.assign(session, { isOpen: () => true, close });
-    let watched = true;
-    session.keepOpenWhile(() => watched);
     session.touch();
-    await vi.advanceTimersByTimeAsync(2500);
-    expect(close).not.toHaveBeenCalled();
-    watched = false;
-    await vi.advanceTimersByTimeAsync(400); // 2900 ms: the countdown re-armed at 2000 would end at 3000
+    await vi.advanceTimersByTimeAsync(900);
     session.touch(); // used again just before the countdown ended
     await vi.advanceTimersByTimeAsync(900);
     expect(close).not.toHaveBeenCalled();

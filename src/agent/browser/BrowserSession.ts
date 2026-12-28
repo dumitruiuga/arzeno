@@ -43,7 +43,8 @@ const MAX_CONSOLE = 300;
 const MAX_NETWORK = 400;
 
 /**
- * Minutes without any use (no agent action, nobody watching the live view) after which the browser is closed:
+ * Minutes without any use (no agent action, no input in the live view) after which the browser is closed, also
+ * when a page is still open on the live view:
  * an open page that animates keeps a headless browser drawing in software (the server runs it with
  * --disable-gpu), more than a whole CPU core for nobody. ARZENO_BROWSER_IDLE_MINUTES sets it (0: never); by default
  * only a headless browser is closed, never a window the user can see.
@@ -59,8 +60,6 @@ export class BrowserSession {
   private process: ChildProcess | undefined;
   private connecting: Promise<CdpConnection> | undefined;
   private idleTimer: NodeJS.Timeout | undefined;
-  /** While this says so (the live view is watched), an idle browser stays open. */
-  private keepOpen: () => boolean = () => false;
   /** The page that was active when the browser was closed for being idle: reopened when it starts again. */
   private reopenUrl: string | undefined;
 
@@ -84,12 +83,7 @@ export class BrowserSession {
 
   // ===== Connection =====
 
-  /** Keeps an idle browser open while `when` says so (the live view keeps it while someone watches). */
-  keepOpenWhile(when: () => boolean): void {
-    this.keepOpen = when;
-  }
-
-  /** Every use goes through connect(): it restarts the countdown to closing an idle browser. */
+  /** Restarts the countdown to closing an idle browser: every use goes through connect(), the user's input calls it. */
   touch(): void {
     if (!this.idleMs) return;
     if (this.idleTimer) clearTimeout(this.idleTimer);
@@ -100,10 +94,6 @@ export class BrowserSession {
   private async closeIfIdle(): Promise<void> {
     this.idleTimer = undefined;
     if (!this.isOpen()) return;
-    if (this.keepOpen()) {
-      this.touch();
-      return;
-    }
     const active = this.activeTargetId ? this.tabs.get(this.activeTargetId) : undefined;
     this.reopenUrl = active && /^(https?|file):/i.test(active.url) ? active.url : undefined;
     await this.close();
