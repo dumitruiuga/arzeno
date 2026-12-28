@@ -1311,7 +1311,7 @@ describe('tool call progress', () => {
     };
     await new ArzenoAgent(root, baseSettings({ streamResponses: true }), [], [], { provider: provider as any }).run('scrie', callbacks({ onToolProgress: (progress) => { seen.push(progress); } }));
     expect(seen[0]).toEqual({ name: 'write_file', target: 'index.html', tokens: 10 });
-    expect(seen.length).toBeLessThan(15);
+    expect(seen.length).toBeLessThan(60); // every 20 tokens, so the text under the status moves
     expect(seen[seen.length - 1]).toBeUndefined();
   });
 });

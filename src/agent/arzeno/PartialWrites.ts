@@ -122,6 +122,42 @@ function readPartialJsonString(raw: string, start: number): { text: string; clos
   return { text, closed: false };
 }
 
+const PREVIEW_CHARS = 3000;
+const PREVIEW_LINES = 8;
+
+/** The argument that says what any other tool is about to do, the most telling first. */
+const PREVIEW_KEYS = ['command', 'pattern', 'query', 'url', 'file_path', 'path', 'prompt', 'description', 'action'];
+
+/**
+ * The end of what a tool call still being written is about, for the UI to show under the status: the file text of a
+ * write or edit, otherwise the command, search, address or path.
+ * Only the end of the arguments is decoded: they can be tens of KB and this runs while they stream.
+ */
+export function writingPreview(tool: string, raw: string): string | undefined {
+  const key = tool === 'write_file' ? 'content'
+    : tool === 'edit_file' || tool === 'multi_replace_string_in_file' ? 'new_string'
+    : PREVIEW_KEYS.find((name) => new RegExp(`"${name}"\\s*:\\s*"`).test(raw));
+  if (!key) return undefined;
+  const matches = [...raw.matchAll(new RegExp(`"${key}"\\s*:\\s*"`, 'g'))];
+  const last = matches[matches.length - 1];
+  if (!last) return undefined;
+  let start = last.index! + last[0].length;
+  if (raw.length - start > PREVIEW_CHARS) {
+    // Start after an escaped newline, so the cut never falls inside an escape.
+    let cut = raw.indexOf('\\n', raw.length - PREVIEW_CHARS);
+    while (cut >= 0) {
+      let slashes = 0;
+      for (let back = cut - 1; back >= 0 && raw[back] === '\\'; back--) slashes++;
+      if (slashes % 2 === 0) break;
+      cut = raw.indexOf('\\n', cut + 2);
+    }
+    start = cut >= 0 ? cut + 2 : raw.length - PREVIEW_CHARS;
+    while (cut < 0 && raw[start - 1] === '\\') start++;
+  }
+  const text = readPartialJsonString(raw, start).text.replace(/\n+$/, '');
+  return text.split('\n').slice(-PREVIEW_LINES).join('\n').slice(-800) || undefined;
+}
+
 const HEREDOC_TO_FILE = /^cat\s*(>>?)\s*(['"]?)([^\s'"<>|;&]+)\2\s*<<-?\s*(['"]?)(\w+)\4$/;
 const HEREDOC_FROM_CAT = /^cat\s*<<-?\s*(['"]?)(\w+)\1\s*(>>?)\s*(['"]?)([^\s'"<>|;&]+)\4$/;
 

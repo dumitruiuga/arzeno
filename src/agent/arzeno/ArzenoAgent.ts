@@ -37,7 +37,7 @@ import { normalizeToolCalls } from './ToolCallNormalizer';
 import { askUser, withToolTimeout } from './ToolRunHelpers';
 import { RereadGuard } from './RereadGuard';
 import { resolveSubagentType, runSubagent } from './Subagent';
-import { PartWriteTracker, SalvagedWrite, RunawayReasoning, countEscapedLines, describeKeptPart, describeLengthCut, describeSalvagedWrite, detectRunawayReasoning, partStopLinesFor, runawayReasoningLimit } from './PartialWrites';
+import { PartWriteTracker, SalvagedWrite, RunawayReasoning, countEscapedLines, describeKeptPart, describeLengthCut, describeSalvagedWrite, detectRunawayReasoning, partStopLinesFor, runawayReasoningLimit, writingPreview } from './PartialWrites';
 
 export { SubagentType, SUBAGENT_MESSAGE_TOOL, killAllBackgroundShells, listBackgroundShells, killBackgroundShell } from './AgentConstants';
 export { approvalScope } from './ApprovalScope';
@@ -652,11 +652,12 @@ ${text}`;
             // After Stop, text still arriving from the server is not shown.
             if (this.stopRequested) return;
             if (metrics) callbacks.onMetrics?.(metrics);
-            // Reported about every 100 tokens, or when the tool or its file changes.
-            if (toolProgress && (toolProgress.name !== lastProgress?.name || toolProgress.target !== lastProgress?.target || toolProgress.tokens - (lastProgress?.tokens ?? 0) >= 100)) {
+            // Reported when the tool or its file changes, and then every 20 tokens (the UI shows the text being written).
+            if (toolProgress && (toolProgress.name !== lastProgress?.name || toolProgress.target !== lastProgress?.target || toolProgress.tokens - (lastProgress?.tokens ?? 0) >= 20)) {
               lastProgress = toolProgress;
-              // The raw arguments stay here: they can be tens of KB and the UI shows only the name, file and size.
-              callbacks.onToolProgress?.({ name: toolProgress.name, ...(toolProgress.target ? { target: toolProgress.target } : {}), tokens: toolProgress.tokens });
+              // The raw arguments stay here: they can be tens of KB and the UI shows only the end of the file text.
+              const preview = toolProgress.arguments ? writingPreview(toolProgress.name, toolProgress.arguments) : undefined;
+              callbacks.onToolProgress?.({ name: toolProgress.name, ...(toolProgress.target ? { target: toolProgress.target } : {}), tokens: toolProgress.tokens, ...(preview ? { preview } : {}) });
             }
             const raw = toolProgress?.name === 'write_file' ? toolProgress.arguments : undefined;
             if (partStopLines && raw && !oversized) {
