@@ -449,7 +449,7 @@ export class ChatController {
         this.sendProjects();
         this.postMessage({ type: 'selected-mode', mode: this.selectedMode });
         this.postMessage({ type: 'settings', settings: this.settings });
-        this.postMessage({ type: 'conversation', messages: this.conversation, events: this.events });
+        this.postConversation();
         this.sendConversationWork(this.activeConversationId);
         this.postMessage({ type: 'agent-status', status: this.status });
         this.postMessage({ type: 'draft', content: this.draftContent, attachments: this.draftAttachments });
@@ -1173,7 +1173,7 @@ export class ChatController {
     this.status = 'idle';
     this.agent = this.engineFor(selected.id);
     this.persistConversation();
-    this.postMessage({ type: 'conversation', messages: this.conversation, events: this.events });
+    this.postConversation();
     this.sendConversationWork(this.activeConversationId);
     this.postMessage({ type: 'draft', content: this.draftContent, attachments: this.draftAttachments });
     this.sendConversationList();
@@ -1207,10 +1207,16 @@ export class ChatController {
     this.status = 'idle';
     this.agent = this.createAgent();
     this.saveConversations();
-    this.postMessage({ type: 'conversation', messages: this.conversation, events: this.events });
+    this.postConversation();
     this.sendConversationWork(this.activeConversationId);
     this.postMessage({ type: 'draft', content: this.draftContent, attachments: this.draftAttachments });
     this.sendConversationList();
+  }
+
+  private postConversation(): void {
+    const kept = this.conversations.find((item) => item.id === this.activeConversationId)?.suggestions;
+    const suggestions = kept && kept.after === this.conversation[this.conversation.length - 1]?.content ? kept.items : undefined;
+    this.postMessage({ type: 'conversation', messages: this.conversation, events: this.events, suggestions });
   }
 
   private sendConversationList(): void {
@@ -1302,6 +1308,11 @@ export class ChatController {
       }
       // Stale if the user moved on while the model was thinking.
       if (this.activeConversationId !== conversationId || this.conversation.length !== length || this.status !== 'idle') return;
+      const record = this.conversations.find((item) => item.id === conversationId);
+      if (record) {
+        record.suggestions = { after: this.conversation[length - 1]?.content || '', items: suggestions };
+        this.saveConversations();
+      }
       this.postMessage({ type: 'prompt-suggestion', suggestions });
     } catch (error: any) {
       log(`Next-prompt suggestion skipped: ${error?.message || error}`);
