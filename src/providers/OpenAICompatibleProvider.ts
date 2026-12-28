@@ -326,7 +326,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
     } catch (error: any) {
       const detail = this.extractErrorDetail(error);
       if (this.learnSupportedEfforts(detail || '')) return this.invokeAsync(request, tools, signal);
-      throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}${this.whereNotFound(error)}`);
+      throw Object.assign(new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}${this.whereNotFound(error)}`), { status: error?.response?.status as number | undefined });
     }
   }
 
@@ -434,7 +434,7 @@ export class OpenAICompatibleProvider implements IModelProvider {
     } catch (error: any) {
       const detail = await this.readErrorDetail(error);
       if (this.learnSupportedEfforts(detail || '')) return this.invokeStreamAsync(request, tools, onContent, signal);
-      throw new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}${this.whereNotFound(error)}`);
+      throw Object.assign(new Error(`Failed to invoke OpenAI-compatible provider: ${detail || error?.message || `HTTP ${error?.response?.status || 'unknown'}`}${this.whereNotFound(error)}`), { status: error?.response?.status as number | undefined });
     }
     return new Promise((resolve, reject) => {
       let buffer = '';
@@ -809,10 +809,14 @@ export class OpenAICompatibleProvider implements IModelProvider {
     const toolBlock = /(?:<tool_call>\s*)?<function=([^>]+)>([\s\S]*?)<\/function>(?:\s*<\/tool_call>)?/gi;
     cleanContent = cleanContent.replace(toolBlock, (_match, rawName: string, body: string) => {
       const parameters: Record<string, any> = {};
-      const parameterPattern = /<parameter=([^>]+)>\s*([\s\S]*?)\s*<\/parameter>/gi;
+      const parameterPattern = /<parameter=([^>]+)>([\s\S]*?)<\/parameter>/gi;
       let parameterMatch: RegExpExecArray | null;
       while ((parameterMatch = parameterPattern.exec(body))) {
-        parameters[parameterMatch[1].trim()] = this.parseValue(parameterMatch[2]);
+        const name = parameterMatch[1].trim();
+        // File text keeps its indentation and stays text, also when it happens to be valid JSON (a package.json).
+        parameters[name] = ['content', 'old_string', 'new_string'].includes(name)
+          ? parameterMatch[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '')
+          : this.parseValue(parameterMatch[2]);
       }
       toolCalls.push({
         id: `call_${Math.random().toString(36).slice(2)}`,

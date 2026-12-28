@@ -251,6 +251,23 @@ describe('shell', () => {
     expect(assessCommand('Remove-Item -Recurse -Force C:\\').decision).toBe('deny');
   });
 
+  it('marks destructive infrastructure and system commands to be asked even with auto-approve', () => {
+    for (const command of [
+      'kubectl delete pod web',
+      'docker system prune -a',
+      'docker volume rm data',
+      'docker rm -f web',
+      'terraform destroy -auto-approve',
+      'rm -rf --no-preserve-root /',
+      'iptables -F',
+      'kill -9 -1',
+      'del /s /q build'
+    ]) expect(assessCommand(command), command).toMatchObject({ decision: 'ask', alwaysAsk: true });
+    for (const command of ['kubectl get pods', 'docker ps', 'terraform plan', 'kill -9 123', 'del build.log', 'git push --force', 'npm publish']) {
+      expect(assessCommand(command).alwaysAsk, command).toBeUndefined();
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('runs real shell commands with pipes and reports exit codes', async () => {
     const ok = await run('run_terminal', { command: 'echo hello && echo world | tr a-z A-Z' });
     expect(ok.success).toBe(true);

@@ -10,16 +10,22 @@ import { approvalScope, describeCall } from './ApprovalScope';
 export async function checkToolPermission(executor: ArzenoToolExecutor, subagentType: SubagentType | undefined, call: ToolCall, callbacks: AgentCallbacks, mode: ChatMode): Promise<string | undefined> {
   const readOnlyMode = mode === 'plan' || mode === 'ask' || mode === 'builtin:explore' || mode === 'builtin:review' || subagentType === 'explore';
   let readOnly = ARZENO_READ_ONLY_TOOLS.has(call.name);
+  // Set for a destructive command, which auto-approve does not cover.
+  let risk: { command: string; reason: string } | undefined;
   if (call.name === 'run_terminal') {
-    const assessment = executor.assessCommand(String(call.parameters.command || ''));
+    const command = String(call.parameters.command || '').trim();
+    const assessment = executor.assessCommand(command);
     if (assessment.decision === 'deny') return `Command refused for safety: ${assessment.reason}`;
+    if (assessment.alwaysAsk) risk = { command, reason: assessment.reason || '' };
     readOnly = assessment.decision === 'readonly' && call.parameters.run_in_background !== true;
   }
   if (call.name === 'terminal') {
     readOnly = ['read', 'list'].includes(String(call.parameters.action));
     if (call.parameters.action === 'send') {
-      const assessment = executor.assessCommand(String(call.parameters.input || ''));
+      const input = String(call.parameters.input || '').trim();
+      const assessment = executor.assessCommand(input);
       if (assessment.decision === 'deny') return `Command refused for safety: ${assessment.reason}`;
+      if (assessment.alwaysAsk) risk = { command: input, reason: assessment.reason || '' };
     }
   }
   if (call.name === 'worktree') readOnly = call.parameters.action === 'list';
@@ -74,8 +80,11 @@ export async function checkToolPermission(executor: ArzenoToolExecutor, subagent
     if (feedback) return `The user did not allow this ${isWrite ? 'change' : 'read'} outside the project. The user said:\n${feedback}\nFollow these instructions in your next step.`;
     return `The user did not allow ${isWrite ? 'this change' : 'reading'} outside the project (${outside.folder}). Do not retry it; continue inside the project or ask the user.`;
   }
-  if (!callbacks.onToolApprovalNeeded) return undefined;
+  if (!callbacks.onToolApprovalNeeded) return risk ? `This command needs the user's approval, which is not available here: ${risk.reason}` : undefined;
   const meta: ToolApprovalMeta = { readOnly, description: describeCall(call), ...(readOnly ? {} : approvalScope(call)) };
+  if (risk) {
+    Object.assign(meta, { alwaysAsk: true, description: `${risk.reason}\n${meta.description}`, scopeKey: `risky:${risk.command}`, scopeLabel: 'this exact command' });
+  }
   if (!readOnly && ['edit_file', 'multi_replace_string_in_file', 'write_file', 'delete_file'].includes(call.name)) {
     meta.preview = executor.previewChange(call);
   }

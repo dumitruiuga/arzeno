@@ -11,13 +11,19 @@ export class ToolCatalog {
   /** Set when tool_search made more tools callable: the caller offers them from the next request on. */
   deferredToolsFound = false;
   canApprovePlans = false;
+  /** False when the host has no saved conversations (the command line). */
+  hasPastConversations = false;
 
   constructor(private readonly getSettings: () => AppSettings, private readonly additionalTools: ToolDefinition[], private readonly subagentType?: SubagentType) {}
 
   toolsForMode(mode: ChatMode): ToolDefinition[] {
+    return this.allToolsForMode(mode).filter((tool) => tool.name !== 'session_search' || this.hasPastConversations);
+  }
+
+  private allToolsForMode(mode: ChatMode): ToolDefinition[] {
     if (this.subagentType === 'explore') return ARZENO_TOOL_SCHEMAS.filter((tool) => EXPLORE_TOOL_NAMES.includes(tool.name));
     if (this.subagentType === 'general-purpose') {
-      return [...ARZENO_TOOL_SCHEMAS.filter((tool) => !['task', 'todo_write', 'ask_user', 'install_skill', 'search_skills', 'goal', 'schedule'].includes(tool.name)), ...this.offeredAdditionalTools()];
+      return [...ARZENO_TOOL_SCHEMAS.filter((tool) => !['task', 'todo_write', 'ask_user', 'install_skill', 'search_skills', 'goal', 'schedule', 'memory', 'session_search'].includes(tool.name)), ...this.offeredAdditionalTools()];
     }
     // Ask: answer questions about the code. The model may read and search the workspace, never change it.
     // (Without any tool it kept "announcing" reads it could not do, and some servers then buffered its output.)

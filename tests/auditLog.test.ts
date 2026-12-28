@@ -78,6 +78,23 @@ class Host implements HostAdapter {
 }
 
 describe('approval decisions are recorded', () => {
+  it('asks about a destructive command despite auto-approve, once when allowed for the session', async () => {
+    const host = new Host(dir, path.join(dir, 'risky.jsonl'));
+    const controller = new ChatController(host) as any;
+    const conversation = controller.activeConversationId;
+    controller.autoApproveTools = true;
+    const meta = { alwaysAsk: true, scopeKey: 'risky:terraform destroy' };
+    const decide = () => controller.decideToolApproval(conversation, 'run_terminal', { command: 'terraform destroy' }, meta);
+
+    const asking = decide();
+    const request: any = host.sent.find((m) => m.type === 'approval-request');
+    await controller.handleMessage({ type: 'approve', id: request.id, scope: 'session', scopeKey: meta.scopeKey });
+    expect(await asking).toBe(true);
+
+    expect(await decide()).toBe(true);
+    expect(host.sent.filter((m) => m.type === 'approval-request')).toHaveLength(1);
+  });
+
   it('records who decided what: auto-approve, the user, a session grant; not read-only calls', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-home-'));
     const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };

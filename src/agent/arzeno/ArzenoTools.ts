@@ -190,6 +190,37 @@ export const ARZENO_TOOL_SCHEMAS: ToolDefinition[] = [
     parameters: { type: 'object', properties: { shell_id: { type: 'string' } }, required: ['shell_id'] }
   },
   {
+    name: 'memory',
+    description: [
+      'Saves a fact that should survive this conversation; saved entries are shown in the system prompt of later ones.',
+      'target "user": who the user is and how they want work done, in every project. target "project": conventions, commands, environment quirks and decisions of this project that the code does not show.',
+      'Save it when the user states a preference or corrects you, or when you learn something non-obvious that will matter again. Write a short statement of fact. Never save task progress, what a commit or file already records, secrets, or passing errors.',
+      'action add appends; replace and remove change the one entry containing old_text.'
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', enum: ['user', 'project'] },
+        action: { type: 'string', enum: ['add', 'replace', 'remove'] },
+        content: { type: 'string', description: 'The new entry (add, replace).' },
+        old_text: { type: 'string', description: 'Text found in exactly one existing entry (replace, remove).' }
+      },
+      required: ['target', 'action']
+    }
+  },
+  {
+    name: 'session_search',
+    description: 'Looks up earlier conversations of this project. Use it when the user refers to something done or discussed before ("as last time", "the bug we fixed"), instead of asking them to repeat it. With query: conversations containing all its words. Without arguments: the most recent ones. With conversation_id: reads that conversation, from message number "from".',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        conversation_id: { type: 'string' },
+        from: { type: 'integer' }
+      }
+    }
+  },
+  {
     name: 'todo_write',
     description: [
       'Creates and updates a structured task list for the current session, shown to the user as progress.',
@@ -482,7 +513,7 @@ export const TOOL_SEARCH_SCHEMA: ToolDefinition = {
 
 /** Tools that never change files, run commands, or reach the network: auto-approved and safe to run in parallel. */
 export const ARZENO_READ_ONLY_TOOLS = new Set([
-  'read_file', 'glob', 'grep', 'list_directory', 'shell_output', 'todo_write', 'list_skills', 'load_skill', 'search_skills', 'ask_user', 'task', 'exit_plan_mode', 'lsp', 'goal', 'tool_search'
+  'read_file', 'glob', 'grep', 'list_directory', 'shell_output', 'session_search', 'todo_write', 'list_skills', 'load_skill', 'search_skills', 'ask_user', 'task', 'exit_plan_mode', 'lsp', 'goal', 'tool_search'
 ]);
 
 /** Tools that can run concurrently within one model response. */

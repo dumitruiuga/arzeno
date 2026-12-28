@@ -27,6 +27,8 @@ export function approvalScope(call: ToolCall): Pick<ToolApprovalMeta, 'scopeKey'
     case 'write_file':
     case 'apply_patch':
       return { scopeKey: 'edits', scopeLabel: 'file edits' };
+    case 'memory':
+      return { scopeKey: 'memory', scopeLabel: 'saving to memory' };
     case 'web_search':
       return { scopeKey: 'web_search', scopeLabel: 'web searches' };
     case 'terminal':
@@ -72,6 +74,7 @@ export function describeCall(call: ToolCall): string {
     case 'delete_file': return `Delete ${p.file_path}`;
     case 'apply_patch': return `Apply a patch:\n${String(p.patch || '').split('\n').filter((line) => /^\*\*\* (Add|Update|Delete) File:/.test(line)).join('\n')}`;
     case 'web_search': return `Search the web: ${p.query}`;
+    case 'memory': return `${p.action === 'remove' ? 'Forget' : p.action === 'replace' ? 'Change a memory' : 'Remember'} (${p.target === 'user' ? 'about you, all projects' : 'this project'}):\n${p.action === 'remove' ? p.old_text : p.content}`;
     case 'terminal': return `Terminal ${p.action}${p.id ? ` ${p.id}` : ''}${p.input ? `
 > ${p.input}` : ''}`;
     case 'web_fetch': return `Fetch ${p.url}`;

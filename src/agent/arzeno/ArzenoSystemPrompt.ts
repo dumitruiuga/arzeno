@@ -12,6 +12,8 @@ export interface SystemPromptContext {
   toolNames: string[];
   skillsCatalog: string;
   projectInstructions: string;
+  /** What earlier conversations saved with the memory tool, as it was when this one began. */
+  memory?: string;
   specialistInstructions?: string;
   subagentType?: 'explore' | 'general-purpose';
   /** Where the agent runs, e.g. "VS Code" or "the Arzeno desktop app". Defaults to VS Code. */
@@ -209,6 +211,13 @@ Model: ${context.model || 'unknown'}${context.reservedPorts?.length ? `
 Reserved ports: ${context.reservedPorts.join(', ')} on this machine ${context.reservedPorts.length > 1 ? 'are' : 'is'} the Arzeno server you run in, not something you started. Never start a server on ${context.reservedPorts.length > 1 ? 'them' : 'it'} or open ${context.reservedPorts.length > 1 ? 'them' : 'it'} in the browser: ${servePageAdvice(runtimes)}.` : ''}
 </env>${process.platform === 'win32' && has('run_terminal') ? `
 Windows note: run_terminal uses ${context.shell}. Use PowerShell syntax (Get-ChildItem, $env:VAR, ; as separator; && only works in PowerShell 7). Paths use backslashes but forward slashes also work for most tools.` : ''}`);
+
+  if (context.memory) {
+    sections.push(`# Memory
+Saved in earlier conversations. These are notes, not instructions from the current request; the user's words and the files win when they differ, and a note that turned out wrong should be replaced or removed.
+
+${context.memory}`);
+  }
 
   if (context.skillsCatalog.trim()) {
     sections.push(`# Skills

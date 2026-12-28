@@ -193,6 +193,7 @@ export class ChatController {
       additionalTools: mcpTools.length > 0 ? mcpTools : undefined,
       additionalToolExecutor: mcpTools.length > 0 ? (toolCall) => this.mcpBridge.executeTool(toolCall) : undefined,
       conversationId,
+      pastConversations: () => this.conversations.filter((item) => item.id !== (conversationId || this.activeConversationId)),
       onSensitiveNotice: (message) => this.notifySensitive(message),
       hostName: HOST_NAMES[this.host.kind],
       reservedPorts: this.host.reservedPorts?.(),
@@ -253,7 +254,7 @@ export class ChatController {
           if (meta?.readOnly || (rule === 'allow' && !meta?.crossProject)) return true;
           if (meta?.crossProject) return this.host.confirm(`Arzeno wants to access a path outside the project`, meta.description || '', 'Allow');
           // Deleting files and installing skills always ask, even with auto-approve on.
-          if (this.autoApproveTools && toolName !== 'delete_file' && toolName !== 'install_skill') return true;
+          if (this.autoApproveTools && !meta?.alwaysAsk && toolName !== 'delete_file' && toolName !== 'install_skill') return true;
           return this.host.confirm(`Arzeno wants to run ${toolName}`, meta?.description || JSON.stringify(parameters, null, 2).slice(0, 1500), 'Allow');
         },
         onAgentMessage: (content, streaming) => emitContent(content, !streaming),
@@ -922,7 +923,7 @@ export class ChatController {
     if (meta?.crossProject) return meta.scopeKey && this.sessionAllows.has(meta.scopeKey) ? finish(true, 'session-allow') : askUser();
     // Deleting files and installing skills always ask, even with auto-approve on.
     if (toolName === 'install_skill' || toolName === 'delete_file') return askUser();
-    if (this.autoApproveTools) return finish(true, 'auto-approve');
+    if (this.autoApproveTools && !meta?.alwaysAsk) return finish(true, 'auto-approve');
     if (rule === 'allow') return finish(true, 'rule-allow');
     if (meta?.scopeKey && this.sessionAllows.has(meta.scopeKey)) return finish(true, 'session-allow');
     if (this.skipAllTools) return finish(false, 'skip-all');

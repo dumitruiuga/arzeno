@@ -14,6 +14,16 @@ describe('OpenAICompatibleProvider text tool calls', () => {
     expect(result.tool_calls[0].name).toBe('get_project_structure');
     expect(result.tool_calls[0].parameters).toEqual({});
   });
+
+  it('keeps file text as text, with its indentation', () => {
+    const provider = new OpenAICompatibleProvider('http://localhost:1234', 'test-model');
+    const result = (provider as any).extractTextToolCalls(
+      '<function=write_file>\n<parameter=file_path>\na.json\n</parameter>\n<parameter=content>\n  {"a": 1}\n</parameter>\n</function>\n<function=read_file><parameter=limit>20</parameter></function>'
+    );
+
+    expect(result.tool_calls[0].parameters).toEqual({ file_path: 'a.json', content: '  {"a": 1}' });
+    expect(result.tool_calls[1].parameters).toEqual({ limit: 20 });
+  });
 });
 
 describe('OpenAICompatibleProvider reasoning level', () => {

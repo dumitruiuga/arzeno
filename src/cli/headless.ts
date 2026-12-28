@@ -140,7 +140,7 @@ export async function main(argv: string[]): Promise<number> {
     onToolApprovalNeeded: async (toolName, _parameters, meta) => {
       if (meta?.readOnly) return true;
       if (toolName === 'delete_file' || toolName === 'install_skill') return false;
-      if (parsed.yes && !meta?.crossProject) return true;
+      if (parsed.yes && !meta?.crossProject && !meta?.alwaysAsk) return true;
       if (!parsed.json) process.stderr.write(`[refused] ${toolName}: ${(meta?.description || '').split('\n')[0]} (run with --yes to allow actions)\n`);
       return false;
     },

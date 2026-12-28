@@ -1,6 +1,6 @@
 import { IModelProvider } from '../../providers/IModelProvider';
 import { TelemetryLog } from '../TelemetryLog';
-import { ChatMode, FileChange, GenerationMetrics, ToolCall, ToolCallProgress, ToolDefinition } from '../../types';
+import { ChatMode, Conversation, FileChange, GenerationMetrics, ToolCall, ToolCallProgress, ToolDefinition } from '../../types';
 
 /** Result of one tool call, as returned to the model and shown in the chat. */
 export interface ToolResult {
@@ -50,6 +50,8 @@ export interface ToolApprovalMeta {
   scopeLabel?: string;
   /** Access outside the workspace (another project, or any folder): always asked, auto-approve does not cover it. */
   crossProject?: boolean;
+  /** A destructive command: asked even with auto-approve on; "allow for this session" covers that exact command. */
+  alwaysAsk?: boolean;
   /** Set by the approver when the user denies with instructions; the agent forwards it to the model. */
   feedback?: string;
 }
@@ -65,6 +67,8 @@ export interface ArzenoAgentOptions {
   hostName?: string;
   /** Other projects open in the app; the agent may read them after the user approves. */
   otherProjects?: () => Array<{ name: string; path: string }>;
+  /** This project's earlier conversations (without the current one); gives the model session_search. */
+  pastConversations?: () => Conversation[];
   /** Owner of the background commands it starts: a sub-agent gets its parent's, so Stop ends them all. */
   shellOwner?: string;
   /** Ports the app's own server listens on (the web server): the agent must not start servers on them or open them. */

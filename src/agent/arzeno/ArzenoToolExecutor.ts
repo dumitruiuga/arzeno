@@ -20,6 +20,12 @@ import { diagnosticLines, hoverText, locationText, LspClient, serverForFile, sym
 import { sandboxUnavailableReason } from './Sandbox';
 import { describeSchedule, ScheduleStore } from './ScheduleStore';
 import { workspaceIdFor } from '../../settings';
+import { closestLines, findFuzzyMatch } from './FuzzyEdit';
+import { MemoryStore } from './MemoryStore';
+import { searchSessions } from './SessionSearch';
+import { DirectoryInstructions } from './DirectoryInstructions';
+import { isProjectTrusted } from './ProjectTrust';
+import { Conversation } from '../../types';
 
 export const READ_DEFAULT_LINE_LIMIT = 2000;
 export const READ_MAX_LINE_CHARS = 2000;
@@ -83,6 +89,8 @@ export interface ArzenoToolExecutorOptions {
   shellOwner?: string;
   /** Ports of the app's own server: the browser tool does not open them. */
   reservedPorts?: number[];
+  /** This project's earlier conversations (without the current one), for session_search. */
+  pastConversations?: () => Conversation[];
 }
 
 export interface ProjectRef { name: string; path: string }
@@ -108,6 +116,7 @@ export class ArzenoToolExecutor {
   private readonly skillStore: SkillStore;
   private readonly agentStore = new AgentStore();
   private readonly readState = new Map<string, ReadRecord>();
+  private readonly directoryInstructions: DirectoryInstructions;
   private readonly backgroundShells: BackgroundShellManager;
   private todos: TodoItem[] = [];
   private settings?: AppSettings;
@@ -126,6 +135,7 @@ export class ArzenoToolExecutor {
     this.root = path.resolve(projectRoot);
     this.pathValidator = new PathValidator(this.root);
     this.skillStore = new SkillStore(this.root);
+    this.directoryInstructions = new DirectoryInstructions(this.root);
     cleanupTemporaryFiles();
     this.backgroundShells = options.backgroundShells || new BackgroundShellManager();
   }
@@ -183,6 +193,10 @@ export class ArzenoToolExecutor {
     const p = toolCall.parameters || {};
     try {
       switch (toolCall.name) {
+        case 'memory':
+          return { success: true, output: new MemoryStore(this.root).update(p.target === 'user' ? 'user' : 'project', ['add', 'replace', 'remove'].includes(p.action) ? p.action : 'add', typeof p.content === 'string' ? p.content : '', typeof p.old_text === 'string' ? p.old_text : '') };
+        case 'session_search':
+          return { success: true, output: searchSessions(this.options.pastConversations?.() || [], String(p.query || ''), String(p.conversation_id || ''), Number(p.from) || 1) };
         case 'read_file':
           if (isImageFile(this.pathParam(p)) || isDocumentFile(this.pathParam(p))) return await this.readMediaFile(this.pathParam(p), p.offset ?? p.start_line, p.limit);
           return this.readFile(this.pathParam(p), p.offset ?? p.start_line, p.limit ?? (Number.isInteger(p.end_line) && Number.isInteger(p.start_line) ? p.end_line - p.start_line + 1 : p.end_line));
@@ -501,7 +515,7 @@ export class ArzenoToolExecutor {
           + `Write the next part the same way. To replace the whole file instead, write a complete version that starts like a whole file (with its imports, <!DOCTYPE html> or the file's first line); there is no need to delete it first.`
         : append
           ? `Appended ${added} lines to ${relative}; it now has ${lineCount} lines and ends with:\n${lastLines(newContent, 6)}`
-          : existed ? `The file ${relative} has been overwritten (${lineCount} lines).` : `File created successfully at: ${relative}`,
+          : existed ? `The file ${relative} has been overwritten (${lineCount} lines).${syntaxWarning(absolutePath, oldContent, newContent, ' ')}` : `File created successfully at: ${relative}${syntaxWarning(absolutePath, '', newContent, '\n')}`,
       filePath: relative,
       change
     };
@@ -568,6 +582,21 @@ export class ArzenoToolExecutor {
     }
   }
 
+  /** Adds the AGENTS.md of the touched file's folder to a successful result, the first time it is touched. */
+  withDirectoryInstructions(toolCall: ToolCall, result: ToolResult): ToolResult {
+    if (!result.success || !['read_file', 'write_file', 'edit_file', 'multi_replace_string_in_file'].includes(toolCall.name) || !isProjectTrusted(this.root)) return result;
+    try {
+      const hints = this.directoryInstructions.forFile(this.resolve(this.pathParam(toolCall.parameters || {})));
+      return hints ? { ...result, output: `${result.output}${hints}` } : result;
+    } catch {
+      return result;
+    }
+  }
+
+  forgetDirectoryInstructions(): void {
+    this.directoryInstructions.reset();
+  }
+
   editFile(filePath: string, edits: Array<Record<string, any>>): ToolResult {
     if (edits.length === 0) return { success: false, output: '', error: 'edits must be a non-empty array.' };
     const absolutePath = this.resolve(filePath);
@@ -586,12 +615,13 @@ export class ArzenoToolExecutor {
     const original = fs.readFileSync(absolutePath, 'utf8');
     const computed = applyEdits(original, edits);
     if ('error' in computed) return { success: false, output: '', error: computed.error, filePath };
-    const { updated, firstChangeIndex } = computed;
+    const { updated, firstChangeIndex, notes } = computed;
     fs.writeFileSync(absolutePath, updated, 'utf8');
     this.rememberRead(absolutePath);
+    const matched = notes.length ? `old_string did not match exactly, so it was matched ${notes.join('; ')}. Check the result. ` : '';
     return {
       success: true,
-      output: `The file ${relative} has been updated. Here's the result of running \`cat -n\` on a snippet of the edited file:\n${snippetAround(updated, firstChangeIndex)}`,
+      output: `${matched}${syntaxWarning(absolutePath, original, updated)}The file ${relative} has been updated. Here's the result of running \`cat -n\` on a snippet of the edited file:\n${snippetAround(updated, firstChangeIndex)}`,
       filePath: relative,
       change: { filePath: relative, oldContent: original, newContent: updated, created: false }
     };
@@ -1252,7 +1282,8 @@ export class ArzenoToolExecutor {
 }
 
 /** Applies exact-string edits in order (all or nothing). Shared by editFile and previewChange. */
-export function applyEdits(original: string, edits: Array<Record<string, any>>): { updated: string; firstChangeIndex: number } | { error: string } {
+export function applyEdits(original: string, edits: Array<Record<string, any>>): { updated: string; firstChangeIndex: number; notes: string[] } | { error: string } {
+  const notes: string[] = [];
   const usesCrlf = original.includes('\r\n');
   let updated = original;
   let firstChangeIndex = -1;
@@ -1271,7 +1302,14 @@ export function applyEdits(original: string, edits: Array<Record<string, any>>):
     if (usesCrlf && newString.includes('\n')) newString = newString.replace(/\r?\n/g, '\r\n');
     const occurrences = countOccurrences(updated, oldString);
     if (occurrences === 0) {
-      return { error: `String to replace not found in file${label}. old_string must match exactly, including whitespace and indentation, and must not include read_file line-number prefixes. Re-read the relevant range if unsure. No changes were written.` };
+      const fuzzy = edit.replace_all === true ? undefined : findFuzzyMatch(updated, oldString, newString);
+      if (!fuzzy) {
+        return { error: `String to replace not found in file${label}. old_string must match exactly, including whitespace and indentation, and must not include read_file line-number prefixes. Re-read the relevant range if unsure. No changes were written.${closestLines(updated, oldString)}` };
+      }
+      if (firstChangeIndex < 0 || fuzzy.start < firstChangeIndex) firstChangeIndex = fuzzy.start;
+      updated = `${updated.slice(0, fuzzy.start)}${fuzzy.replacement}${updated.slice(fuzzy.end)}`;
+      notes.push(fuzzy.note);
+      continue;
     }
     if (occurrences > 1 && edit.replace_all !== true) {
       return { error: `Found ${occurrences} matches of the string to replace${label}, but replace_all is false. Add more surrounding context to make old_string unique, or set replace_all: true. No changes were written.` };
@@ -1280,7 +1318,18 @@ export function applyEdits(original: string, edits: Array<Record<string, any>>):
     if (firstChangeIndex < 0 || position < firstChangeIndex) firstChangeIndex = position;
     updated = edit.replace_all === true ? updated.split(oldString).join(newString) : `${updated.slice(0, position)}${newString}${updated.slice(position + oldString.length)}`;
   }
-  return { updated, firstChangeIndex };
+  return { updated, firstChangeIndex, notes };
+}
+
+/** A warning when an edit leaves a JSON file unreadable. Files that did not parse before (comments) are left alone. */
+function syntaxWarning(filePath: string, before: string, after: string, separator = ''): string {
+  if (path.extname(filePath).toLowerCase() !== '.json' || !/[}\]]\s*$/.test(after)) return '';
+  const parse = (text: string) => JSON.parse(text.replace(/^\uFEFF/, ''));
+  try { if (before.trim()) parse(before); } catch { return ''; }
+  try { parse(after); return ''; } catch (error: any) {
+    const warning = `Warning: the file is no longer valid JSON (${error.message}). Fix it now.`;
+    return separator ? `${separator}${warning}` : `${warning}\n`;
+  }
 }
 
 const TEMP_RETENTION_MS = 24 * 60 * 60 * 1000;

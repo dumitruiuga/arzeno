@@ -11,6 +11,7 @@ import { ModelTranscriptLogger, log } from '../../utils/Logger';
 import { ArzenoToolExecutor, TodoItem } from './ArzenoToolExecutor';
 import { ARZENO_CONCURRENCY_SAFE_TOOLS, ARZENO_TOOL_SCHEMAS } from './ArzenoTools';
 import { buildSystemPrompt, loadProjectInstructions } from './ArzenoSystemPrompt';
+import { MemoryStore } from './MemoryStore';
 import { describeShell } from './ShellRunner';
 import { spillLargeOutput } from './ToolOutputSpill';
 import { compactToolOutput } from './OutputCompactor';
@@ -159,8 +160,10 @@ export class ArzenoAgent {
       summarize: (content, prompt, signal) => this.summarizeWebContent(content, prompt, signal),
       otherProjects: options.otherProjects,
       shellOwner: this.shellOwner,
-      reservedPorts: this.reservedPorts
+      reservedPorts: this.reservedPorts,
+      pastConversations: options.pastConversations
     });
+    this.catalog.hasPastConversations = !!options.pastConversations;
     this.history = restoreHistory(conversation, events);
     this.userJournal = this.history
       .filter((message) => message.role === 'user')
@@ -169,6 +172,13 @@ export class ArzenoAgent {
 
   /** The system prompt and tools of the last run, so a follow-up request can start with the very same text. */
   private lastPrompt?: { systemPrompt: string; tools: ToolDefinition[] };
+  /** Read once: rewriting the system prompt after a save would throw away the model's prompt cache. */
+  private memorySnapshot?: string;
+
+  private memory(): string {
+    if (this.subagentType) return '';
+    return (this.memorySnapshot ??= new MemoryStore(this.projectRoot).snapshot());
+  }
   /** True once a run ended with its answer and nothing else is going to run after it. */
   private settled = false;
   private suggestionAbort?: AbortController;
@@ -244,6 +254,7 @@ ${hook.output}</system-reminder>`);
           toolNames: names,
           skillsCatalog: names.includes('load_skill') ? new SkillStore(this.projectRoot).catalog().replace(/^No workspace or user skills are currently installed\.$/, '') : '',
           projectInstructions: loadProjectInstructions(this.projectRoot),
+          memory: this.memory(),
           specialistInstructions,
           subagentType: this.subagentType,
           hostName: this.hostName,
@@ -747,7 +758,10 @@ ${text}`;
         this.transcript.append('MODEL ERROR', error instanceof Error ? { message: error.message } : error);
         if (this.stopRequested || this.abortController?.signal.aborted) return undefined;
         const message = error?.message || String(error);
-        const isContextError = /context (?:length|window|size)|maximum context|too long|maximum.*tokens|token limit|prompt is too long|exceeds.*(?:context|tokens|limit)/i.test(message);
+        const status: number | undefined = error?.status ?? error?.response?.status;
+        // A rate limit also says "exceeds ... limit"; compacting the history would not help it.
+        const rateLimited = status === 429 || /rate.?limit|too many requests|tokens per min/i.test(message);
+        const isContextError = !rateLimited && /context (?:length|window|size)|maximum context|too long|maximum.*tokens|token limit|prompt is too long|exceeds.*(?:context|tokens|limit)/i.test(message);
         if (isContextError) {
           if (!contextRetryDone) {
             contextRetryDone = true;
@@ -779,6 +793,12 @@ ${text}`;
           continue;
         }
         const isRateLimit = /\b429\b|rate limit|too many requests|overloaded|\b529\b|\b503\b/i.test(message);
+        // A wrong key, address or model stays wrong however often it is asked.
+        if (status === 401 || status === 403 || status === 404) {
+          callbacks.onError?.(`Provider error: ${message}`);
+          callbacks.onStatus?.('error');
+          return undefined;
+        }
         if (attempt >= MAX_PROVIDER_RETRIES) {
           callbacks.onError?.(`Provider error after ${attempt + 1} attempts: ${message}`);
           callbacks.onStatus?.('error');
@@ -921,6 +941,7 @@ ${text}`;
     } catch (error: any) {
       result = { success: false, output: '', error: error?.message || String(error) };
     }
+    result = this.executor.withDirectoryInstructions(call, result);
     if (call.name === 'goal' && !this.subagentType) callbacks.onGoal?.(this.executor.activeGoal());
     // Telemetry: one JSONL line per tool run (latency, success), best-effort like the audit log.
     this.telemetry.recordTool({
@@ -1135,6 +1156,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
 
   private async compact(callbacks: Pick<AgentCallbacks, 'onThinking'>, aggressive: boolean, prefix?: { systemPrompt: string; tools: ToolDefinition[] }): Promise<void> {
     this.compactionCount++;
+    this.executor.forgetDirectoryInstructions();
     callbacks.onThinking?.('Context is full: summarizing what was learned so far (this can take a while on slow models)...');
     const budget = this.resolveContextBudget();
     const source = buildCompactionSource(this.history, budget, aggressive);
@@ -1149,6 +1171,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
       sleep: (ms) => this.sleep(ms),
       isStopped: stopped,
       signal: () => this.abortController?.signal,
+      windowTokens: budget,
       ...(this.settings.streamResponses && !this.subagentType ? { onText: (text: string) => { shown = text; callbacks.onThinking?.(text, true); } } : {})
     };
     const closeShown = () => { if (shown) callbacks.onThinking?.(shown, false); shown = ''; };
@@ -1160,7 +1183,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
       const room = Math.min(summaryTokens * 2, resolveOutputTokenBudget(budget));
       const used = (estimateTokens(messages) + Math.ceil(JSON.stringify(prefix.tools).length / 4) + 800) * this.tokenScale;
       if (used + room <= budget) {
-        summary = await requestSummaryInPlace(deps, { messages, temperature: this.settings.temperature, repeat_penalty: this.settings.repeatPenalty, max_tokens: room, reasoning: this.settings.reasoning || 'auto' }, prefix.tools, summaryTokens);
+        summary = await requestSummaryInPlace(deps, { messages, temperature: this.settings.temperature, repeat_penalty: this.settings.repeatPenalty, max_tokens: room, reasoning: 'off' }, prefix.tools, summaryTokens);
         closeShown();
       }
     }
@@ -1313,6 +1336,7 @@ Continue working toward it with the tools. When it is met and verified, call goa
         toolNames: names,
         skillsCatalog: '',
         projectInstructions: loadProjectInstructions(this.projectRoot),
+        memory: this.memory(),
         subagentType: this.subagentType,
         hostName: this.hostName,
         otherProjects: this.otherProjects?.(),

@@ -18,7 +18,20 @@ export interface CommandAssessment {
   /** deny: never run. readonly: safe to auto-approve. ask: requires user approval. */
   decision: 'deny' | 'readonly' | 'ask';
   reason?: string;
+  /** With `ask`: the user is asked even when auto-approve is on. */
+  alwaysAsk?: boolean;
 }
+
+/** Destructive but sometimes wanted: never run without the user having said yes, auto-approve or not. */
+const ALWAYS_ASK_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+  { pattern: /\bkubectl\s+delete\b/i, reason: 'Deletes cluster resources.' },
+  { pattern: /\bdocker\s+(?:system\s+prune|rm\b|(?:volume|container|image|network)\s+rm)\b/i, reason: 'Removes Docker containers, volumes, images or networks.' },
+  { pattern: /\bterraform\s+destroy\b/i, reason: 'Destroys infrastructure.' },
+  { pattern: /\brm\s+[^|;&]*--no-preserve-root\b/i, reason: 'Recursive deletion that ignores the root safety.' },
+  { pattern: /\biptables\b[^|;&]*\s-F\b/i, reason: 'Flushes firewall rules.' },
+  { pattern: /\bkill\s+(?:-[a-z]+\s+)*-9\s+-1\b/i, reason: 'Kills every process.' },
+  { pattern: /\bdel\b[^|;&]*\/s\b/i, reason: 'Recursive deletion on Windows.' }
+];
 
 const DENY_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\brm\s+(?:-[a-z]*\s+)*-[a-z]*[rf][a-z]*\s+(?:-[a-z]+\s+)*(?:\/|~|\/\*|\*|\$HOME|[a-z]:\\?)\s*(?:$|[;&|])/i, reason: 'Recursive deletion of a root, home, or wildcard path.' },
@@ -93,6 +106,9 @@ export function assessCommand(command: string): CommandAssessment {
   if (!trimmed) return { decision: 'deny', reason: 'Empty command.' };
   for (const rule of DENY_PATTERNS) {
     if (rule.pattern.test(trimmed)) return { decision: 'deny', reason: rule.reason };
+  }
+  for (const rule of ALWAYS_ASK_PATTERNS) {
+    if (rule.pattern.test(trimmed)) return { decision: 'ask', reason: rule.reason, alwaysAsk: true };
   }
   // Redirection, substitution, grouping, script blocks or a lone & can write files or run hidden commands.
   if (hasShellMetacharacters(trimmed)) return { decision: 'ask' };

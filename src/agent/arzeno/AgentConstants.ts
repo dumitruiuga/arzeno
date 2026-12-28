@@ -4,7 +4,7 @@ import { BackgroundShellManager } from './ShellRunner';
 
 export type SubagentType = 'explore' | 'general-purpose';
 
-export const READ_ONLY_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'ask_user', 'task', 'web_fetch', 'web_search', 'lsp', 'browser'];
+export const READ_ONLY_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory', 'session_search', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'ask_user', 'task', 'web_fetch', 'web_search', 'lsp', 'browser'];
 /** Ask mode: reading and searching only. */
 export const ASK_MODE_TOOLS = ['read_file', 'glob', 'grep', 'list_directory'];
 export const MAX_IDENTICAL_CALLS = 10;
@@ -14,7 +14,7 @@ export const MAX_IDENTICAL_CALLS = 10;
  */
 export const MAX_IDENTICAL_SHELL_CALLS = 4;
 /** Tools that change nothing: running them between two identical shell commands does not make the second one new. */
-export const STATE_PRESERVING_TOOLS = new Set(['read_file', 'glob', 'grep', 'list_directory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'web_fetch', 'web_search', 'lsp', 'shell_output']);
+export const STATE_PRESERVING_TOOLS = new Set(['read_file', 'glob', 'grep', 'list_directory', 'session_search', 'memory', 'list_skills', 'load_skill', 'search_skills', 'todo_write', 'web_fetch', 'web_search', 'lsp', 'shell_output']);
 export const FAILURE_REMINDER_THRESHOLD = 5;
 export const MAX_CONSECUTIVE_FAILURES = 10;
 export const MAX_REPEAT_STRIKES = 2;

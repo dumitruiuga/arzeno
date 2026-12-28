@@ -92,6 +92,17 @@ export function buildCompactionSource(history: ChatMessage[], budget: number, ag
   return source;
 }
 
+/**
+ * The summary without what a model that thinks anyway wrote around it: kept, the thinking would take back the room
+ * the compaction just freed. A reply whose thinking never ended has no summary.
+ */
+export function stripThinking(text: string): string {
+  const closed = text.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/<think>[\s\S]*$/, '');
+  // Some chat templates open the block in the prompt, so only its end is in the reply.
+  const end = closed.lastIndexOf('</think>');
+  return (end >= 0 ? closed.slice(end + '</think>'.length) : closed).trim();
+}
+
 /** What requestCompactionSummary needs from the agent, so it does not reach into private fields. */
 export interface CompactionDeps {
   provider: IModelProvider;
@@ -102,6 +113,8 @@ export interface CompactionDeps {
   signal(): AbortSignal | undefined;
   /** Set when the replies are streamed: the summary is shown while it is written. */
   onText?(text: string): void;
+  /** The model's context window, so a summary request never asks for more than is left of it. */
+  windowTokens?: number;
 }
 
 /** What the summary must contain; `conversation` says where the model finds it. */
@@ -145,7 +158,7 @@ export async function requestSummaryInPlace(deps: CompactionDeps, request: ChatR
   const ask = `<system-reminder>Stop working on the task for now and call no tool. ${summaryInstruction('above', summaryTokens)}</system-reminder>`;
   try {
     const response = await askModel(deps, { ...request, messages: [...(request.messages || []), { role: 'user', content: ask }] }, tools);
-    const text = response.content?.trim() || '';
+    const text = stripThinking(response.content || '');
     const rejected = response.tool_calls?.length ? 'it called a tool' : rejection(response, Number.MAX_SAFE_INTEGER);
     if (!rejected) return text;
     deps.transcript.append('COMPACT REJECTED', { reason: rejected, chars: text.length });
@@ -164,7 +177,9 @@ export async function requestCompactionSummary(deps: CompactionDeps, source: str
     if (deps.isStopped()) break;
     await deps.sleep(3000);
   }
-  const limitTokens = Math.min(32000, summaryTokens * (attempt > 0 ? 2 : 1));
+  // Never more than is left of the window beside the text to summarize: the server would refuse the request.
+  const room = deps.windowTokens ? Math.max(1000, deps.windowTokens - Math.ceil(source.length / 4) - 1500) : Infinity;
+  const limitTokens = Math.min(32000, room, summaryTokens * (attempt > 0 ? 2 : 1));
   try {
     const response = await askModel(deps, {
       messages: [
@@ -177,8 +192,8 @@ export async function requestCompactionSummary(deps: CompactionDeps, source: str
       reasoning: 'off',
       max_tokens: limitTokens
     }, []);
-    const text = response.content?.trim() || '';
-    const rejected = rejection(response, source.length);
+    const text = stripThinking(response.content || '');
+    const rejected = rejection({ ...response, content: text }, source.length);
     if (rejected) deps.transcript.append('COMPACT REJECTED', { reason: rejected, chars: text.length });
     else summary = text;
   } catch (error: any) {
