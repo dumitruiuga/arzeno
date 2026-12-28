@@ -638,10 +638,25 @@ export class ChatController {
         this.persistConversation();
         break;
 
-      case 'agent-guidance':
+      case 'agent-guidance': {
+        if (!message.content.trim()) break;
+        // The run ended meanwhile: the message starts a new one, so it is not lost.
+        if (!this.activeWork.has(this.activeConversationId)) {
+          const mode = this.selectedMode;
+          const started = this.handleMessage({ type: 'user-message', content: message.content, mode, attachments: message.references });
+          this.postMessage({ type: 'conversation', messages: this.conversation, events: this.events });
+          await started;
+          break;
+        }
         this.agent.addGuidance(message.content);
+        // Kept and sent to every page. Marked: it is not a conversation message, so fork and rewind do not count it.
+        const event: ConversationEvent = { type: 'message', role: 'user', content: `Suggestion: ${message.content}`, references: message.references, guidance: true };
+        this.events.push(event);
+        this.persistConversation();
+        this.postMessage({ type: 'guidance-added', message: event });
         this.postMessage({ type: 'tool-log', tool: 'guidance', content: 'Suggestion queued for the next step.' });
         break;
+      }
 
       case 'browser-pick':
         void pickBrowserElement((m) => this.postMessage(m));
@@ -1039,7 +1054,7 @@ export class ChatController {
     this.conversation = record.messages;
     let messageCount = 0;
     this.events = this.events.filter((event) => {
-      if (event.type === 'message' && event.role !== 'thinking') messageCount++;
+      if (event.type === 'message' && event.role !== 'thinking' && !event.guidance) messageCount++;
       return messageCount <= index + 1;
     });
     this.agent = this.createAgent();
@@ -1063,7 +1078,7 @@ export class ChatController {
     let cut = this.events.length;
     for (let position = 0; position < this.events.length; position++) {
       const event = this.events[position];
-      if (event.type === 'message' && event.role !== 'thinking') {
+      if (event.type === 'message' && event.role !== 'thinking' && !event.guidance) {
         if (seen === index) { cut = position; break; }
         seen++;
       }
