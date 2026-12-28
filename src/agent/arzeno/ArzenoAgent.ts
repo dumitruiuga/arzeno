@@ -21,7 +21,7 @@ import { configureSandbox } from './Sandbox';
 import { setShellEnvironmentScrub } from './ShellEnvironment';
 import { TelemetryLog } from '../TelemetryLog';
 
-import { sharedBackgroundShells, ToolRun, MAX_IDENTICAL_CALLS, MAX_IDENTICAL_SHELL_CALLS, STATE_PRESERVING_TOOLS, FAILURE_REMINDER_THRESHOLD, MAX_CONSECUTIVE_FAILURES, MAX_REPEAT_STRIKES, MAX_TOOL_CALLS_PER_RESPONSE, TODO_REMINDER_INTERVAL, MAX_PROVIDER_RETRIES, MAX_GOAL_ROUNDS, SUBAGENT_MAX_STEPS, EXPLORE_MAX_STEPS, MAX_ANNOUNCEMENT_NUDGES, MAX_LENGTH_RECOVERIES, MAX_REPEATED_RESULT_CHARS, REPEATED_CALL_PREFIX, REMINDER_SUFFIX, SUGGESTION_MAX_TOKENS } from './AgentConstants';
+import { sharedBackgroundShells, ToolRun, MAX_IDENTICAL_CALLS, MAX_IDENTICAL_SHELL_CALLS, STATE_PRESERVING_TOOLS, FAILURE_REMINDER_THRESHOLD, MAX_CONSECUTIVE_FAILURES, MAX_REPEAT_STRIKES, MAX_TOOL_CALLS_PER_RESPONSE, TODO_REMINDER_INTERVAL, MAX_PROVIDER_RETRIES, MAX_GOAL_ROUNDS, SUBAGENT_MAX_STEPS, EXPLORE_MAX_STEPS, MAX_ANNOUNCEMENT_NUDGES, MAX_LENGTH_RECOVERIES, MAX_LOOP_STOPS, MAX_REPEATED_RESULT_CHARS, REPEATED_CALL_PREFIX, REMINDER_SUFFIX, SUGGESTION_MAX_TOKENS } from './AgentConstants';
 import { SubagentType } from './AgentConstants';
 import { subagentLabel } from './ApprovalScope';
 import { isAnnouncementOnly, messageText, formatTodos } from './AgentText';
@@ -37,7 +37,7 @@ import { normalizeToolCalls } from './ToolCallNormalizer';
 import { askUser, withToolTimeout } from './ToolRunHelpers';
 import { RereadGuard } from './RereadGuard';
 import { resolveSubagentType, runSubagent } from './Subagent';
-import { PartWriteTracker, SalvagedWrite, RunawayReasoning, countEscapedLines, describeKeptPart, describeLengthCut, describeSalvagedWrite, detectRunawayReasoning, partStopLinesFor, runawayReasoningLimit, writingPreview } from './PartialWrites';
+import { PartWriteTracker, SalvagedWrite, RunawayReasoning, countEscapedLines, describeKeptPart, describeLengthCut, describeSalvagedWrite, detectRunawayReasoning, partStopLinesFor, repeatedTextEnd, runawayReasoningLimit, writingPreview } from './PartialWrites';
 
 export { SubagentType, SUBAGENT_MESSAGE_TOOL, killAllBackgroundShells, listBackgroundShells, killBackgroundShell } from './AgentConstants';
 export { approvalScope } from './ApprovalScope';
@@ -615,6 +615,7 @@ ${text}`;
     };
     let contextRetryDone = false;
     let unreadableReplies = 0;
+    let loopStops = 0;
     // Runaway-reasoning guard (streaming only, where the reasoning is seen as it grows): a model that thinks for
     // thousands of tokens, or drafts whole files in its thinking, is stopped and asked again without reasoning,
     // instead of spending minutes until the output limit cuts it off with nothing to show.
@@ -637,6 +638,10 @@ ${text}`;
       let lastProgress: ToolCallProgress | undefined;
       let partCheckedAt = 0;
       let oversized: { id?: string; raw: string; lines: number; content: string; reasoning: string } | undefined;
+      // Repeated-text guard: what is kept of a reply or reasoning that started writing the same text over and over.
+      let looped: { content: string; reasoning: string } | undefined;
+      let replyCheckedAt = 0;
+      let thoughtCheckedAt = 0;
       // The reasoning streamed so far: closed with a final update once the request ends, however it ends,
       // so the next request's reasoning starts a new thinking entry instead of overwriting this one.
       let streamedReasoning = '';
@@ -650,7 +655,7 @@ ${text}`;
         const response = stream
           ? await this.provider.invokeStreamAsync!(request, tools, (content, metrics, reasoning, toolProgress) => {
             // After Stop, text still arriving from the server is not shown.
-            if (this.stopRequested) return;
+            if (this.stopRequested || looped) return;
             if (metrics) callbacks.onMetrics?.(metrics);
             // Reported when the tool or its file changes, and then every 20 tokens (the UI shows the text being written).
             if (toolProgress && (toolProgress.name !== lastProgress?.name || toolProgress.target !== lastProgress?.target || toolProgress.tokens - (lastProgress?.tokens ?? 0) >= 20)) {
@@ -669,6 +674,19 @@ ${text}`;
                   oversized = { id: toolProgress!.id, raw, lines, content, reasoning: reasoning || '' };
                   requestAbort.abort();
                 }
+              }
+            }
+            const replyDue = content.length - replyCheckedAt >= 500;
+            const thoughtDue = !!reasoning && reasoning.length - thoughtCheckedAt >= 500;
+            if (replyDue || thoughtDue) {
+              if (replyDue) replyCheckedAt = content.length;
+              if (thoughtDue) thoughtCheckedAt = reasoning!.length;
+              const replyEnd = replyDue ? repeatedTextEnd(content) : undefined;
+              const thoughtEnd = thoughtDue ? repeatedTextEnd(reasoning!) : undefined;
+              if (replyEnd !== undefined || thoughtEnd !== undefined) {
+                looped = { content: content.slice(0, replyEnd), reasoning: (reasoning || '').slice(0, thoughtEnd) };
+                requestAbort.abort();
+                return;
               }
             }
             if (this.liveRequest) {
@@ -694,6 +712,8 @@ ${text}`;
             }
           }, requestAbort.signal)
           : await this.provider.invokeAsync(request, tools, requestAbort.signal);
+        // Some providers answer an aborted stream with what arrived, instead of throwing. A whole tool call is kept.
+        if (looped && !response.tool_calls?.some((call) => !call.invalidArguments)) throw new Error('repeated text');
         this.liveRequest = undefined;
         endThinking();
         this.transcript.append('MODEL RESPONSE', response);
@@ -720,7 +740,26 @@ ${text}`;
       } catch (error: any) {
         this.liveRequest = undefined;
         const stoppedReasoning = streamedReasoning;
+        // The copies are dropped from the page and from the history: left in the context, they start the loop again.
+        if (looped?.reasoning) {
+          streamedReasoning = looped.reasoning;
+          callbacks.onThinking?.(looped.reasoning, true);
+        }
         endThinking();
+        if (looped && !this.stopRequested && !this.abortController?.signal.aborted) {
+          this.transcript.append('REPEATED TEXT', { replyChars: looped.content.length, reasoningChars: looped.reasoning.length });
+          if (looped.content) {
+            callbacks.onAgentMessage?.(looped.content, false);
+            this.history.push({ role: 'assistant', content: looped.content });
+          }
+          if (++loopStops >= MAX_LOOP_STOPS) {
+            return { content: `The run stopped: the model kept writing the same text over and over, ${loopStops} times. Start a new conversation or ask for a smaller step.`, tool_calls: [], stop_reason: 'stop' };
+          }
+          callbacks.onThinking?.('The model kept repeating the same text; stopped it, removed the repeats and asked it to act instead.');
+          this.pushUserNote('<system-reminder>Your previous reply was stopped because you kept writing the same text; the repeats were removed. Do not work it out by hand again: take one concrete step with a tool (run a command, read a file or make an edit), or say what you are stuck on.</system-reminder>');
+          request.messages = [{ role: 'system', content: systemPrompt }, ...prepareImagesForModel(this.history, resolveModelVision(this.settings))] as ChatMessage[];
+          continue;
+        }
         if (interrupted && !this.stopRequested && !this.abortController?.signal.aborted) {
           this.transcript.append('GUIDANCE INTERRUPT', { reasoningChars: stoppedReasoning.length });
           callbacks.onThinking?.('A message from you arrived: starting this step again with it.');

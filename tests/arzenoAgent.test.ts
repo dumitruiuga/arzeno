@@ -1292,6 +1292,30 @@ describe('runaway reasoning', () => {
     expect(thoughts.some((text) => text.startsWith('Stopped the model’s reasoning') || text.startsWith("Stopped the model's reasoning"))).toBe(true);
     expect(cb.messages[cb.messages.length - 1]).toBe('Gata.');
   });
+
+  it('cuts a reply that keeps repeating itself and asks the model to act', async () => {
+    const requests: ChatRequest[] = [];
+    const looping = '0xB0000 is not 0x90F0, checking again.\n'.repeat(40);
+    const provider = {
+      providerName: 'mock',
+      modelId: 'mock-model',
+      invokeAsync: vi.fn(async () => ({ content: 'unused', tool_calls: [], stop_reason: 'stop' })),
+      invokeStreamAsync: vi.fn(async (request: ChatRequest, _tools: ToolDefinition[], onContent: (content: string) => void) => {
+        requests.push({ ...request, messages: [...request.messages] });
+        const content = requests.length === 1 ? looping : 'Gata.';
+        onContent(content);
+        return { content, tool_calls: [], stop_reason: 'stop' };
+      }),
+      testConnectionAsync: vi.fn(async () => true),
+      listModelsAsync: vi.fn(async () => [])
+    };
+    const cb = callbacks();
+    await new ArzenoAgent(root, baseSettings({ streamResponses: true }), [], [], { provider: provider as any }).run('go', cb);
+    expect(requests.length).toBe(2);
+    expect(String(requests[1].messages[requests[1].messages.length - 1].content)).toContain('same text');
+    expect(JSON.stringify(requests[1].messages).match(/checking again/g)).toHaveLength(1);
+    expect(cb.messages[cb.messages.length - 1]).toBe('Gata.');
+  });
 });
 
 describe('tool call progress', () => {

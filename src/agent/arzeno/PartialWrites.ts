@@ -32,6 +32,30 @@ export function detectRunawayReasoning(reasoning: string, limitTokens: number): 
   return undefined;
 }
 
+/** Longest block looked for by `repeatedTextEnd`. */
+const LOOP_PERIOD = 400;
+/** Copies of a block, and characters of copies, before a reply counts as looping: lists, tables and code with a few
+ * equal lines are left alone. */
+const LOOP_COPIES = 8;
+const LOOP_CHARS = 600;
+
+/**
+ * Whether the text ends in one block written over and over (a model stuck on a line or a paragraph). Returns where to
+ * cut it: after the first copy. A block with hardly any letters or digits (a rule, a row of dashes) does not count.
+ */
+export function repeatedTextEnd(text: string): number | undefined {
+  const length = text.length;
+  for (let period = 1; period <= Math.min(LOOP_PERIOD, length >> 1); period++) {
+    const needed = Math.max(period * LOOP_COPIES, LOOP_CHARS);
+    if (needed > length) continue;
+    let start = length - period;
+    while (start > 0 && text.charCodeAt(start - 1) === text.charCodeAt(start - 1 + period)) start--;
+    if (length - start < needed || (text.slice(-period).match(/[a-z0-9]/gi)?.length ?? 0) < 3) continue;
+    return start + period;
+  }
+  return undefined;
+}
+
 /**
  * Lines of one write_file part after which the reply is stopped and the part saved: half again the part size the
  * model is asked for, so a part a little over it is still written whole.

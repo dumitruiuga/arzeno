@@ -35,6 +35,8 @@ export const MAX_ANNOUNCEMENT_NUDGES = 2;
 export const MAX_LENGTH_RECOVERIES = 3;
 export const MAX_REPEATED_READS = 8;
 export const MAX_REPEATED_RESULT_CHARS = 6000;
+/** Replies stopped for repeating their own text before the run gives up. */
+export const MAX_LOOP_STOPS = 3;
 export const REPEATED_CALL_PREFIX = 'This exact ';
 export const REMINDER_SUFFIX = /\n\n<system-reminder>[\s\S]*<\/system-reminder>$/;
 
