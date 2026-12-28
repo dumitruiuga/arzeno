@@ -10,6 +10,8 @@ export class RereadGuard {
   /** Line ranges of each file read since its last edit: a read only counts as a re-read when it overlaps one of them. */
   private readsSinceEdit = new Map<string, Array<[number, number]>>();
   private repeatedReads = 0;
+  private lastText = '';
+  private sameText = 0;
   /** Set once the re-reads pass the limit: the reason to give for ending the run with an answer. */
   pendingForcedAnswer = '';
 
@@ -18,6 +20,18 @@ export class RereadGuard {
     this.readsSinceEdit.clear();
     this.repeatedReads = 0;
     this.pendingForcedAnswer = '';
+    this.lastText = '';
+    this.sameText = 0;
+  }
+
+  /** A model that writes the same sentences before every tool call is going round in circles, whatever it calls. */
+  trackText(text: string): void {
+    const normalized = text.replace(/\s+/g, ' ').trim();
+    // Short lead-ins ("Now the next file:") repeat naturally.
+    if (normalized.length < 80) return;
+    this.sameText = normalized === this.lastText ? this.sameText + 1 : 1;
+    this.lastText = normalized;
+    if (this.sameText >= 4) this.pendingForcedAnswer = 'You wrote the same text four times in a row.';
   }
 
   /** The reads were cleared from the model's context, so reading them again is not a loop. */

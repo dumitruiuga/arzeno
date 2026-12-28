@@ -131,9 +131,11 @@ describe.skipIf(!hasGit)('git service with diverged history', { timeout: 30_000 
     expect(fs.readFileSync(path.join(project, 'a.txt'), 'utf8')).toBe('mine\n');
   });
 
-  it('leaves the repository as it was when the rebase conflicts', async () => {
+  it('leaves a conflicting rebase open to settle, and cancelling puts everything back', async () => {
     await diverged(true);
-    await expect(git.pull(project, true)).rejects.toThrow(/conflict/);
+    await expect(git.pull(project, true)).rejects.toThrow(/a\.txt/);
+    expect(await git.operation(project)).toBe('rebase');
+    await git.abortOperation(project);
     const after = await git.status(project);
     expect(after.repo && [after.ahead, after.behind, after.files.length]).toEqual([1, 1, 0]);
     expect(fs.readFileSync(path.join(project, 'a.txt'), 'utf8')).toBe('mine\n');

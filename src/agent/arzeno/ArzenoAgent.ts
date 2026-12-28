@@ -377,6 +377,7 @@ ${hook.output}</system-reminder>`);
           lengthRecoveries = 0;
         }
         const content = (response.content || '').trim();
+        if (toolCalls.length > 0) this.rereads.trackText(content);
         if (content || toolCalls.length > 0) {
           this.history.push({
             role: 'assistant',
@@ -487,7 +488,7 @@ ${hook.output}</system-reminder>`);
         } else if (lengthNote) this.pushUserNote(`<system-reminder>${lengthNote}</system-reminder>`);
         if (this.rereads.pendingForcedAnswer && !forcedAnswerReason) {
           forcedAnswerReason = this.rereads.pendingForcedAnswer;
-          callbacks.onThinking?.('The model keeps re-reading files it already read; asking it to answer with what it has gathered.');
+          callbacks.onThinking?.('The model is going in circles; asking it to answer with what it has gathered.');
         }
         const onlyRepeats = runs.length > 0 && runs.every((run) => !run.result.success && (run.result.error || '').startsWith(REPEATED_CALL_PREFIX));
         repeatStrikes = onlyRepeats ? repeatStrikes + 1 : 0;

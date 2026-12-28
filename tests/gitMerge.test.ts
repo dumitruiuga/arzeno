@@ -97,3 +97,57 @@ describe('Git merge with conflicts', () => {
     expect(status.repo && status.merging).toBe(false);
   });
 });
+
+describe('Git: getting out of a stopped operation by hand', () => {
+  const read = (folder: string) => lf(fs.readFileSync(path.join(folder, 'notes.txt'), 'utf8'));
+
+  it('leaves a conflicting rebase open, keeps my side and continues it', async () => {
+    const two = conflictingClones();
+    const service = new GitService();
+    await expect(service.pull(two, true)).rejects.toMatchObject({ status: 409 });
+    expect(await service.operation(two)).toBe('rebase');
+    await expect(service.continueOperation(two)).rejects.toMatchObject({ status: 409 });
+    await service.resolve(two, 'notes.txt', 'mine');
+    await service.continueOperation(two);
+    expect(await service.operation(two)).toBeUndefined();
+    expect(read(two)).toContain('changed by two');
+  });
+
+  it('takes the incoming side of a merge, or refuses an edit that still has markers', async () => {
+    const two = conflictingClones();
+    const service = new GitService();
+    await expect(service.pullMerge(two)).rejects.toMatchObject({ status: 409 });
+    await expect(service.resolve(two, 'notes.txt', 'edited')).rejects.toMatchObject({ status: 409 });
+    await service.resolve(two, 'notes.txt', 'incoming');
+    await service.continueOperation(two);
+    expect(read(two)).toContain('changed by one');
+  });
+
+  it('cancels, sets changes aside, switches branch, discards and takes back a commit', async () => {
+    const two = conflictingClones();
+    const service = new GitService();
+    await expect(service.pullMerge(two)).rejects.toMatchObject({ status: 409 });
+    await service.abortOperation(two);
+    expect(read(two)).toContain('changed by two');
+
+    fs.writeFileSync(path.join(two, 'notes.txt'), 'draft\n');
+    fs.writeFileSync(path.join(two, 'new.txt'), 'new\n');
+    await service.discard(two, ['new.txt']);
+    expect(fs.existsSync(path.join(two, 'new.txt'))).toBe(false);
+    await service.stash(two);
+    expect((await service.status(two) as { stashes: number }).stashes).toBe(1);
+    await service.switchBranch(two, 'side', true);
+    expect((await service.branches(two)).local).toContain('side');
+    await service.stashPop(two);
+    expect(read(two)).toBe('draft\n');
+    await service.discard(two, ['notes.txt']);
+    expect(read(two)).toContain('changed by two');
+    await expect(service.switchBranch(two, '-x', false)).rejects.toMatchObject({ status: 400 });
+
+    await service.switchBranch(two, 'main', false);
+    expect((await service.log(two))[0].subject).toBe('two');
+    await service.undoCommit(two);
+    expect((await service.log(two))[0].subject).toBe('start');
+    expect(read(two)).toContain('changed by two');
+  });
+});

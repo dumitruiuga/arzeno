@@ -169,7 +169,9 @@ export class ArzenoServer {
       { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/git\/committed$/, handler: async (context) => sendJson(context.response, 200, { content: await this.repos.committedContent(this.projectFolder(context), context.url.searchParams.get('path') || '') }) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/commit$/, handler: (context) => this.gitCommit(context) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/suggest$/, handler: (context) => this.gitSuggest(context) },
-      { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/(pull|push|init|fetch|merge-abort)$/, handler: (context) => this.gitAction(context) },
+      { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/(pull|push|init|fetch|merge-abort|abort|continue|skip|resolve|discard|switch|stash|stash-pop|undo-commit|unlock)$/, handler: (context) => this.gitAction(context) },
+      { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/git\/branches$/, handler: async (context) => sendJson(context.response, 200, await this.repos.branches(this.projectFolder(context))) },
+      { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/git\/log$/, handler: async (context) => sendJson(context.response, 200, { commits: await this.repos.log(this.projectFolder(context)) }) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/git\/identity$/, handler: (context) => this.gitIdentity(context) },
       { method: 'GET', pattern: /^\/api\/git-credentials$/, handler: (context) => sendJson(context.response, 200, { credentials: this.git.list() }) },
       { method: 'POST', pattern: /^\/api\/git-credentials$/, handler: (context) => this.saveGitCredential(context) },
@@ -425,12 +427,26 @@ export class ArzenoServer {
   private async gitAction(context: Context): Promise<void> {
     const folder = this.projectFolder(context);
     const action = context.params[1];
-    const body = await readJsonBody<{ rebase?: boolean; merge?: boolean }>(context.request).catch(() => ({} as { rebase?: boolean; merge?: boolean }));
-    const output = action === 'pull' ? (body.merge === true ? await this.repos.pullMerge(folder) : await this.repos.pull(folder, body.rebase === true))
-      : action === 'merge-abort' ? await this.repos.abortMerge(folder)
-      : action === 'push' ? await this.repos.push(folder)
-        : action === 'fetch' ? await this.repos.fetch(folder)
-          : await this.repos.init(folder);
+    type ActionBody = { rebase?: boolean; merge?: boolean; path?: string; side?: string; paths?: unknown; name?: string; create?: boolean; message?: string };
+    const body = await readJsonBody<ActionBody>(context.request).catch(() => ({} as ActionBody));
+    const actions: Record<string, () => Promise<string>> = {
+      pull: () => (body.merge === true ? this.repos.pullMerge(folder) : this.repos.pull(folder, body.rebase === true)),
+      push: () => this.repos.push(folder),
+      fetch: () => this.repos.fetch(folder),
+      init: () => this.repos.init(folder),
+      'merge-abort': () => this.repos.abortMerge(folder),
+      abort: () => this.repos.abortOperation(folder),
+      continue: () => this.repos.continueOperation(folder, String(body.message || '')),
+      skip: () => this.repos.skip(folder),
+      resolve: () => this.repos.resolve(folder, String(body.path || ''), String(body.side || '')),
+      discard: () => this.repos.discard(folder, Array.isArray(body.paths) ? body.paths.filter((item): item is string => typeof item === 'string') : []),
+      switch: () => this.repos.switchBranch(folder, String(body.name || ''), body.create === true),
+      stash: () => this.repos.stash(folder),
+      'stash-pop': () => this.repos.stashPop(folder),
+      'undo-commit': () => this.repos.undoCommit(folder),
+      unlock: () => this.repos.unlock(folder)
+    };
+    const output = await actions[action]();
     log(`server: git ${action} in ${context.params[0]}`);
     sendJson(context.response, 200, { ok: true, output });
   }
