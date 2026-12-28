@@ -113,3 +113,15 @@ describe('after a file tool', () => {
     expect(result.output).toContain('no longer valid JSON');
   });
 });
+
+describe('memory removed from Settings', () => {
+  it('deletes exactly the chosen note, also when another one contains its text', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-remove-'));
+    const store = new MemoryStore(path.join(home, 'proj'), home);
+    store.update('user', 'add', 'Uses tabs');
+    store.update('user', 'add', 'Uses tabs in Go');
+    store.remove('user', 'Uses tabs');
+    expect(store.entries('user')).toEqual(['Uses tabs in Go']);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+});

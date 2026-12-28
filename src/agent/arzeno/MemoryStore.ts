@@ -85,6 +85,11 @@ export class MemoryStore {
     return `${target} memory updated (${size} of ${limit} characters). It is included in the system prompt of later conversations.`;
   }
 
+  /** Deletes exactly this entry (from the Settings page). */
+  remove(target: MemoryTarget, entry: string): void {
+    this.save(target, this.entries(target).filter((item) => item !== entry));
+  }
+
   /** The block for the system prompt; empty when nothing was remembered yet. */
   snapshot(): string {
     const sections: Array<[MemoryTarget, string]> = [['user', 'About the user'], ['project', 'About this project']];

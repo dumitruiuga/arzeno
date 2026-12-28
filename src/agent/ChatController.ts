@@ -1,3 +1,4 @@
+import { MEMORY_LIMITS, MemoryStore } from './arzeno/MemoryStore';
 import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
@@ -214,6 +215,11 @@ export class ChatController {
     this.agent = this.createAgent();
     this.postMessage({ type: 'settings', settings: this.settings });
     void this.modelContext.ensureActiveModelContext();
+  }
+
+  private postMemory(): void {
+    const memory = new MemoryStore(this.getProjectRoot());
+    this.postMessage({ type: 'memory-state', user: memory.entries('user'), project: memory.entries('project'), limits: MEMORY_LIMITS });
   }
 
   private getProjectRoot(): string {
@@ -811,6 +817,19 @@ export class ChatController {
 
       case 'install-local':
         void this.installLocal(undefined, message.pick === 'file' ? 'file' : 'folder');
+        break;
+
+      case 'get-memory':
+        this.postMemory();
+        break;
+
+      case 'remove-memory':
+        try {
+          new MemoryStore(this.getProjectRoot()).remove(message.target === 'user' ? 'user' : 'project', String(message.entry));
+        } catch (error: any) {
+          this.postMessage({ type: 'error', message: `Could not change memory: ${error?.message || error}` });
+        }
+        this.postMemory();
         break;
 
       case 'remove-installed':
