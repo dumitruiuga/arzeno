@@ -15,7 +15,7 @@ import { MemoryStore } from './MemoryStore';
 import { describeShell } from './ShellRunner';
 import { spillLargeOutput } from './ToolOutputSpill';
 import { compactToolOutput } from './OutputCompactor';
-import { RedactingProvider, withRedaction } from './Redactor';
+import { isLocalEndpoint, RedactingProvider, withRedaction } from './Redactor';
 import { hooksFor, runHooks } from './HookRunner';
 import { configureSandbox } from './Sandbox';
 import { setShellEnvironmentScrub } from './ShellEnvironment';
@@ -30,7 +30,7 @@ import { buildToolMessages } from './ToolResultMessages';
 import { estimateMetrics, formatContextSnapshot, sumContextTokens } from './ContextView';
 import { restoreHistory } from './HistoryRestore';
 import { NEXT_PROMPT_INSTRUCTION, parseSuggestions } from '../chat/promptHelpers';
-import { buildCompactionSource, deferredResultIds, formatUserJournal, requestCompactionSummary, UserJournalEntry, CompactionDeps, compactionParts, requestSummaryInPlace } from './ContextCompaction';
+import { buildCompactionSource, deferredResultIds, formatUserJournal, requestCompactionSummary, UserJournalEntry, CompactionDeps, compactionParts, pageQuestionMessages, requestSummaryInPlace, stripThinking } from './ContextCompaction';
 import { checkToolPermission } from './PermissionCheck';
 import { validateToolCall } from './ToolValidation';
 import { normalizeToolCalls } from './ToolCallNormalizer';
@@ -1268,6 +1268,28 @@ Continue working toward it with the tools. When it is met and verified, call goa
   }
 
   private async summarizeWebContent(content: string, prompt: string, signal?: AbortSignal): Promise<string> {
+    // Not for a remote model: its cache holds many prompts, and the whole conversation would be paid for once more.
+    if (this.lastPrompt && isLocalEndpoint(ProviderFactory.baseUrlOf(this.settings))) {
+      const { systemPrompt, tools } = this.lastPrompt;
+      const messages = pageQuestionMessages(systemPrompt, prepareImagesForModel(this.history, resolveModelVision(this.settings)), content, prompt);
+      const budget = this.resolveContextBudget();
+      // Room also for a model that thinks first.
+      const room = Math.min(8000, resolveOutputTokenBudget(budget));
+      const used = (estimateTokens(messages) + Math.ceil(JSON.stringify(tools).length / 4)) * this.tokenScale;
+      if (used + room <= budget) {
+        try {
+          // The reasoning level stays that of the run: some chat templates write it at the start of the prompt.
+          const request = { messages, temperature: this.settings.temperature, repeat_penalty: this.settings.repeatPenalty, max_tokens: room, reasoning: this.settings.reasoning || 'auto' };
+          const answer = this.settings.streamResponses && this.provider.invokeStreamAsync
+            ? await this.provider.invokeStreamAsync(request, tools, () => undefined, signal)
+            : await this.provider.invokeAsync(request, tools, signal);
+          return stripThinking(answer.content || '') || content.slice(0, 20000);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return content.slice(0, 20000);
+        }
+      }
+    }
     const response = await this.provider.invokeAsync({
       messages: [
         { role: 'system', content: 'You extract information from a web page. Answer only from the page content, quote exact values (code, versions, commands) verbatim, and say when the page does not contain the answer.' },

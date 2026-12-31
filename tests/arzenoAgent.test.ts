@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import axios from 'axios';
 import { ArzenoAgent, approvalScope, countEscapedLines, detectRunawayReasoning, isAnnouncementOnly, parsePartialHeredoc, parsePartialWrite, partStopLinesFor, runawayReasoningLimit } from '../src/agent/arzeno/ArzenoAgent';
 import { AgentCallbacks, ToolApprovalMeta } from '../src/agent/AgentEngine';
 import { AppSettings, ChatCompletionResponse, ChatRequest, resolveContextWindow, ToolDefinition } from '../src/types';
@@ -73,6 +74,40 @@ const callbacks = (overrides: Partial<AgentCallbacks> = {}): AgentCallbacks & { 
 };
 
 describe('ArzenoAgent', () => {
+  it('asks about a long page inside the conversation on a local server, and on its own on a remote one', async () => {
+    const get = vi.spyOn(axios, 'get').mockResolvedValue({ status: 200, headers: { 'content-type': 'text/plain' }, data: `${'unrelated text '.repeat(1500)} version 1.2.3` } as any);
+    try {
+      for (const local of [true, false]) {
+        const { provider, calls } = scriptedProvider([
+          { tool_calls: [{ id: 'r1', name: 'read_file', parameters: { file_path: 'src/a.ts' } }, { id: 'w1', name: 'web_fetch', parameters: { url: 'https://docs.example.com/x', prompt: 'Which version?' } }] },
+          { content: '<think>looking</think>It says 1.2.3.' },
+          { content: 'Done.' }
+        ]);
+        const settings = baseSettings();
+        settings.providers[0].baseUrl = local ? 'http://localhost:8080/v1' : 'https://api.example.com/v1';
+        const agent = new ArzenoAgent(root, settings, [], [], { provider: provider as any });
+        await agent.run('which version?', callbacks({ onToolApprovalNeeded: async () => true }));
+        expect(calls).toHaveLength(3);
+        const sent = calls[0].request.messages;
+        const question = calls[1].request.messages;
+        if (local) {
+          expect(question.slice(0, sent.length)).toEqual(sent);
+          expect(calls[1].tools).toEqual(calls[0].tools);
+          expect(question.filter((message) => message.role === 'tool').map((message) => message.tool_call_id)).toEqual(['r1', 'w1']);
+        } else {
+          expect(String(question[0].content)).toMatch(/^You extract information/);
+        }
+        expect(String(question.at(-1)!.content)).toContain('version 1.2.3');
+        const last = JSON.stringify(calls[2].request.messages);
+        expect(calls[2].request.messages.slice(0, sent.length)).toEqual(sent);
+        expect(last).toContain('It says 1.2.3.');
+        expect(last).not.toContain('unrelated text');
+      }
+    } finally {
+      get.mockRestore();
+    }
+  });
+
   it('builds the system prompt with env, project instructions and tool policy', async () => {
     const { provider, calls } = scriptedProvider([{ content: 'Hi.' }]);
     const engine = new ArzenoAgent(root, baseSettings(), [], [], { provider });

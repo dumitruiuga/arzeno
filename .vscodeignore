@@ -44,3 +44,4 @@ docker-compose.local.yml
 
 # GitHub workflows (CI only)
 .github/**
+release.cmd
