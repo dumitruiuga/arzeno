@@ -80,6 +80,11 @@ afterEach(async () => {
 });
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Waits for something to happen instead of for a fixed time: a busy CI machine can be many times slower. */
+const until = async (check: () => boolean) => {
+  for (let round = 0; round < 500 && !check(); round++) await wait(20);
+  expect(check()).toBe(true);
+};
 
 async function controllerWithServer(host: MemoryHost): Promise<any> {
   const controller = new ChatController(host) as any;
@@ -99,7 +104,7 @@ describe('Stop, end to end through the controller', () => {
     const controller = await controllerWithServer(host);
     await controller.handleMessage({ type: 'webview-ready' });
     await controller.handleMessage({ type: 'user-message', content: 'citește tot', mode: 'agent' });
-    await wait(400);
+    await until(() => requests === 1);
     expect(requests).toBe(1);
     await controller.handleMessage({ type: 'stop-agent' });
     await wait(2200);
@@ -114,7 +119,7 @@ describe('Stop, end to end through the controller', () => {
     const controller = await controllerWithServer(host);
     await controller.handleMessage({ type: 'webview-ready' });
     await controller.handleMessage({ type: 'user-message', content: 'citește tot', mode: 'agent' });
-    await wait(400);
+    await until(() => requests === 1);
     const first: string = controller.activeConversationId;
     await controller.handleMessage({ type: 'new-conversation' });
     await controller.handleMessage({ type: 'select-conversation', id: first });
@@ -157,8 +162,7 @@ describe('Stop after tools, an error and a suggestion sent mid-work', () => {
     const controller = await controllerWithServer(host);
     await controller.handleMessage({ type: 'webview-ready' });
     await controller.handleMessage({ type: 'user-message', content: 'lucreaza cu tools', mode: 'agent' });
-    await wait(500);
-    expect(script.requests()).toBe(2);
+    await until(() => script.requests() === 2);
     await controller.handleMessage({ type: 'agent-guidance', content: 'fa altfel' });
     await wait(500);
     await controller.handleMessage({ type: 'stop-agent' });
