@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as fs from 'fs';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { WebSocket } from 'ws';
 import { ArzenoServer } from '../../src/server/ArzenoServer';
 import { AuthService } from '../../src/server/auth/AuthService';
 import { readServerConfig, ServerConfig } from '../../src/server/config';
-import { ProjectController, ProjectHub } from '../../src/server/ProjectHub';
+import { ProjectController, ProjectHub, trashedAt } from '../../src/server/ProjectHub';
 import { ServerStorage } from '../../src/server/ServerStorage';
 import { WebHost } from '../../src/server/WebHost';
 
@@ -176,7 +177,56 @@ describe('first run and sessions over HTTP', () => {
   });
 });
 
+describe('requests that must not stop the server', () => {
+  it('answers a WebSocket request with an unusable address and goes on', async () => {
+    const { hostname, port } = new URL(origin);
+    const answer = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect(Number(port), hostname, () => socket.write(`GET // HTTP/1.1\r\nHost: ${hostname}:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`));
+      let data = '';
+      socket.on('data', (chunk) => { data += chunk; });
+      socket.on('close', () => resolve(data));
+      socket.on('error', reject);
+    });
+    expect(answer).toMatch(/^HTTP\/1\.1 400/);
+    expect((await fetch(`${origin}/healthz`)).status).toBe(200);
+  });
+
+  it('limits sign-ins sent together like the ones sent in turn', async () => {
+    await signedIn();
+    const statuses = await Promise.all(Array.from({ length: 40 }, async () => (await client().call('POST', '/api/auth/login', { username: 'admin', password: 'wrong wrong wrong' })).status));
+    const checked = statuses.filter((status) => status === 401).length;
+    expect(checked).toBeGreaterThan(0);
+    expect(checked).toBeLessThanOrEqual(5);
+    expect(statuses.every((status) => status === 401 || status === 429)).toBe(true);
+  });
+});
+
 describe('projects', () => {
+  it('empties the trash by the time of the deletion, not by the age of the files', () => {
+    expect(trashedAt('site-2024-02-29T12-30-15-250Z')).toBe(1709209815250);
+    expect(trashedAt('site-files-1709209815250')).toBe(1709209815250);
+    const trash = path.join(config.projectsRoot, '.arzeno-trash');
+    const stamp = (time: number) => new Date(time).toISOString().replace(/[:.]/g, '-');
+    const names = [`old-${stamp(Date.now())}`, `gone-${stamp(Date.now() - 8 * 86_400_000)}`, 'unknown'];
+    for (const name of names) {
+      fs.mkdirSync(path.join(trash, name), { recursive: true });
+      fs.utimesSync(path.join(trash, name), 1_000_000, 1_000_000);
+    }
+    (server as any).hub.purgeTrash();
+    expect(fs.readdirSync(trash).sort()).toEqual([names[0], 'unknown'].sort());
+  });
+
+  it('does not save a file that is not UTF-8 from the editor', async () => {
+    const browser = await signedIn();
+    const file = path.join(config.projectsRoot, 'demo', 'old.txt');
+    const original = Buffer.concat([Buffer.from('a long line of plain text, then bun'), Buffer.from([0xe3, 0x0a])]);
+    fs.writeFileSync(file, original);
+    const read = await browser.call('GET', '/api/projects/demo/file?path=old.txt');
+    const saved = await browser.call('POST', '/api/projects/demo/file', { path: 'old.txt', content: read.data.content, etag: read.data.etag });
+    expect(saved).toMatchObject({ status: 400, data: { error: expect.stringContaining('not UTF-8') } });
+    expect(fs.readFileSync(file).equals(original)).toBe(true);
+  });
+
   it('creates, hides and trashes project folders and refuses bad names', async () => {
     const browser = await signedIn();
     expect((await browser.call('POST', '/api/projects', { name: '../escape' })).status).toBe(400);

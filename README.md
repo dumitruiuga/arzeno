@@ -249,7 +249,7 @@ Step limit, fallback context size, compaction threshold, timeout, temperature, s
 
 ### Permissions
 
-Rules such as *always allow* or *always deny* a tool, optionally matched against its arguments. Deny rules always win.
+Rules such as *always allow* or *always deny* a tool, optionally matched against its arguments. The first rule that matches decides. For commands, an *allow* rule must cover the whole line: `npm test*` allows `npm test -- --run`, not `npm test && rm -rf build`. A *deny* rule applies when any command in the line matches. Destructive commands (Docker removals, `terraform destroy`, `sudo`, deleting a drive…) ask every time in a red card, whatever the rules and auto-approve say; the worst ones are confirmed twice.
 
 ## Skills and agents
 

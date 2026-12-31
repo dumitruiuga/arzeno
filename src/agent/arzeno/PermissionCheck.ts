@@ -10,13 +10,13 @@ import { approvalScope, describeCall } from './ApprovalScope';
 export async function checkToolPermission(executor: ArzenoToolExecutor, subagentType: SubagentType | undefined, call: ToolCall, callbacks: AgentCallbacks, mode: ChatMode): Promise<string | undefined> {
   const readOnlyMode = mode === 'plan' || mode === 'ask' || mode === 'builtin:explore' || mode === 'builtin:review' || subagentType === 'explore';
   let readOnly = ARZENO_READ_ONLY_TOOLS.has(call.name);
-  // Set for a destructive command, which auto-approve does not cover.
-  let risk: { command: string; reason: string } | undefined;
+  // Set for a destructive command, which the user is asked about every time.
+  let risk: { command: string; reason: string; critical: boolean } | undefined;
   if (call.name === 'run_terminal') {
     const command = String(call.parameters.command || '').trim();
     const assessment = executor.assessCommand(command);
     if (assessment.decision === 'deny') return `Command refused for safety: ${assessment.reason}`;
-    if (assessment.alwaysAsk) risk = { command, reason: assessment.reason || '' };
+    if (assessment.alwaysAsk) risk = { command, reason: assessment.reason || '', critical: assessment.critical === true };
     readOnly = assessment.decision === 'readonly' && call.parameters.run_in_background !== true;
   }
   if (call.name === 'terminal') {
@@ -25,7 +25,7 @@ export async function checkToolPermission(executor: ArzenoToolExecutor, subagent
       const input = String(call.parameters.input || '').trim();
       const assessment = executor.assessCommand(input);
       if (assessment.decision === 'deny') return `Command refused for safety: ${assessment.reason}`;
-      if (assessment.alwaysAsk) risk = { command: input, reason: assessment.reason || '' };
+      if (assessment.alwaysAsk) risk = { command: input, reason: assessment.reason || '', critical: assessment.critical === true };
     }
   }
   if (call.name === 'worktree') readOnly = call.parameters.action === 'list';
@@ -36,6 +36,9 @@ export async function checkToolPermission(executor: ArzenoToolExecutor, subagent
   if (readOnlyMode && !readOnly && call.name !== 'web_fetch' && call.name !== 'web_search' && browserKind !== 'navigate') {
     return `${call.name} is not available in ${mode === 'plan' ? 'plan' : mode === 'ask' ? 'ask' : 'read-only'} mode. Present your plan or findings instead.`;
   }
+  const riskMeta = (description: string): Partial<ToolApprovalMeta> => risk
+    ? { alwaysAsk: true, critical: risk.critical, riskReason: risk.reason, description: `${risk.reason}\n${description}`, scopeKey: undefined, scopeLabel: undefined }
+    : {};
   // Reading another open project: allowed in every mode, but the user approves each project (once per session).
   const pathParam = ['read_file', 'glob', 'grep', 'list_directory'].includes(call.name)
     ? String(call.parameters.file_path ?? call.parameters.path ?? call.parameters.dir_path ?? '')
@@ -73,8 +76,12 @@ export async function checkToolPermission(executor: ArzenoToolExecutor, subagent
         : `Read outside the project: ${outside.folder} (and its subfolders, for the rest of this conversation)\n${describeCall(call)}`,
       ...(isWrite ? {} : { scopeKey: `outside:${outside.folder}`, scopeLabel: `reading ${outside.folder}` })
     };
+    Object.assign(outsideMeta, riskMeta(outsideMeta.description || ''));
     if (isWrite && call.name !== 'run_terminal') outsideMeta.preview = executor.previewChange(call);
-    if (await callbacks.onToolApprovalNeeded(call.name, call.parameters, outsideMeta)) return undefined;
+    if (await callbacks.onToolApprovalNeeded(call.name, call.parameters, outsideMeta)) {
+      if (risk?.critical) executor.approveCritical(risk.command);
+      return undefined;
+    }
     executor.revokeOutside(outside.folder, isWrite);
     const feedback = outsideMeta.feedback?.trim();
     if (feedback) return `The user did not allow this ${isWrite ? 'change' : 'read'} outside the project. The user said:\n${feedback}\nFollow these instructions in your next step.`;
@@ -82,14 +89,15 @@ export async function checkToolPermission(executor: ArzenoToolExecutor, subagent
   }
   if (!callbacks.onToolApprovalNeeded) return risk ? `This command needs the user's approval, which is not available here: ${risk.reason}` : undefined;
   const meta: ToolApprovalMeta = { readOnly, description: describeCall(call), ...(readOnly ? {} : approvalScope(call)) };
-  if (risk) {
-    Object.assign(meta, { alwaysAsk: true, description: `${risk.reason}\n${meta.description}`, scopeKey: `risky:${risk.command}`, scopeLabel: 'this exact command' });
-  }
+  Object.assign(meta, riskMeta(meta.description || ''));
   if (!readOnly && ['edit_file', 'multi_replace_string_in_file', 'write_file', 'delete_file'].includes(call.name)) {
     meta.preview = executor.previewChange(call);
   }
   const approved = await callbacks.onToolApprovalNeeded(call.name, call.parameters, meta);
-  if (approved) return undefined;
+  if (approved) {
+    if (risk?.critical) executor.approveCritical(risk.command);
+    return undefined;
+  }
   const feedback = meta.feedback?.trim();
   if (feedback) {
     return `The user doesn't want to proceed with this ${call.name} call. The tool use was rejected and nothing was changed. The user said:\n${feedback}\nFollow these instructions in your next step.`;

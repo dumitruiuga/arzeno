@@ -50,8 +50,12 @@ export interface ToolApprovalMeta {
   scopeLabel?: string;
   /** Access outside the workspace (another project, or any folder): always asked, auto-approve does not cover it. */
   crossProject?: boolean;
-  /** A destructive command: asked even with auto-approve on; "allow for this session" covers that exact command. */
+  /** A destructive command: asked every time, whatever auto-approve, allow rules and session grants say. */
   alwaysAsk?: boolean;
+  /** With alwaysAsk: one of the worst commands; the user confirms twice. */
+  critical?: boolean;
+  /** With alwaysAsk: what makes the command dangerous. */
+  riskReason?: string;
   /** Set by the approver when the user denies with instructions; the agent forwards it to the model. */
   feedback?: string;
 }

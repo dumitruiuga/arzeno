@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ChatController } from '../src/agent/ChatController';
+import { conversationsToKeep } from '../src/settings';
 import { HostAdapter, HostStorage } from '../src/host/HostAdapter';
 import { ExtensionMessage } from '../src/types';
 
@@ -84,6 +85,17 @@ describe('ChatController on a non-VS Code host', () => {
     await controller.addFileToChat(path.join(root, 'index.ts'));
     const attachments = host.sent.find((message) => message.type === 'attachments') as Extract<ExtensionMessage, { type: 'attachments' }>;
     expect(attachments.attachments[0]).toMatchObject({ path: 'index.ts', kind: 'file' });
+  });
+});
+
+describe('stored conversations', () => {
+  it('keeps an old conversation that is used again, and the ones in use', () => {
+    const all = Array.from({ length: 35 }, (_, index) => ({ id: `c${index}`, title: '', messages: [], updatedAt: 1000 + index }));
+    all[0].updatedAt = 9000;
+    const kept = conversationsToKeep(all, ['c1']).map((item) => item.id);
+    expect(kept).toHaveLength(30);
+    expect(kept.slice(0, 3)).toEqual(['c0', 'c1', 'c7']);
+    expect(kept.at(-1)).toBe('c34');
   });
 });
 

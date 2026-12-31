@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { AuditLog, sanitizeParameters } from '../src/agent/AuditLog';
+import { PermissionRulesStore } from '../src/tools/PermissionRulesStore';
 import { ChatController } from '../src/agent/ChatController';
 import { HostAdapter, HostStorage } from '../src/host/HostAdapter';
 import { ExtensionMessage } from '../src/types';
@@ -78,21 +79,30 @@ class Host implements HostAdapter {
 }
 
 describe('approval decisions are recorded', () => {
-  it('asks about a destructive command despite auto-approve, once when allowed for the session', async () => {
+  it('asks about a destructive command every time, despite auto-approve and an allow rule', async () => {
     const host = new Host(dir, path.join(dir, 'risky.jsonl'));
     const controller = new ChatController(host) as any;
     const conversation = controller.activeConversationId;
     controller.autoApproveTools = true;
-    const meta = { alwaysAsk: true, scopeKey: 'risky:terraform destroy' };
+    controller.permissionStore = new PermissionRulesStore([{ tool: 'run_terminal', decision: 'allow' }]);
+    const meta = { alwaysAsk: true, critical: true, riskReason: 'Destroys infrastructure.' };
     const decide = () => controller.decideToolApproval(conversation, 'run_terminal', { command: 'terraform destroy' }, meta);
 
-    const asking = decide();
-    const request: any = host.sent.find((m) => m.type === 'approval-request');
-    await controller.handleMessage({ type: 'approve', id: request.id, scope: 'session', scopeKey: meta.scopeKey });
-    expect(await asking).toBe(true);
+    for (let round = 1; round <= 2; round++) {
+      const asking = decide();
+      const requests: any[] = host.sent.filter((m) => m.type === 'approval-request');
+      expect(requests).toHaveLength(round);
+      expect(requests[round - 1].risk).toEqual({ critical: true, reason: 'Destroys infrastructure.' });
+      await controller.handleMessage({ type: 'approve', id: requests[round - 1].id, scope: 'once' });
+      expect(await asking).toBe(true);
+    }
 
+    // Without a chat panel: a modal, twice.
+    const asked: string[] = [];
+    host.isUiVisible = () => false;
+    (host as any).confirm = async (title: string) => { asked.push(title); return true; };
     expect(await decide()).toBe(true);
-    expect(host.sent.filter((m) => m.type === 'approval-request')).toHaveLength(1);
+    expect(asked).toHaveLength(2);
   });
 
   it('records who decided what: auto-approve, the user, a session grant; not read-only calls', async () => {

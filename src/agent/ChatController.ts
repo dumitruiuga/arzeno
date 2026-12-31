@@ -257,10 +257,12 @@ export class ChatController {
         onToolApprovalNeeded: async (toolName, parameters, meta) => {
           const rule = this.permissionStore.check(toolName, parameters);
           if (rule === 'deny') return false;
-          if (meta?.readOnly || (rule === 'allow' && !meta?.crossProject)) return true;
+          if (meta?.readOnly) return true;
+          if (meta?.alwaysAsk) return this.confirmRisky(toolName, parameters, meta);
+          if (rule === 'allow' && !meta?.crossProject) return true;
           if (meta?.crossProject) return this.host.confirm(`Arzeno wants to access a path outside the project`, meta.description || '', 'Allow');
           // Deleting files and installing skills always ask, even with auto-approve on.
-          if (this.autoApproveTools && !meta?.alwaysAsk && toolName !== 'delete_file' && toolName !== 'install_skill') return true;
+          if (this.autoApproveTools && toolName !== 'delete_file' && toolName !== 'install_skill') return true;
           return this.host.confirm(`Arzeno wants to run ${toolName}`, meta?.description || JSON.stringify(parameters, null, 2).slice(0, 1500), 'Allow');
         },
         onAgentMessage: (content, streaming) => emitContent(content, !streaming),
@@ -635,7 +637,12 @@ export class ChatController {
       case 'draft-change':
         this.draftContent = message.content || '';
         this.draftAttachments = (message.attachments || []).slice(-10);
-        this.persistConversation();
+        {
+          // Kept in its conversation at once (the user may switch right away), written to disk when the typing pauses.
+          const active = this.conversations.find((item) => item.id === this.activeConversationId);
+          if (active) Object.assign(active, { draftContent: this.draftContent, draftAttachments: this.draftAttachments });
+        }
+        this.persistConversation(false);
         break;
 
       case 'agent-guidance': {
@@ -953,21 +960,31 @@ export class ChatController {
     const rule = this.permissionStore.check(toolName, parameters);
     if (rule === 'deny') return finish(false, 'rule-deny');
     if (meta?.readOnly) return true;
+    // A destructive command asks every time: no rule, session grant or auto-approve answers for the user.
+    if (meta?.alwaysAsk) return askUser();
     // Reading another project asks even with auto-approve on; "allow for this session" covers that project.
     if (meta?.crossProject) return meta.scopeKey && this.sessionAllows.has(meta.scopeKey) ? finish(true, 'session-allow') : askUser();
     // Deleting files and installing skills always ask, even with auto-approve on.
     if (toolName === 'install_skill' || toolName === 'delete_file') return askUser();
-    if (this.autoApproveTools && !meta?.alwaysAsk) return finish(true, 'auto-approve');
+    if (this.autoApproveTools) return finish(true, 'auto-approve');
     if (rule === 'allow') return finish(true, 'rule-allow');
     if (meta?.scopeKey && this.sessionAllows.has(meta.scopeKey)) return finish(true, 'session-allow');
     if (this.skipAllTools) return finish(false, 'skip-all');
     return askUser();
   }
 
+  /** The modal for a destructive command; one of the worst is confirmed twice, like on its card. */
+  private async confirmRisky(toolName: string, parameters: Record<string, any>, meta: ToolApprovalMeta): Promise<boolean> {
+    const detail = meta.description || JSON.stringify(parameters, null, 2).slice(0, 1500);
+    if (!await this.host.confirm(`DANGER: Arzeno wants to run ${toolName}`, detail, meta.critical ? 'Continue' : 'Allow')) return false;
+    return !meta.critical || this.host.confirm('Are you sure? This may not be reversible.', detail, 'Run it');
+  }
+
   private async requestToolApproval(toolName: string, parameters: Record<string, any>, meta?: ToolApprovalMeta): Promise<boolean> {
     if (this.skipAllTools) return Promise.resolve(false);
     if (!this.host.isUiVisible()) {
       // No chat panel to show the card in: ask with a native modal instead of waiting forever.
+      if (meta?.alwaysAsk) return this.confirmRisky(toolName, parameters, meta);
       return this.host.confirm(`Arzeno wants to run ${toolName}`, meta?.description || JSON.stringify(parameters, null, 2).slice(0, 1500), 'Allow');
     }
     const id = `tool-approval-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -1143,7 +1160,7 @@ export class ChatController {
   /** Saves the conversations and which one is open, so the project reopens on it. */
   private saveConversations(): void {
     if (this.disposed) return;
-    void this.settingsStore.writeConversations(this.conversations);
+    void this.settingsStore.writeConversations(this.conversations, [this.activeConversationId, ...this.activeWork.keys()]);
     void this.settingsStore.writeActiveConversationId(this.activeConversationId);
   }
 

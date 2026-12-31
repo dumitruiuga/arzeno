@@ -20,6 +20,35 @@ describe('PermissionRulesStore', () => {
     expect(store.check('run_terminal', { command: 'npm run build' })).toBe('ask');
   });
 
+  it('does not let an allow rule cover commands chained after the allowed one', () => {
+    const chained = ['&& rm -rf x', '; rm -rf x', '| sh', '|| rm x', '& rm x', '\nrm x', '$(rm x)', '`rm x`', '> src/a.ts', '-- (rm x)'];
+    for (const matcher of ['npm test*', '/^npm test/']) {
+      const store = new PermissionRulesStore([{ tool: 'run_terminal', matcher, decision: 'allow' }]);
+      for (const tail of chained) expect(store.check('run_terminal', { command: `npm test ${tail}` }), `${matcher}: ${tail}`).toBe('ask');
+      for (const command of ['npm test', 'npm test -- --run', 'npm test 2>&1', 'npm test > /dev/null', 'npm test | tail -5', 'npm test && git status']) {
+        expect(store.check('run_terminal', { command }), `${matcher}: ${command}`).toBe('allow');
+      }
+    }
+  });
+
+  it('allows a chain when every command in it is allowed, or the rule names the chain', () => {
+    const store = new PermissionRulesStore([
+      { tool: 'run_terminal', matcher: 'npm test*', decision: 'allow' },
+      { tool: 'run_terminal', matcher: 'npm run build', decision: 'allow' },
+      { tool: 'run_terminal', matcher: 'cd app && make*', decision: 'allow' }
+    ]);
+    expect(store.check('run_terminal', { command: 'npm test && npm run build' })).toBe('allow');
+    expect(store.check('run_terminal', { command: 'cd app && make all' })).toBe('allow');
+    expect(store.check('run_terminal', { command: 'cd app && make all && rm x' })).toBe('ask');
+    expect(new PermissionRulesStore([{ tool: 'run_terminal', matcher: '*', decision: 'allow' }]).check('run_terminal', { command: 'a && b > c' })).toBe('allow');
+  });
+
+  it('applies a deny rule to any command of the line', () => {
+    const store = new PermissionRulesStore([{ tool: 'run_terminal', matcher: 'rm*', decision: 'deny' }]);
+    for (const command of ['rm x', 'ls && rm x', 'ls; rm x', 'echo $(rm x)', 'ls | rm x']) expect(store.check('run_terminal', { command }), command).toBe('deny');
+    expect(store.check('run_terminal', { command: 'npm run rm' })).toBe('ask');
+  });
+
   it('matches a regex wrapped in slashes', () => {
     const store = new PermissionRulesStore([
       { tool: 'fetch_web', matcher: '/^https?:/', decision: 'allow' }

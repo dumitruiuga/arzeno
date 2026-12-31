@@ -15,25 +15,33 @@ export interface ShellResult {
 }
 
 export interface CommandAssessment {
-  /** deny: never run. readonly: safe to auto-approve. ask: requires user approval. */
+  /** deny: nothing to run. readonly: safe to auto-approve. ask: requires user approval. */
   decision: 'deny' | 'readonly' | 'ask';
   reason?: string;
-  /** With `ask`: the user is asked even when auto-approve is on. */
+  /** With `ask`: the user is asked every time, whatever auto-approve and the allow rules say. */
   alwaysAsk?: boolean;
+  /** With `alwaysAsk`: can wreck the machine or run unknown code; the user confirms twice. */
+  critical?: boolean;
 }
 
 /** Destructive but sometimes wanted: never run without the user having said yes, auto-approve or not. */
 const ALWAYS_ASK_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+  { pattern: /\bgit\s+push\b[^|;&]*\s(?:--force(?:-with-lease)?|-f)\b/i, reason: 'Force push overwrites remote history.' },
+  { pattern: /\bgit\s+reset\s+--hard\b/i, reason: 'Hard reset discards uncommitted changes.' },
+  { pattern: /\bgit\s+clean\b[^|;&]*-[a-z]*[fdx]/i, reason: 'Git clean deletes untracked files.' },
+  { pattern: /\b(?:psql|mysql|sqlite3|sqlcmd)\b[^|;&]*\bdrop\s+(?:table|database|schema)\b/i, reason: 'Drops a database table, schema or database.' },
+  { pattern: /\b(?:npm|pnpm|yarn)\s+publish\b/i, reason: 'Publishes a package to a registry.' },
   { pattern: /\bkubectl\s+delete\b/i, reason: 'Deletes cluster resources.' },
   { pattern: /\bdocker\s+(?:system\s+prune|rm\b|(?:volume|container|image|network)\s+rm)\b/i, reason: 'Removes Docker containers, volumes, images or networks.' },
   { pattern: /\bterraform\s+destroy\b/i, reason: 'Destroys infrastructure.' },
-  { pattern: /\brm\s+[^|;&]*--no-preserve-root\b/i, reason: 'Recursive deletion that ignores the root safety.' },
   { pattern: /\biptables\b[^|;&]*\s-F\b/i, reason: 'Flushes firewall rules.' },
   { pattern: /\bkill\s+(?:-[a-z]+\s+)*-9\s+-1\b/i, reason: 'Kills every process.' },
   { pattern: /\bdel\b[^|;&]*\/s\b/i, reason: 'Recursive deletion on Windows.' }
 ];
 
-const DENY_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+/** The worst ones: a red card with two confirmations. */
+const CRITICAL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+  { pattern: /\brm\s+[^|;&]*--no-preserve-root\b/i, reason: 'Recursive deletion that ignores the root safety.' },
   { pattern: /\brm\s+(?:-[a-z]*\s+)*-[a-z]*[rf][a-z]*\s+(?:-[a-z]+\s+)*(?:\/|~|\/\*|\*|\$HOME|[a-z]:\\?)\s*(?:$|[;&|])/i, reason: 'Recursive deletion of a root, home, or wildcard path.' },
   { pattern: /\bremove-item\b[^;&|]*-recurse[^;&|]*\s(?:[a-z]:\\?|\\|\/|~|\$env:userprofile)\s*(?:$|[;&|])/i, reason: 'Recursive deletion of a drive or home folder.' },
   { pattern: /\b(?:mkfs(?:\.\w+)?|fdisk|diskpart|format-volume)\b/i, reason: 'Disk formatting or partitioning.' },
@@ -43,7 +51,7 @@ const DENY_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\b(?:shutdown|reboot|halt|poweroff|stop-computer|restart-computer)\b/i, reason: 'Shuts down or restarts the machine.' },
   { pattern: /\b(?:curl|wget|iwr|invoke-webrequest)\b[^|]*\|\s*(?:ba|z)?sh\b/i, reason: 'Pipes a remote script into a shell.' },
   { pattern: /\b(?:iwr|invoke-webrequest|irm|invoke-restmethod)\b[^|]*\|\s*iex\b/i, reason: 'Pipes a remote script into Invoke-Expression.' },
-  { pattern: /\bsudo\b|\bsu\s+-/i, reason: 'Privilege escalation is not available to the agent.' }
+  { pattern: /\bsudo\b|\bsu\s+-/i, reason: 'Runs with administrator rights.' }
 ];
 
 // `env` is not here: `env rm -rf x` runs any program. Script-block cmdlets (Where/Sort/Select-Object...) are
@@ -58,11 +66,11 @@ const READ_ONLY_PROGRAMS = new Set([
 const READ_ONLY_GIT = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'blame', 'describe', 'shortlog', 'reflog', 'grep', 'whatchanged', 'cat-file', 'ls-tree']);
 
 /** Splits a command line on shell control operators without trying to be a full parser. */
-function splitSegments(command: string): string[] {
+export function splitSegments(command: string): string[] {
   return command.split(/\|\||&&|;|\||\r?\n/).map((part) => part.trim()).filter(Boolean);
 }
 
-function isReadOnlySegment(segment: string): boolean {
+export function isReadOnlySegment(segment: string): boolean {
   const tokens = segment.split(/\s+/);
   const program = (tokens[0] || '').replace(/^["']|["']$/g, '').toLowerCase();
   if (program === 'git') {
@@ -96,16 +104,20 @@ function isReadOnlySegment(segment: string): boolean {
  * Shared by the read-only check and the "allow for this session" scope, so neither can be smuggled past.
  */
 export function hasShellMetacharacters(command: string): boolean {
-  const withoutHarmlessRedirects = command.replace(/\d?>&\d/g, '').replace(/\d?>\s*(?:\/dev\/null|\$null|nul)\b/gi, '');
-  return /[<>`(){}\n]|\$\(|@\(|(?<!&)&(?!&)/.test(withoutHarmlessRedirects);
+  return /[<>`(){}\n]|\$\(|@\(|(?<!&)&(?!&)/.test(withoutHarmlessRedirects(command));
+}
+
+/** The command without `2>&1` and `> /dev/null`, which change nothing but what is shown. */
+export function withoutHarmlessRedirects(command: string): string {
+  return command.replace(/\d?>&\d/g, '').replace(/\d?>\s*(?:\/dev\/null|\$null|nul)\b/gi, '');
 }
 
 /** Classifies a shell command for the permission system. */
 export function assessCommand(command: string): CommandAssessment {
   const trimmed = command.trim();
   if (!trimmed) return { decision: 'deny', reason: 'Empty command.' };
-  for (const rule of DENY_PATTERNS) {
-    if (rule.pattern.test(trimmed)) return { decision: 'deny', reason: rule.reason };
+  for (const rule of CRITICAL_PATTERNS) {
+    if (rule.pattern.test(trimmed)) return { decision: 'ask', reason: rule.reason, alwaysAsk: true, critical: true };
   }
   for (const rule of ALWAYS_ASK_PATTERNS) {
     if (rule.pattern.test(trimmed)) return { decision: 'ask', reason: rule.reason, alwaysAsk: true };

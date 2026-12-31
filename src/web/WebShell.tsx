@@ -19,9 +19,11 @@ type Side = 'files' | 'browser' | 'shell';
 
 const VIEW_KEY = 'arzeno-web-view';
 const SIDE_KEY = 'arzeno-web-side';
+/** Neither half of the split view gets narrower than this. */
+const MIN_HALF = 320;
 const CHAT_WIDTH_KEY = 'arzeno-web-chat-width';
 /** Below this width the editor and the chat do not fit side by side. */
-const SPLIT_MIN_WIDTH = 1100;
+const SPLIT_MIN_WIDTH = 900;
 
 function stored<T>(key: string, fallback: T): T {
   try {
@@ -58,10 +60,11 @@ export function TopBar({ project, connection, username, view, onView, canSplit }
           {text(item === 'chat' ? 'viewChat' : item === 'files' ? 'viewFiles' : item === 'browser' ? 'viewBrowser' : item === 'shell' ? 'viewShell' : 'viewBoth')}
         </button>)}
       </div>}
-      {project && <a className="btn btn-small btn-quiet" href="/">{text('projects')}</a>}
+      {project && <a className="btn btn-small btn-quiet aw-projects-link" href="/">{text('projects')}</a>}
       <div className="aw-menu-wrap">
-        <button className="btn btn-small btn-quiet" onClick={() => setMenu(!menu)} aria-expanded={menu}>{username || text('account')} ▾</button>
+        <button className="btn btn-small btn-quiet" onClick={() => setMenu(!menu)} aria-expanded={menu} aria-label={username || text('account')}><span className="aw-user-name">{username || text('account')}</span> ▾</button>
         {menu && <div className="aw-menu" onMouseLeave={() => setMenu(false)}>
+          {project && <a className="aw-menu-projects" href="/">{text('projects')}</a>}
           {project && <button onClick={() => { setMenu(false); window.dispatchEvent(new CustomEvent('arzeno-open-settings')); }}>{text('settings')}</button>}
           <button onClick={() => { setMenu(false); setPassword(true); }}>{text('changePassword')}</button>
           <button onClick={() => void signOut(false)}>{text('signOut')}</button>
@@ -205,10 +208,27 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
     return () => bridge.stop();
   }, [bridge]);
 
+  // The settings panel lies over the chat: with only the files (or browser, shell) on screen, bring the chat up first.
+  useEffect(() => {
+    const onSettings = () => { if (viewRef.current !== 'chat') setView(canSplitRef.current && viewRef.current === 'split' ? 'split' : 'chat'); };
+    window.addEventListener('arzeno-open-settings', onSettings);
+    return () => window.removeEventListener('arzeno-open-settings', onSettings);
+  }, []);
+
   /** Drag the line between editor and chat to share the width. */
+  const clampChat = (value: number) => Math.round(Math.min(Math.max(MIN_HALF, value), window.innerWidth - MIN_HALF));
+  const resizeByKey = (event: React.KeyboardEvent) => {
+    const step = event.key === 'ArrowLeft' ? 40 : event.key === 'ArrowRight' ? -40 : 0;
+    if (!step) return;
+    event.preventDefault();
+    setChatWidth((value) => { const next = clampChat(value + step); store(CHAT_WIDTH_KEY, next); return next; });
+  };
+  const evenHalves = () => { const half = clampChat(window.innerWidth / 2); setChatWidth(half); store(CHAT_WIDTH_KEY, half); };
   const startResize = (event: React.PointerEvent) => {
     event.preventDefault();
-    const move = (moveEvent: PointerEvent) => setChatWidth(Math.min(Math.max(360, window.innerWidth - moveEvent.clientX), window.innerWidth - 420));
+    // Held by the line itself: over the browser view or a text selection the drag goes on.
+    (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+    const move = (moveEvent: PointerEvent) => setChatWidth(clampChat(window.innerWidth - moveEvent.clientX));
     const up = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
@@ -217,7 +237,7 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
   };
-  const splitChatWidth = Math.min(chatWidth, width - 420);
+  const splitChatWidth = Math.max(MIN_HALF, Math.min(chatWidth, width - MIN_HALF));
 
   const listDir = (folder: string) => new Promise<ListDirResult>((resolve) => {
     const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -239,7 +259,8 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
     <div className={`aw-work aw-show-${shown === 'chat' || shown === 'split' ? shown : 'files'}`}>
       <div className="aw-files">
         <div className="aw-pane" style={{ display: pane === 'files' ? 'flex' : 'none' }}>
-          <FilesPane project={project} bus={files} narrow={width < 760} onEditorState={(state) => bridge.sendServer({ type: 'editor-state', state })} />
+          <FilesPane project={project} bus={files} onEditorState={(state) => bridge.sendServer({ type: 'editor-state', state })}
+            onAddToChat={(path, kind) => { bridge.sendChat({ type: 'attach-workspace-path', path, kind }); if (shown !== 'split') setView('chat'); }} />
         </div>
         <div className="aw-pane" style={{ display: pane === 'browser' ? 'flex' : 'none' }}>
           <BrowserView visible={pane === 'browser' && shown !== 'chat'} bus={files} send={(message) => bridge.sendServer(message)}
@@ -249,7 +270,7 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
           <ShellView visible={pane === 'shell' && shown !== 'chat'} bus={files} send={(message) => bridge.sendServer(message)} />
         </div>
       </div>
-      <div className="aw-divider" onPointerDown={startResize} role="separator" aria-orientation="vertical" />
+      <div className="aw-divider" onPointerDown={startResize} onDoubleClick={evenHalves} onKeyDown={resizeByKey} role="separator" aria-orientation="vertical" tabIndex={0} aria-label={text('resizeHalves')} title={text('resizeHalves')} />
       <div className="aw-app" style={shown === 'split' ? { width: splitChatWidth, flex: '0 0 auto' } : undefined}>
         <App onMessage={(message) => {
           // Opening the browser or picking an element in it: the browser comes into view.

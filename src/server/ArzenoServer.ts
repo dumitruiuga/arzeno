@@ -4,6 +4,7 @@ import * as http from 'http';
 import * as path from 'path';
 import * as net from 'net';
 import { Duplex } from 'stream';
+import { pipeline } from 'stream/promises';
 import { WebSocket, WebSocketServer } from 'ws';
 import { log, logError } from '../utils/Logger';
 import { ServerConfig } from './config';
@@ -42,6 +43,9 @@ interface Route {
 
 const HEARTBEAT_MS = 25_000;
 const SESSION_CHECK_MS = 60_000;
+const TRASH_CHECK_MS = 24 * 60 * 60 * 1000;
+/** Sign-ins waiting for their password check, which takes 128 MiB and runs one at a time. */
+const MAX_WAITING_SIGN_INS = 10;
 const MAX_FRAME_BYTES = 50 * 1024 * 1024;
 
 /**
@@ -55,6 +59,8 @@ export class ArzenoServer {
   private readonly connections = new Map<UiClient, { socket: WebSocket; tokenVersion: number }>();
   private readonly loginLimiter = new RateLimiter(LOGIN_LIMITS);
   private readonly oneTimeLimiter = new RateLimiter(ONE_TIME_PASSWORD_LIMITS);
+  private signInQueue: Promise<unknown> = Promise.resolve();
+  private waitingSignIns = 0;
   private readonly cookies;
   private readonly routes: Route[];
   private readonly timers: NodeJS.Timeout[] = [];
@@ -75,10 +81,19 @@ export class ArzenoServer {
     this.cookies = cookieNames(config);
     this.routes = this.buildRoutes();
     this.server = http.createServer((request, response) => void this.handle(request, response));
-    this.server.on('upgrade', (request, socket, head) => this.upgrade(request, socket, head));
+    this.server.on('upgrade', (request, socket, head) => {
+      // Node leaves this socket without an error listener, and an exception here would end the process.
+      socket.on('error', () => socket.destroy());
+      try {
+        this.upgrade(request, socket, head);
+      } catch (error) {
+        logError('server: WebSocket upgrade failed', error);
+        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      }
+    });
     this.server.headersTimeout = 30_000;
     this.server.requestTimeout = 120_000;
-    this.timers.push(setInterval(() => this.heartbeat(), HEARTBEAT_MS), setInterval(() => this.checkSessions(), SESSION_CHECK_MS));
+    this.timers.push(setInterval(() => this.heartbeat(), HEARTBEAT_MS), setInterval(() => this.checkSessions(), SESSION_CHECK_MS), setInterval(() => this.hub.purgeTrash(), TRASH_CHECK_MS));
     for (const timer of this.timers) timer.unref();
   }
 
@@ -160,6 +175,7 @@ export class ArzenoServer {
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/visibility$/, handler: (context) => this.projectVisibility(context) },
       { method: 'DELETE', pattern: /^\/api\/projects\/([^/]+)$/, handler: (context) => this.trashProject(context) },
       { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/tree$/, handler: (context) => this.fileTree(context) },
+      { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/find$/, handler: async (context) => sendJson(context.response, 200, await this.files.find(this.projectFolder(context), (context.url.searchParams.get('q') || '').slice(0, 200))) },
       { method: 'GET', pattern: /^\/api\/projects\/([^/]+)\/file$/, handler: (context) => this.readFile(context) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/file$/, handler: (context) => this.writeFile(context) },
       { method: 'POST', pattern: /^\/api\/projects\/([^/]+)\/fs$/, handler: (context) => this.fileOperation(context) },
@@ -224,8 +240,22 @@ export class ArzenoServer {
     const body = await readJsonBody<{ username?: string; password?: string; remember?: boolean }>(context.request);
     const username = String(body.username || '').trim().toLowerCase().slice(0, 64);
     if (this.throttled(context, this.loginLimiter, username)) return;
-    if (!await this.auth.checkCredentials(username, String(body.password || ''))) {
-      this.loginLimiter.fail(context.address, username);
+    if (this.waitingSignIns >= MAX_WAITING_SIGN_INS) return sendJson(context.response, 429, { error: 'Too many sign-ins at once. Try again in a few seconds.' }, { 'Retry-After': '5' });
+    // One check at a time, and the limit is looked at again right before it: attempts sent together count each other's failures.
+    this.waitingSignIns++;
+    const check = this.signInQueue.then(async () => {
+      if (this.loginLimiter.retryAfter(context.address, username) > 0) return undefined;
+      const ok = await this.auth.checkCredentials(username, String(body.password || ''));
+      if (!ok) this.loginLimiter.fail(context.address, username);
+      return ok;
+    }).finally(() => { this.waitingSignIns--; });
+    this.signInQueue = check.catch(() => undefined);
+    const accepted = await check;
+    if (accepted === undefined) {
+      if (!this.throttled(context, this.loginLimiter, username)) sendJson(context.response, 429, { error: 'Too many attempts. Try again in 1 s.' }, { 'Retry-After': '1' });
+      return;
+    }
+    if (!accepted) {
       log(`server: failed sign-in for "${username}" from ${context.address}`);
       return sendJson(context.response, 401, { error: 'Wrong user name or password.' });
     }
@@ -353,13 +383,15 @@ export class ArzenoServer {
 
   private async fileOperation(context: Context): Promise<void> {
     const folder = this.projectFolder(context);
-    const body = await readJsonBody<{ op?: string; path?: string; to?: string }>(context.request);
+    const body = await readJsonBody<{ op?: string; path?: string; to?: string; trash?: string }>(context.request);
     const target = String(body.path || '');
     switch (body.op) {
       case 'create-file': this.files.createFile(folder, target); break;
       case 'mkdir': this.files.createFolder(folder, target); break;
       case 'rename': this.files.rename(folder, target, String(body.to || '')); break;
-      case 'delete': this.files.remove(folder, context.params[0], target); break;
+      case 'copy': await this.files.copy(folder, target, String(body.to || '')); break;
+      case 'delete': return sendJson(context.response, 200, { ok: true, ...this.files.remove(folder, context.params[0], target) });
+      case 'restore': this.files.restore(folder, context.params[0], target, String(body.trash || '')); break;
       case 'extract': return sendJson(context.response, 200, { ok: true, ...(await this.extractInProject(folder, target)) });
       default: throw new HttpError(400, 'Unknown operation.');
     }
@@ -382,7 +414,10 @@ export class ArzenoServer {
       'Content-Security-Policy': "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'",
       'Cache-Control': 'no-store'
     });
-    fs.createReadStream('', { fd: file.fd, autoClose: true }).pipe(context.response);
+    // pipeline: a failed read ends this download, where a stream without an error listener would end the process.
+    pipeline(fs.createReadStream('', { fd: file.fd, autoClose: true }), context.response).catch((error) => {
+      if (error?.code !== 'ERR_STREAM_PREMATURE_CLOSE') logError('server: download failed', error);
+    });
   }
 
   private async upload(context: Context): Promise<void> {
@@ -503,13 +538,15 @@ export class ArzenoServer {
     const incoming = this.incomingFile();
     try {
       let size = 0;
-      const out = fs.createWriteStream(incoming, { mode: 0o600 });
-      for await (const chunk of context.request) {
-        size += (chunk as Buffer).length;
-        if (size > this.maxImportBytes) throw new HttpError(413, `Archives are limited to ${Math.round(this.maxImportBytes / 1048576)} MB.`);
-        if (!out.write(chunk)) await new Promise<void>((resolve) => out.once('drain', () => resolve()));
-      }
-      await new Promise<void>((resolve, reject) => out.end((error?: Error | null) => (error ? reject(error) : resolve())));
+      const limit = this.maxImportBytes;
+      // pipeline: a full disk fails this import, where a write stream on its own would end the process.
+      await pipeline(context.request, async function* (source: AsyncIterable<Buffer>) {
+        for await (const chunk of source) {
+          size += chunk.length;
+          if (size > limit) throw new HttpError(413, `Archives are limited to ${Math.round(limit / 1048576)} MB.`);
+          yield chunk;
+        }
+      }, fs.createWriteStream(incoming, { mode: 0o600 }));
       const result = await this.archives.extract(incoming, folder, '');
       this.archives.liftSingleFolder(folder);
       await this.hub.setTrusted(name, false);

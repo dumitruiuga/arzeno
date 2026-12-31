@@ -38,6 +38,7 @@ export function buildApprovalRequest(
     parameters: toolName === 'run_terminal' ? { command: parameters.command, description: parameters.description, cwd: parameters.cwd } : undefined,
     scopeKey: meta?.scopeKey,
     scopeLabel: meta?.scopeLabel,
+    risk: meta?.alwaysAsk ? { critical: meta.critical === true, reason: meta.riskReason || '' } : undefined,
     description: summary || 'No parameters'
   };
 }

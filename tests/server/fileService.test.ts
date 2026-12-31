@@ -38,6 +38,33 @@ const status = (work: () => unknown) => {
 };
 
 describe('file service', () => {
+  it('copies, finds and brings files back from the trash', async () => {
+    fs.mkdirSync(path.join(project, 'src', 'deep'));
+    fs.writeFileSync(path.join(project, 'src', 'deep', 'A.test.ts'), 'test');
+    fs.writeFileSync(path.join(project, 'node_modules', 'pkg', 'a.ts'), 'x');
+    const failure = async (work: Promise<unknown>) => work.then(() => 0, (error) => (error instanceof FileError ? error.status : -1));
+
+    await service.copy(project, 'src', 'copy/src');
+    expect(fs.readFileSync(path.join(project, 'copy', 'src', 'deep', 'A.test.ts'), 'utf8')).toBe('test');
+    await service.copy(project, 'src/a.ts', 'a copy.ts');
+    expect(await failure(service.copy(project, 'src/a.ts', 'a copy.ts'))).toBe(409);
+    expect(await failure(service.copy(project, 'src', 'src/inside'))).toBe(400);
+    expect(await failure(service.copy(project, 'src', '../out'))).toBe(403);
+
+    expect((await service.find(project, 'SRC a.t')).entries.map((entry) => entry.path).sort()).toEqual(['copy/src/a.ts', 'copy/src/deep/A.test.ts', 'src/a.ts', 'src/deep/A.test.ts']);
+    expect((await service.find(project, 'node_modules')).entries.map((entry) => entry.path)).toEqual(['node_modules']);
+    expect((await service.find(project, ' ')).entries).toEqual([]);
+
+    const { trash } = service.remove(project, 'demo', 'src/deep');
+    expect(fs.existsSync(path.join(project, 'src', 'deep'))).toBe(false);
+    expect(status(() => service.restore(project, 'other', 'src/deep', trash))).toBe(400);
+    expect(status(() => service.restore(project, 'demo', 'src/deep', 'demo-files-../..'))).toBe(400);
+    expect(status(() => service.restore(project, 'demo', '../x', trash))).toBe(403);
+    service.restore(project, 'demo', 'src/deep', trash);
+    expect(fs.existsSync(path.join(project, 'src', 'deep', 'A.test.ts'))).toBe(true);
+    expect(status(() => service.restore(project, 'demo', 'src/deep', trash))).toBe(404);
+  });
+
   it('lists a folder with folders first and marks dependency folders', () => {
     const entries = service.tree(project, '');
     expect(entries.map((entry) => entry.name)).toEqual(['node_modules', 'src', 'blob.bin', 'logo.png', 'win.txt']);

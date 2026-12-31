@@ -78,6 +78,15 @@ describe('apply_patch', () => {
     expect(fs.existsSync(path.join(root, 'c.txt'))).toBe(false);
   });
 
+  it('keeps the file when "Move to" names the path it already has', () => {
+    fs.writeFileSync(path.join(root, 'a.txt'), 'hello\nworld\n');
+    const executor = new ArzenoToolExecutor(root, undefined);
+    executor.readFile('a.txt');
+    const result = executor.applyPatch(patch('*** Update File: a.txt\n*** Move to: ./a.txt\n hello\n-world\n+there'));
+    expect(result.success).toBe(true);
+    expect(fs.readFileSync(path.join(root, 'a.txt'), 'utf8')).toBe('hello\nthere\n');
+  });
+
   it('refuses to update a file that was not read', () => {
     fs.writeFileSync(path.join(root, 'a.txt'), 'x\n');
     const result = new ArzenoToolExecutor(root, undefined).applyPatch(patch('*** Update File: a.txt\n-x\n+y'));

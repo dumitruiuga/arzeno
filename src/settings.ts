@@ -16,6 +16,36 @@ const CONVERSATIONS_FILE = 'conversations.json';
 const WORKSPACE_FILE = 'workspace.json';
 const API_KEYS_FILE = 'api-keys.json';
 
+const CONVERSATIONS_KEPT = 30;
+
+/**
+ * The conversations that are stored: the ones used last, and always those in `inUse` (open, or with a running agent),
+ * however old. Their order stays as it is.
+ */
+export function conversationsToKeep(conversations: Conversation[], inUse: Iterable<string> = []): Conversation[] {
+  if (conversations.length <= CONVERSATIONS_KEPT) return conversations;
+  const kept = new Set(inUse);
+  const recent = [...conversations].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  for (const { id } of recent) {
+    if (kept.size >= CONVERSATIONS_KEPT) break;
+    kept.add(id);
+  }
+  return conversations.filter((item) => kept.has(item.id));
+}
+
+/** Writes through a temporary file and a rename, so a crash never leaves half a file. */
+function writeWhole(filePath: string, content: string): void {
+  const temporary = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, content, 'utf8');
+  try {
+    fs.renameSync(temporary, filePath);
+  } catch {
+    // Windows refuses the rename while another program has the file open: write it in place.
+    fs.writeFileSync(filePath, content, 'utf8');
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 /** ~/.arzeno/workspaces: one folder of conversations per project, named by workspaceIdFor(). */
 export const workspacesDirectory = (): string => path.join(os.homedir(), '.arzeno', 'workspaces');
 
@@ -222,10 +252,11 @@ export class SettingsStore {
     if (this.storage.get<string>(this.activeConversationKey) !== conversationId) await this.storage.update(this.activeConversationKey, conversationId);
   }
 
-  async writeConversations(conversations: Conversation[]): Promise<void> {
-    const stored = conversations.slice(-30);
+  /** `inUse`: conversations kept whatever their age (the open one, those with a running agent). */
+  async writeConversations(conversations: Conversation[], inUse: Iterable<string> = []): Promise<void> {
+    const stored = conversationsToKeep(conversations, inUse);
     fs.mkdirSync(this.workspaceStoragePath, { recursive: true });
-    fs.writeFileSync(path.join(this.workspaceStoragePath, CONVERSATIONS_FILE), JSON.stringify(stored, null, 2), 'utf8');
+    writeWhole(path.join(this.workspaceStoragePath, CONVERSATIONS_FILE), JSON.stringify(stored, null, 2));
     const workspaceFile = path.join(this.workspaceStoragePath, WORKSPACE_FILE);
     if (!fs.existsSync(workspaceFile)) {
       try { fs.writeFileSync(workspaceFile, JSON.stringify({ path: path.resolve(this.workspaceRoot) }, null, 2), 'utf8'); } catch { /* only names the project in searches */ }

@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { promisify } from 'util';
 import { isInside } from './files';
 
 /**
@@ -17,6 +18,11 @@ const IMAGE_TYPES: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
   '.avif': 'image/avif', '.bmp': 'image/bmp', '.ico': 'image/x-icon'
 };
+
+const FIND_RESULTS = 200;
+const FIND_SCANNED = 50_000;
+const readChunk = promisify(fs.read);
+const writeChunk = promisify(fs.write);
 
 export interface TreeEntry { name: string; path: string; dir: boolean; size: number; mtime: number; link: boolean; ignored: boolean }
 
@@ -157,6 +163,8 @@ export class FileService {
         const disk = current.content && !looksBinary(current.content) ? current.content.toString('utf8').replace(/^﻿/, '').replace(/\r\n/g, '\n') : undefined;
         throw new FileError(409, 'The file changed on disk since you opened it.', { etag: current.etag, content: disk });
       }
+      // The editor shows such a file with replacement characters; saving those would destroy the original letters.
+      if (current.content && !current.content.equals(Buffer.from(current.content.toString('utf8'), 'utf8'))) throw new FileError(400, 'This file is not UTF-8 text (it may use an older encoding such as Windows-1250). Saving it here would damage it, so it was not saved.');
     } else if (options.etag) {
       throw new FileError(409, 'The file was deleted on disk since you opened it.', { etag: null });
     }
@@ -200,14 +208,109 @@ export class FileService {
   }
 
   /** Moves a file or folder to the trash (kept 7 days with the deleted projects), never deletes it outright. */
-  remove(projectRoot: string, projectName: string, relative: string): void {
+  remove(projectRoot: string, projectName: string, relative: string): { trash: string } {
     const target = this.resolve(projectRoot, relative);
     if (target === path.resolve(projectRoot)) throw new FileError(400, 'Delete the project from the project list instead.');
     if (!fs.existsSync(target) && !isLink(target)) throw new FileError(404, 'Not found.');
-    const trashRoot = this.options.trashRoot || path.join(path.dirname(path.resolve(projectRoot)), '.arzeno-trash');
-    const destination = path.join(trashRoot, `${projectName}-files-${new Date().toISOString().replace(/[:.]/g, '-')}`, this.relative(projectRoot, target));
+    const trash = `${projectName}-files-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    const destination = path.join(this.trashRoot(projectRoot), trash, this.relative(projectRoot, target));
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.renameSync(target, destination);
+    return { trash };
+  }
+
+  private trashRoot(projectRoot: string): string {
+    return this.options.trashRoot || path.join(path.dirname(path.resolve(projectRoot)), '.arzeno-trash');
+  }
+
+  /** Brings back what `remove` moved to the trash entry `trash`; never over something that took its place. */
+  restore(projectRoot: string, projectName: string, relative: string, trash: string): void {
+    const prefix = `${projectName}-files-`;
+    if (!trash.startsWith(prefix) || !/^[0-9TZ-]+$/.test(trash.slice(prefix.length))) throw new FileError(400, 'Not a trash entry of this project.');
+    const entry = path.join(this.trashRoot(projectRoot), trash);
+    if (!isDirectory(entry)) throw new FileError(404, 'It is no longer in the trash.');
+    const source = this.resolve(entry, relative);
+    const target = this.resolve(projectRoot, relative);
+    if (source === entry || (!fs.existsSync(source) && !isLink(source))) throw new FileError(404, 'It is no longer in the trash.');
+    if (fs.existsSync(target) || isLink(target)) throw new FileError(409, 'Something with that name already exists.');
+    const firstNew = fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.renameSync(source, target);
+    if (firstNew) this.ownCreated(path.dirname(target), firstNew);
+  }
+
+  /** Copies a file or folder inside the project. Links are left out, as in downloads. */
+  async copy(projectRoot: string, from: string, to: string): Promise<void> {
+    const source = this.resolve(projectRoot, from);
+    const target = this.resolve(projectRoot, to);
+    if (source === path.resolve(projectRoot)) throw new FileError(400, 'The project folder itself cannot be copied here.');
+    if (!fs.existsSync(source)) throw new FileError(404, 'Not found.');
+    if (fs.existsSync(target) || isLink(target)) throw new FileError(409, 'Something with that name already exists.');
+    if (isInside(target, source)) throw new FileError(400, 'A folder cannot be copied into itself.');
+    if (!fs.statSync(source).isDirectory()) return this.copyFile(projectRoot, from, to);
+    this.ensureFolder(projectRoot, to);
+    const stack = [''];
+    while (stack.length) {
+      const folder = stack.pop()!;
+      for (const entry of await fs.promises.readdir(this.resolve(projectRoot, path.posix.join(from, folder)), { withFileTypes: true })) {
+        const inner = path.posix.join(folder, entry.name);
+        if (entry.isDirectory()) {
+          this.ensureFolder(projectRoot, path.posix.join(to, inner));
+          stack.push(inner);
+        } else if (entry.isFile()) {
+          await this.copyFile(projectRoot, path.posix.join(from, inner), path.posix.join(to, inner));
+        }
+      }
+    }
+  }
+
+  private async copyFile(projectRoot: string, from: string, to: string): Promise<void> {
+    const input = this.openReadable(projectRoot, from);
+    try {
+      const stat = fs.fstatSync(input);
+      if (!stat.isFile()) throw new FileError(400, 'Not a file.');
+      const output = this.openWritable(projectRoot, to);
+      try {
+        const buffer = Buffer.alloc(256 * 1024);
+        for (;;) {
+          const { bytesRead } = await readChunk(input, buffer, 0, buffer.length, null);
+          if (!bytesRead) break;
+          for (let offset = 0; offset < bytesRead;) offset += (await writeChunk(output, buffer, offset, bytesRead - offset, null)).bytesWritten;
+        }
+        if (process.platform !== 'win32') fs.fchmodSync(output, stat.mode & 0o777);
+      } finally {
+        fs.closeSync(output);
+      }
+    } finally {
+      fs.closeSync(input);
+    }
+  }
+
+  /** Files and folders whose path has every word of `query` (any case), without going into ignored folders or links. */
+  async find(projectRoot: string, query: string): Promise<{ entries: TreeEntry[]; truncated: boolean }> {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const entries: TreeEntry[] = [];
+    if (!words.length) return { entries, truncated: false };
+    const queue = [path.resolve(projectRoot)];
+    let seen = 0;
+    for (let index = 0; index < queue.length; index++) {
+      let found: fs.Dirent[];
+      try { found = await fs.promises.readdir(queue[index], { withFileTypes: true }); } catch { continue; }
+      for (const entry of found) {
+        if (++seen > FIND_SCANNED) return { entries, truncated: true };
+        const absolute = path.join(queue[index], entry.name);
+        const relative = this.relative(projectRoot, absolute);
+        const dir = entry.isDirectory();
+        const ignored = dir && IGNORED_DIRECTORIES.has(entry.name);
+        if (dir && !ignored) queue.push(absolute);
+        const lower = relative.toLowerCase();
+        if (!words.every((word) => lower.includes(word))) continue;
+        if (entries.length >= FIND_RESULTS) return { entries, truncated: true };
+        let stat: fs.Stats | undefined;
+        try { stat = fs.lstatSync(absolute); } catch { /* gone meanwhile */ }
+        entries.push({ name: entry.name, path: relative, dir, size: stat?.size ?? 0, mtime: stat?.mtimeMs ?? 0, link: entry.isSymbolicLink(), ignored });
+      }
+    }
+    return { entries, truncated: false };
   }
 
   /** An open descriptor of a file for download, checked like every other access. */
@@ -358,7 +461,12 @@ export class FileService {
    * swapped for a link after the check above cannot reach outside the project.
    */
   private openChecked(projectRoot: string, target: string, flags: number): number {
-    const fd = fs.openSync(target, flags | O_NOFOLLOW, 0o644);
+    // Without O_NONBLOCK, opening a named pipe waits for its other end and freezes the whole server.
+    const fd = fs.openSync(target, flags | O_NOFOLLOW | (fs.constants.O_NONBLOCK || 0), 0o644);
+    if (fs.fstatSync(fd).isFIFO()) {
+      fs.closeSync(fd);
+      throw new FileError(400, 'Not a file.');
+    }
     if (process.platform === 'linux') {
       let real = '';
       try { real = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { /* /proc not mounted: the path checks remain */ }
@@ -384,6 +492,10 @@ export class FileService {
       try { own(item); } catch { /* best effort */ }
     }
   }
+}
+
+function isDirectory(target: string): boolean {
+  try { return fs.lstatSync(target).isDirectory(); } catch { return false; }
 }
 
 function isLink(target: string): boolean {

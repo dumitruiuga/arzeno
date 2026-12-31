@@ -66,6 +66,17 @@ const HIDDEN_KEY = 'web.hiddenProjects';
 const UNTRUSTED_KEY = 'web.untrustedProjects';
 const TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * When an entry of the trash was put there, from the end of its name: an ISO time, or milliseconds (the Rust server,
+ * which can share the folder). Not its modification time: a move keeps that, so an old project would look expired at
+ * once. Undefined for anything else, which is left alone.
+ */
+export function trashedAt(entry: string): number | undefined {
+  const iso = entry.match(/-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$/);
+  const time = iso ? Date.parse(`${iso[1]}T${iso[2]}:${iso[3]}:${iso[4]}.${iso[5]}Z`) : Number(entry.match(/-(\d{13})$/)?.[1] ?? NaN);
+  return Number.isFinite(time) ? time : undefined;
+}
+
 interface PendingDialog { project: string; dialog: HostDialog; resolve: (result: unknown) => void }
 
 /**
@@ -204,12 +215,15 @@ export class ProjectHub {
     this.refreshProjectLists();
   }
 
-  private purgeTrash(): void {
+  purgeTrash(): void {
     const trash = path.join(this.root, TRASH_FOLDER);
     try {
+      // The agent can write here: a link in place of the trash must not empty the folder it points to.
+      if (!fs.lstatSync(trash).isDirectory()) return;
       for (const entry of fs.readdirSync(trash)) {
         const target = path.join(trash, entry);
-        if (fs.lstatSync(target).mtimeMs < Date.now() - TRASH_RETENTION_MS) fs.rmSync(target, { recursive: true, force: true });
+        const since = trashedAt(entry);
+        if (since !== undefined && since < Date.now() - TRASH_RETENTION_MS) fs.rmSync(target, { recursive: true, force: true });
       }
     } catch { /* no trash yet */ }
   }

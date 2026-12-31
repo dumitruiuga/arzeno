@@ -168,6 +168,17 @@ export class ArzenoToolExecutor {
     this.todos = todos.map((todo) => ({ ...todo }));
   }
 
+  /** Critical commands the user said yes to, each good for one run: nothing else may start one, whatever path it came by. */
+  private readonly criticalApprovals = new Set<string>();
+
+  approveCritical(command: string): void {
+    this.criticalApprovals.add(command);
+  }
+
+  private takeCriticalApproval(command: string): boolean {
+    return this.criticalApprovals.delete(command);
+  }
+
   assessCommand(command: string): CommandAssessment {
     return assessCommand(command);
   }
@@ -382,6 +393,13 @@ export class ArzenoToolExecutor {
     return undefined;
   }
 
+  /** A file's text for changing it. Throws when it is not UTF-8: written back, every byte that could not be read would be lost. */
+  private readForChange(absolutePath: string): string {
+    const text = decodeUtf8(fs.readFileSync(absolutePath));
+    if (text === undefined) throw new Error(`${this.relative(absolutePath)} is not UTF-8 text (it is binary, or in another encoding such as Windows-1250). Changing it with this tool would damage it, so nothing was changed. Use a command that keeps its encoding, or convert the file to UTF-8 first if the user agrees.`);
+    return text;
+  }
+
   private rememberRead(absolutePath: string): void {
     const stat = fs.statSync(absolutePath);
     this.readState.set(absolutePath, { mtimeMs: stat.mtimeMs, size: stat.size });
@@ -491,7 +509,7 @@ export class ArzenoToolExecutor {
       if (fs.statSync(absolutePath).isDirectory()) return { success: false, output: '', error: `${filePath} is a directory.` };
       const staleness = this.checkFreshRead(absolutePath);
       if (staleness) return { success: false, output: '', error: staleness, filePath };
-      oldContent = fs.readFileSync(absolutePath, 'utf8');
+      oldContent = this.readForChange(absolutePath);
     }
     const relative = this.relative(absolutePath);
     const continued = existed && !append && this.isNextPart(absolutePath, oldContent, content);
@@ -554,7 +572,7 @@ export class ArzenoToolExecutor {
       const absolutePath = this.resolve(this.pathParam(p));
       const relative = this.relative(absolutePath);
       const exists = fs.existsSync(absolutePath) && fs.statSync(absolutePath).isFile();
-      const oldContent = exists ? fs.readFileSync(absolutePath, 'utf8') : '';
+      const oldContent = exists ? this.readForChange(absolutePath) : '';
       switch (toolCall.name) {
         case 'write_file':
           if (typeof p.content !== 'string') return undefined;
@@ -612,7 +630,7 @@ export class ArzenoToolExecutor {
     }
     const staleness = this.checkFreshRead(absolutePath);
     if (staleness) return { success: false, output: '', error: staleness, filePath };
-    const original = fs.readFileSync(absolutePath, 'utf8');
+    const original = this.readForChange(absolutePath);
     const computed = applyEdits(original, edits);
     if ('error' in computed) return { success: false, output: '', error: computed.error, filePath };
     const { updated, firstChangeIndex, notes } = computed;
@@ -632,10 +650,12 @@ export class ArzenoToolExecutor {
     this.assertWritable(absolutePath);
     if (!fs.existsSync(absolutePath)) return { success: false, output: '', error: `File does not exist: ${filePath}` };
     if (fs.statSync(absolutePath).isDirectory()) return { success: false, output: '', error: `${filePath} is a directory; delete_file only removes files.` };
-    const oldContent = fs.readFileSync(absolutePath, 'utf8');
+    const oldContent = decodeUtf8(fs.readFileSync(absolutePath));
     fs.unlinkSync(absolutePath);
     this.readState.delete(absolutePath);
     const relative = this.relative(absolutePath);
+    // Undo works on text: without the original bytes it would bring back a damaged file, so it is not offered.
+    if (oldContent === undefined) return { success: true, output: `Deleted ${relative}. It was not UTF-8 text, so this deletion cannot be undone from the chat.`, filePath: relative };
     return { success: true, output: `Deleted ${relative}. The deletion can be undone from the chat.`, filePath: relative, change: { filePath: relative, oldContent, newContent: '', created: false } };
   }
 
@@ -965,7 +985,7 @@ export class ArzenoToolExecutor {
     const command = typeof p.command === 'string' ? p.command.trim() : '';
     if (!command) return { success: false, output: '', error: 'command is required.' };
     const assessment = assessCommand(command);
-    if (assessment.decision === 'deny') return { success: false, output: '', error: `Command refused for safety: ${assessment.reason}` };
+    if (assessment.critical && !this.takeCriticalApproval(command)) return { success: false, output: '', error: `Command refused for safety, the user has not approved it: ${assessment.reason}` };
     const cwd = this.resolve(typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd : '.');
     const unavailable = sandboxUnavailableReason();
     if (unavailable) return { success: false, output: '', error: unavailable };
@@ -995,7 +1015,7 @@ export class ArzenoToolExecutor {
     const finalState = new Map<string, string | undefined>();
     const current = (absolute: string): string | undefined => {
       if (finalState.has(absolute)) return finalState.get(absolute);
-      return fs.existsSync(absolute) && fs.statSync(absolute).isFile() ? fs.readFileSync(absolute, 'utf8') : undefined;
+      return fs.existsSync(absolute) && fs.statSync(absolute).isFile() ? this.readForChange(absolute) : undefined;
     };
     try {
       for (const operation of operations) {
@@ -1019,10 +1039,11 @@ export class ArzenoToolExecutor {
             if (staleness) throw new Error(`${relative}: ${staleness}`);
           }
           const after = applyChunks(before, operation.chunks, relative);
-          if (operation.moveTo) {
-            const target = this.resolve(operation.moveTo);
+          const target = operation.moveTo ? this.resolve(operation.moveTo) : absolute;
+          // "Move to" the path it already has is a plain update: moving would delete the file just written.
+          if (target !== absolute) {
             this.assertWritable(target);
-            if (current(target) !== undefined && target !== absolute) throw new Error(`${this.relative(target)} already exists; it cannot be the target of a move.`);
+            if (current(target) !== undefined) throw new Error(`${this.relative(target)} already exists; it cannot be the target of a move.`);
             planned.push({ absolute: target, relative: this.relative(target), before: '', after, created: true, moveFrom: absolute });
             planned.push({ absolute, relative, before, after: undefined, created: false });
             finalState.set(target, after);
@@ -1086,7 +1107,7 @@ export class ArzenoToolExecutor {
         const input = typeof p.input === 'string' ? p.input : '';
         if (!id || !input) return { success: false, output: '', error: 'id and input are required.' };
         const assessment = assessCommand(input);
-        if (assessment.decision === 'deny') return { success: false, output: '', error: `Command refused for safety: ${assessment.reason}` };
+        if (assessment.critical && !this.takeCriticalApproval(input.trim())) return { success: false, output: '', error: `Command refused for safety, the user has not approved it: ${assessment.reason}` };
         return { success: true, output: await this.terminals.send(id, input, Number(p.wait_ms) > 0 ? Number(p.wait_ms) : 1500, signal) };
       }
       case 'read':
@@ -1279,6 +1300,12 @@ export class ArzenoToolExecutor {
     const redirectNote = finalUrl !== url ? `(Redirected to ${finalUrl})\n` : '';
     return { success: true, output: `${redirectNote}${capOutput(body, WEB_FETCH_MAX_CHARS)}` };
   }
+}
+
+/** The text of UTF-8 bytes, or undefined when they are not UTF-8 (they would not come back the same). */
+function decodeUtf8(data: Buffer): string | undefined {
+  const text = data.toString('utf8');
+  return Buffer.from(text, 'utf8').equals(data) ? text : undefined;
 }
 
 /** Applies exact-string edits in order (all or nothing). Shared by editFile and previewChange. */

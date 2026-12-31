@@ -157,7 +157,7 @@ export const ARZENO_TOOL_SCHEMAS: ToolDefinition[] = [
       '- Do NOT use it for things dedicated tools do better: read_file instead of cat/Get-Content, glob instead of find/ls -R, grep instead of grep/rg/Select-String, edit_file/write_file instead of sed/echo redirection.',
       '- timeout_ms defaults to 120000 (max 600000). For servers or watchers set run_in_background: true and poll with shell_output.',
       '- Output over 30000 characters is truncated in the middle.',
-      '- Read-only commands (git status/diff/log, ls, version checks) run without approval; everything else asks the user first. Catastrophic commands are always refused.',
+      '- Read-only commands (git status/diff/log, ls, version checks) run without approval; everything else asks the user first. Destructive commands ask the user every time (the worst ones twice): run one only when the task really needs it.',
       '- Git safety: never update git config, never push --force to main/master, never skip hooks (--no-verify), never commit or push unless the user asked you to. Do not use interactive flags (git rebase -i, git add -i).'
     ].join('\n'),
     parameters: {
